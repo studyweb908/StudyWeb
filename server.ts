@@ -5520,155 +5520,375 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
     }
   });
 
-  // API Route: Process Study Material (URL, YouTube, PDF, Document) with smart title resolution and content extraction
+  // API Route: Process Study Material (URL, YouTube, PDF, Document, Camera Scan) with deep OCR, title resolution, RAG chunking & Supabase persistence
   app.post("/api/study-materials/process", async (req, res) => {
     try {
-      const { workspaceId, userId, name, type, size, url, fileBase64, fileMimeType } = req.body || {};
+      const { workspaceId, userId, name, type, size, url, content, fileBase64, fileMimeType, supabaseToken } = req.body || {};
+      const effectiveAuthHeader = req.headers.authorization || (supabaseToken ? `Bearer ${supabaseToken}` : undefined);
 
       let resolvedTitle = name || "Study Material";
       let resourceType = type || 'url';
-      let extractedContent = "";
+      let extractedContent = (typeof content === 'string' && content.trim()) ? content.trim() : "";
       let summary = "";
       let tags: string[] = ['Indexed'];
       let highlights: string[] = [];
       let transcription = "";
+      let formulas: string[] = [];
       let sourceUrl = (url && !String(url).startsWith('data:')) ? url : '';
 
+      const apiKey = getGeminiApiKey();
+      let ai: any = null;
+      if (apiKey) {
+        ai = new GoogleGenAI({
+          apiKey,
+          apiVersion: 'v1beta',
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+        });
+      }
+
+      // 1. Process YouTube or Web URL
       if (sourceUrl) {
         if (!isValidPublicUrl(sourceUrl)) {
           res.status(400).json({ error: "Invalid or prohibited URL. Only public HTTP/HTTPS URLs are allowed." });
           return;
         }
 
-        const isYouTube = url.includes("youtube.com") || url.includes("youtu.be");
-        const isPdf = url.toLowerCase().endsWith('.pdf') || (fileMimeType && fileMimeType.includes('pdf'));
+        const isYouTube = sourceUrl.includes("youtube.com") || sourceUrl.includes("youtu.be");
+        const isPdf = sourceUrl.toLowerCase().endsWith('.pdf') || (fileMimeType && fileMimeType.includes('pdf'));
 
         if (isYouTube) {
           resourceType = 'video';
-          const ytMeta = await fetchYouTubeMetadata(url);
-          if (ytMeta && ytMeta.title) {
-            let cleanTitle = ytMeta.title;
-            if (cleanTitle.endsWith(" - YouTube")) {
-              cleanTitle = cleanTitle.substring(0, cleanTitle.length - 10);
+          try {
+            const tr = await TranscriptProcessor.fetchTranscript(sourceUrl);
+            if (tr) {
+              if (tr.title && !isRawUrlOrPlaceholderName(tr.title)) {
+                resolvedTitle = tr.title;
+              }
+              if (tr.isValidWordCount && tr.richContext) {
+                extractedContent = tr.richContext;
+                transcription = tr.richContext;
+              } else if (tr.description) {
+                extractedContent = `Video: ${tr.title}\nAuthor: ${tr.author}\nDescription: ${tr.description}`;
+                transcription = tr.description;
+              }
+              if (tr.description) {
+                summary = tr.description.slice(0, 500);
+              }
+              if (tr.chapters && tr.chapters.length > 0) {
+                highlights = tr.chapters.slice(0, 6).map((c: any) => `[${c.timestamp}] ${c.title}`);
+              }
             }
-            resolvedTitle = cleanTitle;
-          } else {
-            resolvedTitle = "YouTube Video";
+          } catch (ytErr) {
+            console.warn("[Process Material] Video transcript fetch note:", ytErr);
           }
-          const scraped = await fetchUrlData(url);
-          extractedContent = scraped.text || scraped.description || `YouTube Video: ${url}`;
+          if (!extractedContent) {
+            const scraped = await fetchUrlData(sourceUrl);
+            extractedContent = scraped.text || scraped.description || `YouTube Video: ${sourceUrl}`;
+          }
         } else if (isPdf) {
           resourceType = 'pdf';
-          const scraped = await fetchUrlData(url);
-          if (scraped.title) {
+          const scraped = await fetchUrlData(sourceUrl);
+          if (scraped.title && !isRawUrlOrPlaceholderName(scraped.title)) {
             resolvedTitle = scraped.title;
-          } else {
-            try {
-              const parsedUrl = new URL(url);
-              const pathSegments = parsedUrl.pathname.split('/');
-              const lastSegment = pathSegments[pathSegments.length - 1];
-              if (lastSegment) {
-                resolvedTitle = decodeURIComponent(lastSegment).replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ");
-              } else {
-                resolvedTitle = "PDF Document";
-              }
-            } catch {
-              resolvedTitle = "PDF Document";
-            }
           }
           extractedContent = scraped.text || "PDF Document content extracted via URL.";
         } else {
           resourceType = 'url';
-          const scraped = await fetchUrlData(url);
-          if (scraped.title) {
-            let cleanTitle = scraped.title;
-            if (cleanTitle.length > 70) cleanTitle = cleanTitle.substring(0, 67) + '...';
-            resolvedTitle = cleanTitle;
-          } else {
-            try {
-              const parsedUrl = new URL(url);
-              resolvedTitle = parsedUrl.hostname + parsedUrl.pathname;
-              if (resolvedTitle.length > 50) resolvedTitle = resolvedTitle.substring(0, 47) + '...';
-            } catch {
-              resolvedTitle = "Web Article";
+          try {
+            const scraped = await scrapeWebPage(sourceUrl);
+            if (scraped && scraped.text) {
+              if (scraped.title && !isRawUrlOrPlaceholderName(scraped.title)) {
+                resolvedTitle = scraped.title;
+              }
+              extractedContent = scraped.text;
+              if (scraped.description && !summary) summary = scraped.description;
+            } else {
+              const basicScrape = await fetchUrlData(sourceUrl);
+              extractedContent = basicScrape.text || basicScrape.description || `Web Article from ${sourceUrl}`;
+              if (basicScrape.title && !isRawUrlOrPlaceholderName(basicScrape.title)) {
+                resolvedTitle = basicScrape.title;
+              }
             }
+          } catch (urlErr) {
+            console.warn("[Process Material] Web scraping note:", urlErr);
           }
-          extractedContent = scraped.text || scraped.description || `Web Article from ${url}`;
         }
-      } else if (fileBase64) {
-        resolvedTitle = name || "Uploaded Document";
-        extractedContent = `Document contents successfully loaded and parsed.`;
-      } else {
-        resolvedTitle = name || "External Study Resource";
-        extractedContent = `Study resource: ${name}`;
+      } 
+      // 2. Process Uploaded File Base64 (PDF, Images, Camera Scans, Documents)
+      else if (fileBase64) {
+        let cleanBase64 = String(fileBase64);
+        if (cleanBase64.includes(";base64,")) {
+          cleanBase64 = cleanBase64.split(";base64,")[1];
+        }
+        cleanBase64 = cleanBase64.replace(/[\r\n\s]/g, "");
+
+        let normalizedMime = (fileMimeType || (type === 'image' ? 'image/jpeg' : 'application/pdf')).toLowerCase().trim();
+        if (normalizedMime === 'image/jpg' || normalizedMime === 'image/pjpeg' || normalizedMime === 'image/jfif') {
+          normalizedMime = 'image/jpeg';
+        }
+
+        // Direct UTF-8 decode for plain text, Markdown, CSV, JSON
+        const isPlainText =
+          normalizedMime.startsWith('text/') ||
+          normalizedMime.includes('json') ||
+          normalizedMime.includes('csv') ||
+          (name && /\.(txt|md|csv|json|py|js|ts|html)$/i.test(name));
+
+        if (isPlainText && cleanBase64) {
+          try {
+            const decodedText = Buffer.from(cleanBase64, 'base64').toString('utf-8');
+            if (decodedText && decodedText.trim().length > 0) {
+              extractedContent = decodedText.trim();
+              transcription = extractedContent;
+            }
+          } catch (decodeErr) {
+            console.warn("[Process Material] Base64 text decode note:", decodeErr);
+          }
+        }
+
+        // High-fidelity Vision & Document OCR via Gemini
+        if (ai && cleanBase64 && (!isPlainText || !extractedContent)) {
+          try {
+            const ocrPrompt = `Carefully inspect and analyze this uploaded academic study material resource "${name || 'Study Document'}" of type "${resourceType || normalizedMime}".
+Perform COMPLETE OCR and extraction of all visible text, diagrams, formulas, equations, definitions, headings, and conceptual breakdowns.
+Do not summarize with vague placeholder lines. Extract the real content verbatim so students can ask AI questions, generate practice quizzes, build flashcards, and create cheat sheets from it.
+
+Return ONLY a valid JSON object matching this schema:
+{
+  "title": "Clean, descriptive, human-readable academic title for this document (e.g. 'Photosynthesis and Cellular Respiration Lecture Notes')",
+  "summary": "Thorough, authoritative 3-5 sentence academic summary of the contents...",
+  "transcription": "Complete verbatim OCR text extraction of all visible paragraphs, formulas, bullet points, and notes...",
+  "tags": ["Subject", "Topic", "CoreConcept"],
+  "highlights": ["Core takeaway 1", "Core takeaway 2", "Core takeaway 3", "Core takeaway 4"],
+  "formulas": ["Equation 1 (in LaTeX or clear math notation)", "Equation 2"]
+}`;
+
+            const candidateModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3-flash-preview"];
+            for (const m of candidateModels) {
+              try {
+                const isHydrogen = m === "gemini-4-hydrogen";
+                const response = await ai.models.generateContent({
+                  model: m,
+                  contents: [
+                    { text: ocrPrompt },
+                    {
+                      inlineData: {
+                        data: cleanBase64,
+                        mimeType: normalizedMime
+                      }
+                    }
+                  ],
+                  config: {
+                    responseMimeType: "application/json",
+                    ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : { temperature: 0.2, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } })
+                  }
+                });
+
+                if (response && response.text) {
+                  let text = response.text.trim();
+                  if (text.startsWith("```")) {
+                    text = text.replace(/^```(?:json)?\n?/i, "").replace(/\n?```$/, "").trim();
+                  }
+                  const parsed = JSON.parse(text);
+                  if (parsed.title && !isRawUrlOrPlaceholderName(parsed.title)) {
+                    resolvedTitle = parsed.title;
+                  }
+                  if (parsed.summary) summary = parsed.summary;
+                  if (parsed.transcription) {
+                    transcription = parsed.transcription;
+                    extractedContent = parsed.transcription;
+                  }
+                  if (Array.isArray(parsed.tags) && parsed.tags.length > 0) {
+                    tags = Array.from(new Set([...tags, ...parsed.tags]));
+                  }
+                  if (Array.isArray(parsed.highlights) && parsed.highlights.length > 0) {
+                    highlights = parsed.highlights;
+                  }
+                  if (Array.isArray(parsed.formulas) && parsed.formulas.length > 0) {
+                    formulas = parsed.formulas;
+                  }
+                  break;
+                }
+              } catch (modelErr: any) {
+                console.warn(`[Process Material OCR] Model ${m} attempt warning:`, modelErr?.message || modelErr);
+              }
+            }
+          } catch (ocrErr) {
+            console.warn("[Process Material] Gemini OCR exception:", ocrErr);
+          }
+        }
       }
 
-      // Use Gemini to generate high quality summary, highlights, tags
-      const apiKey = getGeminiApiKey();
-      if (apiKey) {
+      // 3. Fallback Gemini textual synthesis if OCR was not done or if web content needs structuring
+      if (ai && extractedContent && (!summary || highlights.length === 0)) {
         try {
-          const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta', httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
-          const analysisPrompt = `Analyze the following academic study material resource titled "${resolvedTitle}" of type "${resourceType}":
-URL: ${sourceUrl || 'N/A'}
-Content snippet: ${extractedContent.substring(0, 4000)}
+          const synthesisPrompt = `Analyze the following academic study material resource titled "${resolvedTitle}" (${resourceType}):
+Source URL: ${sourceUrl || 'N/A'}
+Content:
+${extractedContent.substring(0, 15000)}
 
-Return a JSON object with:
+Return a JSON object:
 {
-  "title": "Clean, concise, human-readable NotebookLM-style title of the material (never a raw URL or domain)",
-  "summary": "Comprehensive academic summary of the resource...",
-  "tags": ["Tag1", "Tag2", "Tag3"],
-  "highlights": ["Key point 1", "Key point 2"],
-  "transcription": "Detailed key topics or voice notes segment..."
+  "title": "Clean academic title",
+  "summary": "Authoritative educational summary",
+  "tags": ["Topic1", "Topic2", "Topic3"],
+  "highlights": ["Core takeaway 1", "Core takeaway 2", "Core takeaway 3"],
+  "formulas": ["Equation 1", "Equation 2"]
 }`;
-          const genMaterialPromise = ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: analysisPrompt,
+          const synthRes = await ai.models.generateContent({
+            model: "gemini-4-hydrogen",
+            contents: synthesisPrompt,
             config: {
-              responseMimeType: 'application/json',
+              responseMimeType: "application/json",
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
             }
           });
-          const materialTimeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2800));
-          const response = await Promise.race([genMaterialPromise, materialTimeout]);
-          if (response && response.text) {
-            const parsedAi = JSON.parse(response.text || '{}');
-            if (parsedAi.title && !isRawUrlOrPlaceholderName(parsedAi.title)) {
-              resolvedTitle = parsedAi.title;
+          if (synthRes && synthRes.text) {
+            let t = synthRes.text.trim();
+            if (t.startsWith("```")) t = t.replace(/^```(?:json)?\n?/i, "").replace(/\n?```$/, "").trim();
+            const p = JSON.parse(t);
+            if (p.title && !isRawUrlOrPlaceholderName(p.title) && isRawUrlOrPlaceholderName(resolvedTitle)) {
+              resolvedTitle = p.title;
             }
-            if (parsedAi.summary) summary = parsedAi.summary;
-            if (Array.isArray(parsedAi.tags)) tags = Array.from(new Set([...tags, ...parsedAi.tags]));
-            if (Array.isArray(parsedAi.highlights)) highlights = parsedAi.highlights;
-            if (parsedAi.transcription) transcription = parsedAi.transcription;
+            if (p.summary && !summary) summary = p.summary;
+            if (Array.isArray(p.tags)) tags = Array.from(new Set([...tags, ...p.tags]));
+            if (Array.isArray(p.highlights) && highlights.length === 0) highlights = p.highlights;
+            if (Array.isArray(p.formulas) && formulas.length === 0) formulas = p.formulas;
           }
-        } catch (aiErr) {
-          console.warn("Gemini AI material analysis fallback used:", aiErr);
+        } catch (synthErr) {
+          console.warn("[Process Material] Text synthesis note:", synthErr);
         }
       }
 
       resolvedTitle = cleanNotebookLMTitle(resolvedTitle, sourceUrl || url, resourceType);
 
       if (!summary) {
-        summary = `Extracted study resource for ${resolvedTitle}. Covers core concepts, key notes, and references.`;
+        summary = extractedContent
+          ? extractedContent.slice(0, 400).replace(/\s+/g, ' ').trim() + "..."
+          : `Extracted study resource for ${resolvedTitle}. Covers core concepts, key notes, and references.`;
       }
       if (highlights.length === 0) {
-        highlights = [`Primary resource title: ${resolvedTitle}`, `Source: ${sourceUrl || resourceType}`];
+        if (extractedContent) {
+          const sentences = extractedContent.split(/(?<=[.!?])\s+/).filter(s => s.length > 20 && s.length < 250);
+          highlights = sentences.slice(0, 4);
+        }
+        if (highlights.length === 0) {
+          highlights = [`Primary study resource: ${resolvedTitle}`, `Indexed for AI Tutor questions, Quizzes, Flashcards, and Cheat Sheets.`];
+        }
       }
 
-      const newMaterial = {
-        id: `mat-${Date.now()}`,
-        workspace_id: workspaceId,
+      const generatedId = `mat-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const validDocUuid = toValidUuid(generatedId);
+      const validWsUuid = workspaceId ? toValidUuid(workspaceId) : undefined;
+      const validUserUuid = userId ? toValidUuid(userId) : undefined;
+
+      const newMaterial: any = {
+        id: generatedId,
+        workspace_id: workspaceId || '',
+        workspaceId: workspaceId || '',
         name: resolvedTitle,
         type: resourceType,
-        size: size || (url ? 'Web Link' : '2.4 MB'),
+        size: size || (sourceUrl ? 'Web Resource' : '1.2 MB'),
         upload_date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+        uploadDate: new Date().toISOString().split('T')[0],
         status: 'indexed',
-        url: sourceUrl || url || '',
+        url: sourceUrl || (fileBase64 && fileBase64.length < 400_000 ? `data:${fileMimeType || 'image/jpeg'};base64,${fileBase64}` : sourceUrl || ''),
         summary,
         highlights,
-        transcription: transcription || extractedContent.substring(0, 1000),
-        content_text: extractedContent,
-        tags: tags.length > 0 ? tags : ['Indexed', resourceType.toUpperCase()]
+        transcription: transcription || extractedContent || summary,
+        contentText: extractedContent || transcription || summary,
+        content_text: extractedContent || transcription || summary,
+        formulas: formulas.length > 0 ? formulas : undefined,
+        tags: tags.length > 0 ? tags : ['Indexed', resourceType.toUpperCase()],
+        chunks: [] as any[]
       };
+
+      // 4. Pre-compute semantic RAG chunks & embeddings
+      try {
+        const chunkTexts = chunkFileContent(newMaterial);
+        if (ai && chunkTexts.length > 0) {
+          const embedPromises = chunkTexts.slice(0, 15).map(async (text) => {
+            const emb = await getEmbedding(ai, text);
+            return { text, embedding: emb };
+          });
+          newMaterial.chunks = await Promise.all(embedPromises);
+        }
+      } catch (chunkErr) {
+        console.warn("[Process Material] RAG chunking note:", chunkErr);
+      }
+
+      // 5. Authoritatively save to Supabase database (workspace_files & document_chunks)
+      if (validWsUuid) {
+        try {
+          const supabase = getSupabaseServerClient(effectiveAuthHeader);
+          if (supabase) {
+            // Upsert workspace row stub if not present
+            try {
+              await supabase.from('workspaces').upsert({
+                id: validWsUuid,
+                user_id: validUserUuid || null,
+                name: 'Workspace'
+              }, { onConflict: 'id', ignoreDuplicates: true });
+            } catch {}
+
+            // Save to workspace_files
+            const fileRow: Record<string, any> = {
+              id: validDocUuid,
+              workspace_id: validWsUuid,
+              name: resolvedTitle,
+              type: resourceType,
+              size: typeof size === 'number' ? size : 0,
+              url: (sourceUrl && !sourceUrl.startsWith('data:')) ? sourceUrl : '',
+              summary,
+              highlights: highlights,
+              transcription: newMaterial.transcription,
+              content_text: newMaterial.contentText,
+              formulas: formulas,
+              tags: newMaterial.tags,
+              status: 'indexed',
+              upload_date: new Date().toISOString(),
+              updated_at: new Date().toISOString()
+            };
+            if (validUserUuid) fileRow.user_id = validUserUuid;
+
+            await supabase.from('workspace_files').upsert(fileRow, { onConflict: 'id' });
+
+            // Also insert into document_chunks for pgvector / semantic retrieval if chunks exist
+            if (Array.isArray(newMaterial.chunks) && newMaterial.chunks.length > 0) {
+              for (let cIdx = 0; cIdx < newMaterial.chunks.length; cIdx++) {
+                const cObj = newMaterial.chunks[cIdx];
+                const chunkUuid = toValidUuid(`${generatedId}-chunk-${cIdx}`);
+                try {
+                  await supabase.from('document_chunks').upsert({
+                    id: chunkUuid,
+                    document_id: validDocUuid,
+                    workspace_id: validWsUuid,
+                    user_id: validUserUuid || null,
+                    text: cObj.text,
+                    source_type: resourceType,
+                    page_number: cIdx,
+                    topic: resolvedTitle
+                  }, { onConflict: 'id', ignoreDuplicates: true });
+
+                  if (cObj.embedding && Array.isArray(cObj.embedding)) {
+                    const vectorStr = '[' + cObj.embedding.join(',') + ']';
+                    await supabase.from('embeddings').upsert({
+                      chunk_id: chunkUuid,
+                      document_id: validDocUuid,
+                      workspace_id: validWsUuid,
+                      user_id: validUserUuid || null,
+                      vector: vectorStr
+                    }, { onConflict: 'chunk_id', ignoreDuplicates: true });
+                  }
+                } catch {}
+              }
+            }
+            console.log(`[Process Material] Successfully persisted and indexed "${resolvedTitle}" in Supabase for workspace ${workspaceId}.`);
+          }
+        } catch (dbSaveErr) {
+          console.warn("[Process Material] Supabase persistence notice:", dbSaveErr);
+        }
+      }
 
       res.json({
         success: true,
@@ -9217,9 +9437,9 @@ Your output MUST be a JSON object matching the following TypeScript schema:
           if (!f.transcription || f.transcription.length < 50) {
             try {
               const tr = await TranscriptProcessor.fetchTranscript(fileUrl);
-              if (tr && (tr.plainText || tr.fullText)) {
-                f.transcription = tr.plainText || tr.fullText;
-                f.summary = tr.summary || f.summary;
+              if (tr && tr.plainText) {
+                f.transcription = tr.plainText;
+                f.summary = tr.description ? tr.description.slice(0, 500) : f.summary;
               }
             } catch (vErr) {
               console.warn("[Generate Flashcards] Video transcript fetch notice:", vErr);
@@ -9235,9 +9455,9 @@ Your output MUST be a JSON object matching the following TypeScript schema:
           if (!src.transcription || src.transcription.length < 50) {
             try {
               const tr = await TranscriptProcessor.fetchTranscript(srcUrl);
-              if (tr && (tr.plainText || tr.fullText)) {
-                src.transcription = tr.plainText || tr.fullText;
-                src.summary = tr.summary || src.summary;
+              if (tr && tr.plainText) {
+                src.transcription = tr.plainText;
+                src.summary = tr.description ? tr.description.slice(0, 500) : src.summary;
               }
             } catch (vErr) {
               console.warn("[Generate Flashcards] Internet video transcript fetch notice:", vErr);

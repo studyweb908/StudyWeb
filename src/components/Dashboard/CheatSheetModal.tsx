@@ -22,6 +22,7 @@ import {
 import { jsPDF } from 'jspdf';
 import { Workspace } from './WorkspaceTypes';
 import { supabase } from '../../lib/supabase';
+import { toValidUuid } from '../../utils/uuid';
 
 export interface CheatSheetData {
   title: string;
@@ -284,6 +285,25 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
       const payload = await res.json().catch(() => null);
       if (res.ok && payload?.cheatSheet) {
         setCheatSheet(payload.cheatSheet);
+        if (supabase && workspace.id) {
+          (async () => {
+            try {
+              const uId = sessionData?.session?.user?.id;
+              if (uId) {
+                await supabase.from('cheat_sheets').upsert({
+                  workspace_id: toValidUuid(workspace.id),
+                  user_id: uId,
+                  title: payload.cheatSheet.title || `${workspace.name} Cheat Sheet`,
+                  subject: payload.cheatSheet.subject || workspace.subject || 'General',
+                  data: payload.cheatSheet,
+                  updated_at: new Date().toISOString()
+                }, { onConflict: 'workspace_id' });
+              }
+            } catch (csDbErr) {
+              console.warn('[CheatSheet] Notice: Supabase cheat_sheets table sync:', csDbErr);
+            }
+          })();
+        }
         return;
       }
       setCheatSheet(buildClientFallbackSheet());

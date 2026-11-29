@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { generateEmbedding } from '../utils/embeddings.js';
 import { getServerGeminiApiKey } from '../../utils/serverEnv.js';
+import { toValidUuid } from '../../utils/uuid.js';
 
 function sanitizeBearerHeader(authHeader?: string): string | undefined {
   if (!authHeader || typeof authHeader !== 'string' || authHeader.length >= 4000) return undefined;
@@ -86,6 +87,37 @@ export async function retrieveKnowledge(workspaceId: string, userId: string, que
            knowledgeContext += `[KNOWLEDGE NODE ${index + 1} | Confidence: ${(chunk.score * 100).toFixed(1)}%]\n${chunk.text}\n\n`;
         });
         return knowledgeContext;
+      }
+    }
+
+    // Direct fallback query to workspace_files table in Supabase
+    if (workspaceId) {
+      const normWsId = toValidUuid(workspaceId);
+      const { data: wsFiles } = await supabase
+        .from('workspace_files')
+        .select('id, name, type, summary, highlights, formulas, transcription, content_text')
+        .eq('workspace_id', normWsId)
+        .limit(12);
+
+      if (wsFiles && wsFiles.length > 0) {
+        let index = 1;
+        let retrievedCount = 0;
+        wsFiles.forEach((file: any) => {
+          const parts: string[] = [];
+          if (file.summary) parts.push(`Summary: ${file.summary}`);
+          if (Array.isArray(file.highlights) && file.highlights.length > 0) parts.push(`Key Takeaways:\n- ${file.highlights.join('\n- ')}`);
+          if (Array.isArray(file.formulas) && file.formulas.length > 0) parts.push(`Formulas & Equations:\n- ${file.formulas.join('\n- ')}`);
+          const body = file.transcription || file.content_text || '';
+          if (body) parts.push(`Document Content / OCR Notes:\n${body.slice(0, 8000)}`);
+          const textContent = parts.join('\n\n');
+          if (textContent) {
+            knowledgeContext += `[KNOWLEDGE NODE ${index++} | Source: "${file.name}"]\n${textContent}\n\n`;
+            retrievedCount++;
+          }
+        });
+        if (retrievedCount > 0) {
+          return knowledgeContext;
+        }
       }
     }
   } catch (err) {

@@ -30,6 +30,7 @@ import {
   Share2
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { toValidUuid } from '../../utils/uuid';
 import { Workspace, WorkspaceFile, WorkspaceNote, QuizQuestionItem } from './WorkspaceTypes';
 import InteractiveQuizRunner from './InteractiveQuizRunner';
 import {
@@ -853,6 +854,28 @@ export default function QuizCenterView({
           ...targetWs,
           quizzes: [...normalizedQuestions, ...(targetWs.quizzes || [])].slice(0, 80)
         });
+      }
+
+      // Also persist to Supabase quizzes table
+      if (supabase && targetWs?.id) {
+        (async () => {
+          try {
+            const { data: { session } } = await supabase.auth.getSession();
+            const uId = session?.user?.id;
+            if (uId) {
+              await supabase.from('quizzes').insert({
+                user_id: uId,
+                workspace_id: toValidUuid(targetWs.id),
+                title: sessionTitle,
+                questions: normalizedQuestions,
+                total_questions: normalizedQuestions.length,
+                score: 0
+              });
+            }
+          } catch (quizDbErr) {
+            console.warn('[QuizCenterView] Notice: Supabase quizzes table sync:', quizDbErr);
+          }
+        })();
       }
 
       recordUserActivity({

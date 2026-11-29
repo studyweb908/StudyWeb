@@ -1399,6 +1399,42 @@ export default function CameraNoteScannerModal({
         console.warn('Workspace sync notice on scan save:', syncErr);
       });
 
+      // Synchronously trigger Knowledge Engine / RAG indexing for AI Tutor and Quiz generation
+      try {
+        fetch('/api/study-materials/process', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspaceId: targetWs.id,
+            userId: resolvedUid || undefined,
+            name: resolvedSavedTitle,
+            type: 'image',
+            content: scanResult.extractedText,
+            url: (scanResult.dataUrl && !scanResult.dataUrl.startsWith('data:')) ? scanResult.dataUrl : undefined,
+            fileBase64: scanResult.base64 && scanResult.base64.length < 1_500_000 ? scanResult.base64 : undefined,
+            fileMimeType: scanResult.mimeType || 'image/jpeg'
+          })
+        }).catch(() => {});
+      } catch {}
+
+      // Save to scanned_notes table in Supabase if table exists
+      if (supabase && resolvedUid) {
+        (async () => {
+          try {
+            await supabase.from('scanned_notes').insert({
+              workspace_id: toValidUuid(targetWs.id),
+              user_id: resolvedUid,
+              title: resolvedSavedTitle,
+              content_text: scanResult.extractedText || '',
+              summary: scanResult.summary || '',
+              highlights: scanResult.highlights || [],
+              formulas: scanResult.formulas || [],
+              tags: scanResult.tags || ['Scan', 'Notes']
+            });
+          } catch {}
+        })();
+      }
+
       const intent = savePromptIntent;
       setIsSavedToWorkspace(true);
       setSavedWorkspaceName(targetWs.name);

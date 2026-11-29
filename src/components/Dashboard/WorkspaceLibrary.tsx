@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Image as ImageIcon, Globe, Sparkles, ArrowRight, Upload, Download, Link, Video, HardDrive, Clipboard, X, Loader2, Clock, Check, ChevronDown, Search, Trash2, FileText, Music, Lightbulb, BookOpen, HelpCircle, Info, Eye, ExternalLink, Calendar, Tag, SlidersHorizontal, Plus, Play, AlertCircle } from 'lucide-react';
+import { Image as ImageIcon, Globe, Sparkles, ArrowRight, Upload, Download, Link, Video, HardDrive, Clipboard, X, Loader2, Clock, Check, ChevronDown, Search, Trash2, FileText, Music, Lightbulb, BookOpen, HelpCircle, Info, Eye, ExternalLink, Calendar, Tag, SlidersHorizontal, Plus, Play, AlertCircle, Pencil } from 'lucide-react';
 import { Workspace, WorkspaceFile, WorkspaceNote } from './WorkspaceTypes';
 import { supabase } from '../../lib/supabase';
 import { fileUploadService, FileUploadService, FileUploadError } from '../../services/FileUploadService';
@@ -215,6 +215,62 @@ export default function WorkspaceLibrary({
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [editingTagsFile, setEditingTagsFile] = useState<WorkspaceFile | null>(null);
   const [customTagInput, setCustomTagInput] = useState('');
+
+  // Rename Material States & Handlers
+  const [renamingFile, setRenamingFile] = useState<WorkspaceFile | null>(null);
+  const [renameInput, setRenameInput] = useState('');
+  const [isSavingRename, setIsSavingRename] = useState(false);
+
+  const handleStartRename = (file: WorkspaceFile, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setRenamingFile(file);
+    setRenameInput(file.name);
+  };
+
+  const handleSaveRename = async (e?: React.SyntheticEvent) => {
+    e?.stopPropagation();
+    if (!renamingFile) return;
+    const cleanName = renameInput.trim();
+    if (!cleanName || cleanName === renamingFile.name) {
+      setRenamingFile(null);
+      return;
+    }
+    setIsSavingRename(true);
+    try {
+      const updatedFiles = (workspace.files || []).map((f) =>
+        f.id === renamingFile.id ? { ...f, name: cleanName } : f
+      );
+      if (onUpdateWorkspace) {
+        onUpdateWorkspace({
+          ...workspace,
+          files: updatedFiles
+        });
+      }
+      await WorkspaceSyncService.renameWorkspaceFile(workspace.id, renamingFile.id, cleanName);
+
+      window.dispatchEvent(
+        new CustomEvent('studyweb-toast', {
+          detail: {
+            title: 'Material Renamed',
+            badge: 'Workspace Updated',
+            message: `Renamed to "${cleanName}"`,
+            type: 'success'
+          }
+        })
+      );
+    } catch (renameErr) {
+      console.warn('Rename error:', renameErr);
+    } finally {
+      setIsSavingRename(false);
+      setRenamingFile(null);
+    }
+  };
+
+  const handleCancelRename = (e?: React.SyntheticEvent) => {
+    e?.stopPropagation();
+    setRenamingFile(null);
+    setRenameInput('');
+  };
 
   // Media Classification Helpers
   const isVideoFile = (f: WorkspaceFile) => {
@@ -471,6 +527,9 @@ export default function WorkspaceLibrary({
         );
 
         onAddFile(fileData);
+        WorkspaceSyncService.saveWorkspaceFile(workspace.id, fileData).catch((err) => {
+          console.warn('Background sync of uploaded file to workspace_files:', err);
+        });
         setPreviewFile(fileData);
         setIsUploading(false);
         setDriveCopyText('');
@@ -1176,6 +1235,9 @@ export default function WorkspaceLibrary({
         );
 
         onAddFile(fileData);
+        WorkspaceSyncService.saveWorkspaceFile(workspace.id, fileData).catch((err) => {
+          console.warn('Background sync of uploaded file to workspace_files:', err);
+        });
         setPreviewFile(fileData);
         setIsUploading(false);
       }, 2200);
@@ -1657,9 +1719,43 @@ export default function WorkspaceLibrary({
                       <Icon className="w-5 h-5" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <h4 className="text-sm font-bold text-slate-900 line-clamp-1 group-hover:text-indigo-600 transition-colors">
-                        {getNotebookLMDisplayTitle(file)}
-                      </h4>
+                      {renamingFile?.id === file.id ? (
+                        <div className="flex items-center gap-1.5 min-w-0 mb-1" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="text"
+                            value={renameInput}
+                            onChange={(e) => setRenameInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleSaveRename(e);
+                              if (e.key === 'Escape') handleCancelRename(e);
+                            }}
+                            autoFocus
+                            className="text-xs font-bold text-slate-900 bg-white border border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 px-2 py-1 rounded-lg w-full"
+                            placeholder="Material name..."
+                          />
+                          <button
+                            type="button"
+                            onClick={handleSaveRename}
+                            disabled={isSavingRename}
+                            className="p-1 bg-indigo-600 text-white rounded-md hover:bg-indigo-700 transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
+                            title="Save rename"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleCancelRename}
+                            className="p-1 bg-slate-100 text-slate-600 rounded-md hover:bg-slate-200 transition-colors shrink-0 cursor-pointer"
+                            title="Cancel"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <h4 className="text-sm font-bold text-slate-900 line-clamp-1 group-hover:text-indigo-600 transition-colors">
+                          {getNotebookLMDisplayTitle(file)}
+                        </h4>
+                      )}
                       <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[11px] font-medium text-slate-500">
                         <span className="font-bold uppercase text-slate-600">{file.type}</span>
                         <span>·</span>
@@ -1716,6 +1812,14 @@ export default function WorkspaceLibrary({
                         <Eye className="w-3 h-3" />
                         <span>Open</span>
                       </span>
+                      <button
+                        type="button"
+                        onClick={(e) => handleStartRename(file, e)}
+                        className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
+                        title="Rename this study material"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
                       {isUserUploadedFile(file) && (
                         <button
                           type="button"

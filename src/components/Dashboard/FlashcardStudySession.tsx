@@ -35,6 +35,7 @@ import {
 import { NavIcon } from './NavIcons';
 import { FlashcardItem, Workspace, WorkspaceFile, WorkspaceNote } from './WorkspaceTypes';
 import { supabase } from '../../lib/supabase';
+import { toValidUuid } from '../../utils/uuid';
 import { StudyTrackerService } from '../../services/StudyTrackerService';
 import { getActiveUserIdSync, recordUserActivity } from '../../utils/userActivity';
 import { addXp, useXpStats } from '../../utils/xpStorage';
@@ -787,6 +788,28 @@ export default function FlashcardStudySession({
           flashcards: nextCards
         });
         setActiveDeckId(`ws-${targetWs.id}`);
+
+        // Persist to Supabase flashcards table
+        if (supabase) {
+          (async () => {
+            try {
+              const { data: { session } } = await supabase.auth.getSession();
+              const uId = session?.user?.id;
+              if (uId) {
+                const rows = pendingOverview.cards.map((c: any) => ({
+                  user_id: uId,
+                  workspace_id: toValidUuid(targetWs.id),
+                  front: c.front || c.question || 'Concept',
+                  back: c.back || c.answer || '',
+                  difficulty: c.difficulty === 'Hard' ? 3 : c.difficulty === 'Easy' ? 1 : 2
+                }));
+                await supabase.from('flashcards').insert(rows);
+              }
+            } catch (fcDbErr) {
+              console.warn('[Flashcards] Notice: Supabase flashcards table sync:', fcDbErr);
+            }
+          })();
+        }
       }
     } else {
       const newDeck: SavedInternetDeck = {
