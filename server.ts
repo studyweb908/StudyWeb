@@ -4835,6 +4835,7 @@ STRICT SCAN NOTES EXTRACTION RULES:
 4. ${isMultiPage ? "Preserve page boundaries explicitly using '--- Page 1 ---', '--- Page 2 ---', etc. in the exact page order." : "Preserve headings, bullet points, tables, and step order."}
 5. For the title heading, extract ONLY the clean, concise academic topic name (e.g. # Photosynthesis, # Kinematics & Motion, # Organic Reaction Mechanisms). NEVER include generic filler phrases like "Notes on", "Summary of", "Lecture Notes", "Scanned Notes", or dates.
 6. If the image is completely blank, empty, or contains zero readable text/diagrams/equations, output EXACTLY the single token: [EMPTY_OR_UNREADABLE_IMAGE]
+7. Never fabricate errors, problems, or criticisms. Transcribe the educational content faithfully and objectively as written without declaring faults in the material.
 
 Output format (when readable content is present):
 # <Concise 2 to 5 word topic title naming ONLY the core subject/concept>
@@ -5036,7 +5037,7 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
 
         const highlights = nonEmptyLines.slice(0, 5);
         const formulas = nonEmptyLines
-          .filter((l) => /[=+\-*/^]|\\frac|\\sqrt|→|⇌/.test(l) && l.length < 140)
+          .filter((l) => isLegitFormula(l))
           .slice(0, 6);
 
         const formattedDocument = [
@@ -5100,6 +5101,55 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
     }
   });
 
+  // Helper: Strict formula validator to prevent plain text sentences, bullet points, or hyphens from being misclassified as formulas
+  function isLegitFormula(line: string): boolean {
+    if (!line || typeof line !== "string") return false;
+    const trimmed = line.replace(/^[-*•\d.)#]+\s*/, "").trim();
+    if (trimmed.length < 3 || trimmed.length > 140) return false;
+
+    // Explicit LaTeX expressions are formulas
+    if (/^\${1,2}[\s\S]+\${1,2}$/.test(trimmed) || /\\(frac|sqrt|sum|int|mathbf|mathrm|text|cdot|times)\{/.test(trimmed)) {
+      return true;
+    }
+
+    // Common English prose words that indicate natural language sentences rather than standalone formulas
+    const words = trimmed.toLowerCase().split(/[\s,;:()]+/);
+    const commonProseWords = new Set([
+      "the", "is", "are", "was", "were", "called", "breaks", "break", "down", "when",
+      "which", "that", "this", "these", "those", "with", "from", "into", "about",
+      "after", "before", "between", "through", "during", "without", "because",
+      "therefore", "note", "chapter", "section", "definition", "meaning", "refer",
+      "refers", "study", "material", "covers", "principles", "concepts", "key",
+      "relationship", "important", "remember", "step", "steps", "problem", "solution"
+    ]);
+    const proseCount = words.filter((w) => commonProseWords.has(w)).length;
+    if (proseCount >= 2) {
+      return false;
+    }
+
+    // Must contain genuine mathematical/chemical equation indicators
+    const hasRelation = /[=≈≠≤≥→⇌↔]|->|-->|<->|<=>/.test(trimmed);
+    const hasLatexSymbol = /\\[a-zA-Z]+/.test(trimmed);
+    const hasSuperSub = /\^[\d{]|[A-Za-z0-9]_[A-Za-z0-9{]/.test(trimmed);
+    const hasTrigOrMathFunc = /\b(sin|cos|tan|cot|sec|csc|log|ln|lim|det)\b/.test(trimmed);
+
+    if (hasRelation) {
+      const parts = trimmed.split(/[=≈≠≤≥→⇌↔]|->|-->|<->|<=>/);
+      if (parts.length >= 2 && parts[0].trim().length > 0 && parts[1].trim().length > 0) {
+        if (parts[0].split(/\s+/).length > 6 || parts[1].split(/\s+/).length > 8) {
+          return false;
+        }
+        return true;
+      }
+    }
+
+    if (hasLatexSymbol || hasSuperSub || hasTrigOrMathFunc) {
+      return true;
+    }
+
+    return false;
+  }
+
   // Helper: Comprehensive deterministic Lens answer generator when Gemini Vision is unavailable or API key auth fails
   function buildComprehensiveFallbackLensAnswer(
     op: string,
@@ -5128,7 +5178,7 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
     const plainParagraph = lines.join(" ").replace(/\s+/g, " ").trim();
     const sentences = plainParagraph.split(/(?<=[.!?])\s+/).filter((s) => s.length > 8);
     const keyPoints = (lines.length >= 2 ? lines : sentences).slice(0, 6);
-    const formulas = lines.filter((l) => /[=+\-*/^]|\\frac|\\sqrt|→|⇌/.test(l) && l.length < 160);
+    const formulas = lines.filter((l) => isLegitFormula(l) && l.length < 160);
 
     if (op === "short_summary") {
       const concise =
@@ -5207,8 +5257,7 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
         ...(formulas.length > 0
           ? formulas.map((f) => `- \`${f}\``)
           : [
-              "- No explicit symbolic equations were detected in the extracted text.",
-              `- **Key Relationship**: ${sentences[0] || `Refer to the primary definitions in ${headingLine}.`}`
+              "- No explicit symbolic equations were detected in this scanned note."
             ])
       ].join("\n");
     }
@@ -8429,41 +8478,46 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     }
   });
 
-  // Helper: Generate Fallback Flashcards dynamically from study materials
-  function generateFallbackFlashcards(notes: any[], files: any[], count: number, difficulty: 'Easy' | 'Medium' | 'Hard') {
+  // Helper: Generate Fallback Flashcards dynamically from study materials or internet topic
+  function generateFallbackFlashcards(
+    notes: any[],
+    files: any[],
+    count: number,
+    difficulty: 'Easy' | 'Medium' | 'Hard' | string,
+    fallbackTopic?: string
+  ) {
     const flashcards: any[] = [];
     let combinedText = "";
-    let topic = "General Study";
+    let topic = fallbackTopic || "General Study";
 
     if (notes && notes.length > 0) {
       combinedText += notes.map((n: any) => `${n.title} ${n.content}`).join(" ");
-      if (notes[0] && notes[0].title) {
+      if (!fallbackTopic && notes[0] && notes[0].title) {
         topic = notes[0].title;
       }
     }
     if (files && files.length > 0) {
       combinedText += files.map((f: any) => `${f.name} ${f.summary || ""} ${(f.highlights || []).join(" ")}`).join(" ");
-      if (files[0] && files[0].name) {
+      if (!fallbackTopic && files[0] && files[0].name) {
         topic = files[0].name.split('.')[0];
       }
     }
 
     // Default terms if there isn't enough parsed text
     const defaultPairs = [
-      { front: "What is the Feynman Technique?", back: "A learning method that involves explaining a concept in simple terms as if teaching it to a beginner, identifying gaps in your own understanding, and reviewing the source material." },
+      { front: `What is the core principle of ${topic}?`, back: `The foundational concept and primary mechanism that governs ${topic} in academic study.` },
       { front: "What is Active Recall?", back: "A highly efficient learning strategy where you stimulate your memory for a piece of information during the learning process, rather than passively reading or highlighting." },
       { front: "Explain Spaced Repetition.", back: "An evidence-based learning technique usually performed with flashcards, where cards are reviewed at increasing intervals as you master them (e.g., Box 1 studied daily, Box 2 every 3 days, Box 3 weekly)." },
-      { front: "What is Cornell Note-taking?", back: "A systematic format for condensing and organizing notes, dividing a page into a Note-taking Column, a Cue/Questions Column, and a Summary Section at the bottom." },
-      { front: "Define Pomodoro Technique.", back: "A time management method that uses a timer to break work down into intervals, traditionally 25 minutes in length, separated by short 5-minute breaks." },
-      { front: "What is the Pomodoro interval called?", back: "Each interval is known as a pomodoro, from the Italian word for tomato, after the tomato-shaped kitchen timer used by its creator." },
+      { front: "What is the Feynman Technique?", back: "A learning method that involves explaining a concept in simple terms as if teaching it to a beginner, identifying gaps in your own understanding, and reviewing the source material." },
+      { front: `How is ${topic} applied in problem solving?`, back: `By identifying the known variables, applying relevant formulas and laws, and verifying boundary conditions.` },
       { front: "What is Metacognition?", back: "The awareness and understanding of one's own thought processes, essentially 'thinking about thinking' to optimize self-directed learning and study habits." },
-      { front: "Explain Mnemonics.", back: "A system of plans or devices (like acronyms, visualizations, or rhyme formulas) used to improve and assist memory retention of complex lists or items." }
+      { front: "Explain Mnemonics.", back: "A system of plans or devices (like acronyms, visualizations, or rhyme formulas) used to improve and assist memory retention of complex lists or items." },
+      { front: "What is Cornell Note-taking?", back: "A systematic format for condensing and organizing notes, dividing a page into a Note-taking Column, a Cue/Questions Column, and a Summary Section at the bottom." }
     ];
 
     // Try to extract some terms from combinedText
     const extractedTerms: { front: string; back: string }[] = [];
     if (combinedText) {
-      // Look for patterns like "X is Y" or "X stands for Y" or "X: Y"
       const sentenceRegex = /([A-Z][a-zA-Z\s]{3,25})\s+(is|stands for|refers to|defines|represents)\s+([^.]+)\./g;
       let match;
       let iterations = 0;
@@ -8495,7 +8549,6 @@ Your output MUST be a JSON object matching the following TypeScript schema:
       });
     }
 
-    // Fill up if still less than count
     while (flashcards.length < count) {
       const randomDefault = defaultPairs[Math.floor(Math.random() * defaultPairs.length)];
       flashcards.push({
@@ -8512,115 +8565,159 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     return flashcards;
   }
 
-  // API Route: Generate Flashcards from Notes & Resources like NotebookLM
+  // API Route: Generate Flashcards from Notes & Resources or Internet Topics
   app.post("/api/generate-flashcards", async (req, res) => {
     try {
-      const { notes, files, count, difficulty, workspaceId } = req.body;
+      const { notes, files, count, difficulty, workspaceId, topic, sourceType } = req.body || {};
 
-      const hasNotes = notes && notes.length > 0;
-      const hasFiles = files && files.length > 0;
+      const hasNotes = Array.isArray(notes) && notes.length > 0;
+      const hasFiles = Array.isArray(files) && files.length > 0;
+      const hasTopic = typeof topic === "string" && topic.trim().length > 0;
 
-      if (!hasNotes && !hasFiles) {
-        res.status(400).json({ error: "No study notes or resource files were found in this active workspace. Please add notes or resources first." });
+      if (!hasNotes && !hasFiles && !hasTopic) {
+        res.status(400).json({
+          error: "Please provide a study topic or select notes/resources from your workspace to generate flashcards."
+        });
         return;
       }
 
-      const cardCount = count || 5;
+      const cardCount = Math.min(Math.max(Number(count) || 6, 3), 30);
       const diffLevel = difficulty || "Medium";
+      const resolvedTopic = hasTopic
+        ? topic.trim()
+        : notes?.[0]?.title || (files?.[0]?.name ? files[0].name.replace(/\.[^/.]+$/, "") : "General Study");
 
-      const apiKey = getGeminiApiKey();
-      if (!apiKey) {
-        console.warn("GEMINI_API_KEY not configured. Falling back to local flashcard generator.");
-        const fallbackCards = generateFallbackFlashcards(notes || [], files || [], cardCount, diffLevel);
-        res.json({ flashcards: fallbackCards });
+      const keyCandidates = getServerGeminiApiKeyCandidates();
+      if (keyCandidates.length === 0) {
+        console.warn("No Gemini API key configured. Falling back to local flashcard generator.");
+        const fallbackCards = generateFallbackFlashcards(notes || [], files || [], cardCount, diffLevel, resolvedTopic);
+        res.json({ flashcards: fallbackCards, topic: resolvedTopic });
         return;
       }
 
-      const ai = new GoogleGenAI({
-        apiKey,
-        apiVersion: "v1beta",
-        httpOptions: {
-          headers: {
-            "User-Agent": "aistudio-build",
-          }
-        }
-      });
+      const isInternetOrTopicOnly = sourceType === "internet" || (hasTopic && !hasNotes && !hasFiles);
+      let contextText = "";
 
-      const ragQuery = `Generate ${cardCount} ${diffLevel} difficulty active recall flashcards covering the most critical definitions, formulas, concepts, and facts.`;
-      const contextText = await performAdvancedRAG(ai, ragQuery, files, notes, 15, workspaceId, req.headers.authorization);
+      // Only run RAG if we have actual workspace materials
+      if (!isInternetOrTopicOnly && (hasFiles || hasNotes)) {
+        try {
+          const ragAi = new GoogleGenAI({
+            apiKey: keyCandidates[0].key,
+            apiVersion: "v1beta",
+            httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+          });
+          const ragQuery = `Generate ${cardCount} ${diffLevel} difficulty active recall flashcards covering definitions, formulas, concepts, and key facts.`;
+          contextText = await performAdvancedRAG(ragAi, ragQuery, files, notes, 15, workspaceId, req.headers.authorization);
+        } catch (ragErr) {
+          console.warn("[Flashcards RAG Warning]:", summarizeModelError(ragErr));
+          contextText = (notes || []).map((n: any) => `${n.title}: ${n.content}`).join("\n\n");
+        }
+      }
 
       const systemInstruction = `You are a high-performance academic tutor and Study Assistant modeled on NotebookLM.
-Your task is to generate high-quality, concept-based active recall flashcards from the provided study notes and/or indexed resources.
+Your task is to generate high-quality, concept-based active recall flashcards on the academic subject or materials provided.
 Generate exactly ${cardCount} flashcards at the specified difficulty level: "${diffLevel}".
 
 Each flashcard MUST satisfy:
-1. "front": A clear, thought-provoking question, key term, or conceptual prompt. Keep it highly focused.
-2. "back": A clear, concise, and factually accurate explanation, definition, or answer. Keep it directly relevant and easy to understand during active rehearsal.
-3. "topic": A very short categorizing label representing the specific subtopic/theme (e.g. "Photosynthesis", "Stoichiometry", "Feynman Method").
+1. "front": A clear, thought-provoking question, key term, or conceptual prompt. Keep it highly focused and unambiguous.
+2. "back": A clear, concise, and factually accurate explanation, definition, or answer. Keep it directly relevant and easy to understand during active recall rehearsal.
+3. "topic": A very short categorizing label representing the specific subtopic or theme (e.g. "${resolvedTopic}").
 4. "difficulty": Strictly set to "${diffLevel}".
 
 You MUST return a JSON object with a "flashcards" array containing your generated flashcard items matching the requested schema.`;
 
+      const prompt = isInternetOrTopicOnly
+        ? `Generate ${cardCount} high-yield, curriculum-aligned academic flashcards for the topic "${resolvedTopic}" at "${diffLevel}" difficulty. Cover the core definitions, formulas/equations, mechanisms, and exam test-points.`
+        : `Generate ${cardCount} high-quality flashcards of difficulty "${diffLevel}" based on the following materials for "${resolvedTopic}":\n\n${contextText || resolvedTopic}`;
 
-      const prompt = `Generate ${cardCount} high-quality flashcards of difficulty "${diffLevel}" based on the following materials:\n\n${contextText}`;
+      let cardsWithMetadata: any[] | null = null;
+      let lastErr: any = null;
 
-      const response = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: prompt,
-        config: {
-          systemInstruction,
-          temperature: 0.75,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              flashcards: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    front: { type: Type.STRING },
-                    back: { type: Type.STRING },
-                    topic: { type: Type.STRING },
-                    difficulty: { type: Type.STRING }
-                  },
-                  required: ["front", "back", "topic", "difficulty"]
-                }
+      for (let i = 0; i < keyCandidates.length; i++) {
+        const candidate = keyCandidates[i];
+        const ai = new GoogleGenAI({
+          apiKey: candidate.key,
+          apiVersion: "v1beta",
+          httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+        });
+
+        try {
+          const response = await ai.models.generateContent({
+            model: "gemini-3-flash-preview",
+            contents: prompt,
+            config: {
+              systemInstruction,
+              temperature: 0.65,
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  flashcards: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        front: { type: Type.STRING },
+                        back: { type: Type.STRING },
+                        topic: { type: Type.STRING },
+                        difficulty: { type: Type.STRING }
+                      },
+                      required: ["front", "back", "topic", "difficulty"]
+                    }
+                  }
+                },
+                required: ["flashcards"]
               }
-            },
-            required: ["flashcards"]
-          }
-        }
-      });
+            }
+          });
 
-      if (response && response.text) {
-        const data = JSON.parse(response.text.trim());
-        if (data && data.flashcards) {
-          const cardsWithMetadata = data.flashcards.map((c: any, i: number) => ({
-            id: `fc-ai-${Date.now()}-${i}`,
-            front: c.front,
-            back: c.back,
-            topic: c.topic || "General Study",
-            difficulty: c.difficulty || diffLevel,
-            box: 1,
-            bookmarked: false
-          }));
-          res.json({ flashcards: cardsWithMetadata });
-        } else {
-          throw new Error("Invalid response structure from Gemini API.");
+          if (response && response.text) {
+            const data = JSON.parse(response.text.trim());
+            if (data && Array.isArray(data.flashcards) && data.flashcards.length > 0) {
+              cardsWithMetadata = data.flashcards.map((c: any, idx: number) => ({
+                id: `fc-ai-${Date.now()}-${idx}`,
+                front: c.front,
+                back: c.back,
+                topic: c.topic || resolvedTopic,
+                difficulty: c.difficulty || diffLevel,
+                box: 1,
+                bookmarked: false
+              }));
+              break;
+            }
+          }
+        } catch (keyErr: any) {
+          lastErr = keyErr;
+          if (isAuthOrInvalidApiKeyError(keyErr)) {
+            continue;
+          }
+          break;
         }
-      } else {
-        throw new Error("No response text received from Gemini API.");
       }
+
+      if (cardsWithMetadata && cardsWithMetadata.length > 0) {
+        res.json({ flashcards: cardsWithMetadata, topic: resolvedTopic });
+        return;
+      }
+
+      console.warn("Flashcard generation model fell back to deterministic generator:", summarizeModelError(lastErr));
+      const fallbackCards = generateFallbackFlashcards(notes || [], files || [], cardCount, diffLevel, resolvedTopic);
+      res.json({ flashcards: fallbackCards, topic: resolvedTopic });
     } catch (error: any) {
       console.error("Error in /api/generate-flashcards, falling back:", error);
       try {
-        const fallbackCards = generateFallbackFlashcards(req.body.notes || [], req.body.files || [], req.body.count || 5, req.body.difficulty || "Medium");
-        res.json({ flashcards: fallbackCards });
+        const fallbackCards = generateFallbackFlashcards(
+          req.body?.notes || [],
+          req.body?.files || [],
+          req.body?.count || 6,
+          req.body?.difficulty || "Medium",
+          req.body?.topic || "General Study"
+        );
+        res.json({ flashcards: fallbackCards, topic: req.body?.topic || "General Study" });
       } catch (innerError: any) {
         console.error("Error in fallback flashcards:", innerError);
         res.status(500).json({
-          error: "Something went wrong. There is a server error. Please try again."
+          error: "Something went wrong generating flashcards. Please try again."
         });
       }
     }

@@ -892,7 +892,14 @@ export default function App() {
               className="w-full min-w-0"
             >
               <Suspense fallback={null}>
-                {activeTab === 'study-session' && <StudySessionView />}
+                {activeTab === 'study-session' && (
+                  <StudySessionView 
+                    workspaces={workspaces}
+                    activeWorkspace={activeWorkspace}
+                    onSelectWorkspace={handleSelectWorkspace}
+                    onUpdateWorkspace={handleUpdateWorkspace}
+                  />
+                )}
                 {activeTab === 'study-planner' && <StudyPlannerView />}
                 {activeTab === 'subjects' && <SubjectsView />}
                 {activeTab === 'resources' && <ResourcesView workspaces={workspaces} isLoading={isLoadingWorkspaces} />}

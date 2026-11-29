@@ -1,11 +1,28 @@
 import React from 'react';
-import ComingSoon from './ComingSoon';
+import FlashcardStudySession from './FlashcardStudySession';
+import { Workspace } from './WorkspaceTypes';
 
-export default function StudySessionView() {
+interface StudySessionViewProps {
+  workspaces?: Workspace[];
+  activeWorkspace?: Workspace | null;
+  onSelectWorkspace?: (ws: Workspace) => void;
+  onUpdateWorkspace?: (updatedFields: Partial<Workspace>) => void;
+}
+
+export default function StudySessionView({
+  workspaces = [],
+  activeWorkspace = null,
+  onSelectWorkspace,
+  onUpdateWorkspace
+}: StudySessionViewProps) {
   return (
-    <ComingSoon 
-      title="Study Session" 
-      description="Immersive focus timers, ambient soundscapes, and deep study analytics are currently under construction." 
-    />
+    <div className="w-full min-h-full">
+      <FlashcardStudySession
+        workspaces={workspaces}
+        activeWorkspace={activeWorkspace}
+        onSelectWorkspace={onSelectWorkspace}
+        onUpdateWorkspace={onUpdateWorkspace}
+      />
+    </div>
   );
 }
