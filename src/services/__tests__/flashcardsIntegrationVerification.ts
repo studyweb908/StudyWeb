@@ -53,8 +53,13 @@ async function runTests() {
     stdio: ['ignore', 'pipe', 'pipe']
   });
 
+  serverProc.stderr?.on('data', (d) => {
+    const msg = d.toString().trim();
+    if (msg) console.error('[Server Error Output]:', msg);
+  });
+
   try {
-    await waitForServer(`http://127.0.0.1:${port}/api/health`);
+    await waitForServer(`http://127.0.0.1:${port}/api/health`, 20000);
 
     // 2A. Test Internet Resources: "What is Newton's Law?" (MUST NOT return dummy Active Recall cards!)
     const newtonRes = await fetch(`http://127.0.0.1:${port}/api/generate-flashcards`, {
@@ -111,6 +116,25 @@ async function runTests() {
     assert(uploadData.coverageSummary && uploadData.coverageSummary.length > 15, 'Expected uploaded material coverageSummary');
     assert(Array.isArray(uploadData.flashcards) && uploadData.flashcards.length > 0, 'Expected uploaded material flashcards');
     console.log(`✅ Verified Uploaded Material generated ${uploadData.flashcards.length} flashcards & overview.`);
+
+    // 2C. Test Topic Grounded Fallback: "Thermodynamics"
+    const thermoRes = await fetch(`http://127.0.0.1:${port}/api/generate-flashcards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceType: 'internet',
+        internetTopic: 'Thermodynamics',
+        count: 4,
+        difficulty: 'Hard'
+      })
+    });
+    const thermoData: any = await thermoRes.json();
+    assert.strictEqual(thermoRes.ok, true, `Expected 200 OK for Thermodynamics, got ${thermoRes.status}`);
+    assert(Array.isArray(thermoData.flashcards) && thermoData.flashcards.length >= 4, 'Expected at least 4 flashcards');
+    const serializedThermo = JSON.stringify(thermoData.flashcards).toLowerCase();
+    assert(!serializedThermo.includes('active recall'), 'Must NEVER return dummy Active Recall');
+    assert(!serializedThermo.includes('pomodoro'), 'Must NEVER return dummy Pomodoro');
+    console.log(`✅ Verified "Thermodynamics" generated ${thermoData.flashcards.length} cards with zero dummy content.`);
 
     console.log('\nALL LIVE FLASHCARDS VERIFICATION CHECKS PASSED! 🚀');
   } finally {
