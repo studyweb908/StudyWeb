@@ -6,7 +6,7 @@ import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import { knowledgeRouter } from "./src/knowledge-engine/api.js";
 import { studyMaterialRouter, extractYouTubeInfo, scrapeWebPage, enrichUrlWithGeminiWebGrounding, isRawUrlOrPlaceholderName } from "./src/services/studyMaterialPipeline.js";
 import { TranscriptProcessor } from "./src/services/TranscriptProcessor.js";
-import { cleanNotebookLMTitle } from "./src/utils/notebookTitle.js";
+import { cleanNotebookLMTitle, deriveAcademicTitleFromContent, isRawUrlOrPlaceholderTitle, isRawSystemFilename } from "./src/utils/notebookTitle.js";
 import { toValidUuid } from "./src/utils/uuid.js";
 import { getServerGeminiApiKey, getServerGeminiApiKeyCandidates, diagnoseServerGeminiApiKey } from "./src/utils/serverEnv.js";
 import {
@@ -4765,10 +4765,11 @@ STRICT SCAN NOTES EXTRACTION RULES:
 2. Do NOT guess or fabricate unreadable handwriting. Mark any unreadable words or sections clearly as [Unclear text].
 3. Never alter numerical values or silently rewrite scientific/mathematical statements.
 4. ${isMultiPage ? "Preserve page boundaries explicitly using '--- Page 1 ---', '--- Page 2 ---', etc. in the exact page order." : "Preserve headings, bullet points, tables, and step order."}
-5. If the image is completely blank, empty, or contains zero readable text/diagrams/equations, output EXACTLY the single token: [EMPTY_OR_UNREADABLE_IMAGE]
+5. For the title heading, extract ONLY the clean, concise academic topic name (e.g. # Photosynthesis, # Kinematics & Motion, # Organic Reaction Mechanisms). NEVER include generic filler phrases like "Notes on", "Summary of", "Lecture Notes", "Scanned Notes", or dates.
+6. If the image is completely blank, empty, or contains zero readable text/diagrams/equations, output EXACTLY the single token: [EMPTY_OR_UNREADABLE_IMAGE]
 
 Output format (when readable content is present):
-# <Concise 3 to 6 word topic title reflecting the actual content>
+# <Concise 2 to 5 word topic title naming ONLY the core subject/concept>
 Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions, and formulas on the page without introducing unsupported information>
 
 <Full organized verbatim transcription of the scanned notes>`;
@@ -4880,17 +4881,27 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
 
         const lines = cleaned.split(/\r?\n/);
 
-        let extractedTitle = defaultTitle;
+        let extractedTitle = "";
         let extractedSummary = "";
         const bodyLines: string[] = [];
 
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i].trim();
-          if (i === 0 && line.startsWith("#")) {
-            const candidate = line.replace(/^#+\s*/, "").trim();
-            if (candidate.length >= 2 && candidate.length <= 90) {
-              extractedTitle = candidate;
+          if (!extractedTitle && /^#+\s+/.test(line)) {
+            const candidate = line.replace(/^#+\s*/, "").replace(/[*_`]/g, "").trim();
+            if (candidate.length >= 2 && candidate.length <= 90 && !isRawUrlOrPlaceholderTitle(candidate)) {
+              extractedTitle = cleanNotebookLMTitle(candidate, "", "image");
               continue;
+            }
+          }
+          if (!extractedTitle && /^(?:\*\*)?(?:title|topic|subject)(?:\*\*)?\s*[:—–-]\s*(.+)$/i.test(line)) {
+            const match = line.match(/^(?:\*\*)?(?:title|topic|subject)(?:\*\*)?\s*[:—–-]\s*(.+)$/i);
+            if (match && match[1]) {
+              const candidate = match[1].replace(/[*_`]/g, "").trim();
+              if (candidate.length >= 2 && candidate.length <= 90 && !isRawUrlOrPlaceholderTitle(candidate)) {
+                extractedTitle = cleanNotebookLMTitle(candidate, "", "image");
+                continue;
+              }
             }
           }
           if (!extractedSummary && /^(\*\*summary\*\*|summary)\s*:/i.test(line)) {
@@ -4901,6 +4912,11 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
         }
 
         const verbatimBody = bodyLines.join("\n").trim() || cleaned;
+
+        // If the AI title is still missing, generic, or has placeholder words, derive it directly from content
+        if (!extractedTitle || isRawUrlOrPlaceholderTitle(extractedTitle) || isRawSystemFilename(extractedTitle)) {
+          extractedTitle = deriveAcademicTitleFromContent(verbatimBody || extractedSummary, defaultTitle, "image");
+        }
         const cleanTitle = cleanNotebookLMTitle(extractedTitle || defaultTitle, "", "image");
         if (!extractedSummary) {
           const firstSentence = verbatimBody
@@ -4965,7 +4981,7 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
       });
     } catch (error: any) {
       console.warn("[OCR Endpoint Notice] /api/ocr/scan-note fallback:", summarizeModelError(error));
-      const cleanTitle = cleanNotebookLMTitle(defaultTitle || "Scanned Study Notes", "", "image");
+      const cleanTitle = cleanNotebookLMTitle(deriveAcademicTitleFromContent(name, "Scanned Notes", "image"), "", "image");
       const fallbackSummary = `This scanned study document ("${cleanTitle}") captures key concepts, definitions, and structured study notes for review.`;
       const fallbackBody = `### ${cleanTitle}\n- **Core Concepts**: Review the key definitions, formulas, and structured notes captured in "${cleanTitle}".`;
       res.status(200).json({
@@ -6505,6 +6521,46 @@ Return ONLY valid JSON matching the requested schema.`;
       quizzes = []
     } = req.body || {};
 
+    // 1. Hydrate and merge workspace files from Supabase if workspaceId is present
+    let enrichedFiles = Array.isArray(files) ? [...files] : [];
+    if (workspaceId) {
+      try {
+        const supabase = getSupabaseServerClient(req.headers.authorization);
+        if (supabase) {
+          const { data: dbFiles } = await supabase
+            .from('workspace_files')
+            .select('*')
+            .eq('workspace_id', toValidUuid(workspaceId));
+          if (dbFiles && dbFiles.length > 0) {
+            for (const dbf of dbFiles) {
+              const existing = enrichedFiles.find((f: any) => f.id === dbf.id || (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase()));
+              if (existing) {
+                existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
+                existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
+                existing.summary = existing.summary || dbf.summary;
+                existing.formulas = (Array.isArray(existing.formulas) && existing.formulas.length > 0) ? existing.formulas : dbf.formulas;
+                existing.highlights = (Array.isArray(existing.highlights) && existing.highlights.length > 0) ? existing.highlights : dbf.highlights;
+              } else {
+                enrichedFiles.push({
+                  id: dbf.id,
+                  name: dbf.name,
+                  type: dbf.type,
+                  summary: dbf.summary,
+                  transcription: dbf.transcription || dbf.content_text,
+                  contentText: dbf.content_text || dbf.transcription,
+                  formulas: dbf.formulas,
+                  highlights: dbf.highlights,
+                  url: dbf.url
+                });
+              }
+            }
+          }
+        }
+      } catch (dbErr) {
+        console.warn("[Generate Cheat Sheet] Supabase file enrichment notice:", dbErr);
+      }
+    }
+
     const buildLocalCheatSheet = () => {
       const keyFormulas: Array<{ name: string; formula: string; note: string }> = [];
       const coreDefinitions: Array<{ term: string; definition: string }> = [];
@@ -6512,7 +6568,7 @@ Return ONLY valid JSON matching the requested schema.`;
       const examTraps: Array<{ trap: string; howToAvoid: string }> = [];
       const lastMinuteChecklist: string[] = [];
 
-      (Array.isArray(files) ? files : []).forEach((f: any) => {
+      enrichedFiles.forEach((f: any) => {
         const fname = String(f?.name || "Material").replace(/\.[^/.]+$/, "");
         if (Array.isArray(f?.formulas)) {
           f.formulas.slice(0, 6).forEach((eq: any, idx: number) => {
@@ -6530,6 +6586,23 @@ Return ONLY valid JSON matching the requested schema.`;
         }
         const body = String(f?.summary || f?.transcription || f?.contentText || f?.content_text || "").trim();
         if (body) {
+          // Direct extraction of mathematical and scientific equations from file body text
+          if (keyFormulas.length < 8) {
+            const formulaMatches = body.match(/(?:[A-Za-z0-9\s()^_{}\\]+\s*=\s*[^.\n,;]{2,60})|(?:\$[^$]+\$)|(?:\\frac\{[^}]+\}\{[^}]+\})/g);
+            if (formulaMatches) {
+              for (const fm of formulaMatches.slice(0, 5)) {
+                const cleaned = fm.replace(/^\$|\$$/g, "").trim();
+                if (cleaned.length >= 3 && cleaned.length <= 80 && /[=+\-*/^]/.test(cleaned) && !keyFormulas.some(kf => kf.formula === cleaned)) {
+                  keyFormulas.push({
+                    name: `${fname} Equation`,
+                    formula: cleaned,
+                    note: "Verify variables and SI units before calculating."
+                  });
+                }
+              }
+            }
+          }
+
           const sentences = body.split(/(?<=[.!?])\s+/).filter((s) => s.length > 25 && s.length < 220);
           for (const s of sentences.slice(0, 8)) {
             const defMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,40}?)\s+(?:is defined as|is|are|refers to|means|states that)\s+(.+)$/);
@@ -6596,7 +6669,7 @@ Return ONLY valid JSON matching the requested schema.`;
     };
 
     try {
-      const hasFiles = Array.isArray(files) && files.length > 0;
+      const hasFiles = enrichedFiles.length > 0;
       const hasNotes = Array.isArray(notes) && notes.length > 0;
 
       const apiKey = getGeminiApiKey();
@@ -6613,27 +6686,30 @@ Return ONLY valid JSON matching the requested schema.`;
       let ragText = "";
       if (hasFiles || hasNotes) {
         try {
-          ragText = await performAdvancedRAG(
+          const rawRag = await performAdvancedRAG(
             ai,
             `Extract all key formulas, equations, core definitions, diagram breakdowns, and common exam traps for a 1-page cheat sheet on ${workspaceName} (${subject}).`,
-            files,
+            enrichedFiles,
             notes,
             24,
             workspaceId,
             req.headers.authorization
           );
+          if (rawRag && !rawRag.includes("No documents or notes exist")) {
+            ragText = rawRag;
+          }
         } catch (ragErr: any) {
           console.warn("[Generate Cheat Sheet] RAG retrieval skipped:", summarizeModelError(ragErr));
         }
       }
 
-      const directFilesContext = (Array.isArray(files) ? files : [])
-        .slice(0, 8)
+      const directFilesContext = enrichedFiles
+        .slice(0, 10)
         .map((f: any, idx: number) => {
           const textBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
           const hl = Array.isArray(f.highlights) ? f.highlights.join("; ") : "";
           const eqs = Array.isArray(f.formulas) ? f.formulas.join("; ") : "";
-          return `Material #${idx + 1}: "${f.name || "File"}"\n${textBody.slice(0, 5000)}${hl ? `\nHighlights: ${hl}` : ""}${eqs ? `\nFormulas: ${eqs}` : ""}`;
+          return `=== Workspace Material #${idx + 1}: "${f.name || "File"}" (${f.type || "document"}) ===\nContent:\n${textBody.slice(0, 8000)}${hl ? `\nKey Highlights: ${hl}` : ""}${eqs ? `\nExtracted Formulas: ${eqs}` : ""}`;
         })
         .join("\n\n");
 
@@ -6648,12 +6724,14 @@ Return ONLY valid JSON matching the requested schema.`;
         .join("\n");
 
       const systemInstruction = `You are an elite academic revision-sheet designer.
-Create a crisp, ultra-high-yield ONE-PAGE Last-Minute Cheat Sheet / Formula Sheet for "${workspaceName}" (${subject}).
+Your #1 objective is to CAREFULLY READ AND DEEPLY ANALYZE ALL workspace study materials provided below.
+Extract the ACTUAL formulas (with exact notation, variable definitions, and SI units), core definitions, diagram/process steps, and common exam traps directly from the supplied workspace notes, transcription text, and files.
+
 Rules:
+- Ground all formulas, definitions, and concepts directly in the provided workspace materials.
+- Extract real formulas and equations (e.g. mathematical, physical, or chemical relations) found in the text.
 - Keep every entry concise, dense, and exam-ready so it fits cleanly on a single printable A4/Letter page.
-- Extract real formulas (with variable meanings/units), core definitions, key diagram/process breakdowns, and common exam traps/mistakes students make.
-- If workspace materials are provided, ground everything strictly in them. If no files are uploaded yet, create a high-yield 1-page revision sheet strictly covering the topic "${workspaceName}" (${subject}).
-- Return ONLY valid JSON matching the schema.`;
+- Return ONLY valid JSON strictly matching the schema.`;
 
       const contextPayload = [
         directFilesContext,
@@ -6670,7 +6748,7 @@ Rules:
           : `Build a high-yield 1-Page Cheat Sheet for "${workspaceName}" (Subject: ${subject}) including key formulas, core definitions, concept breakdowns, exam traps, and a revision checklist.`
       }];
 
-      for (const f of (Array.isArray(files) ? files : []).slice(0, 3)) {
+      for (const f of enrichedFiles.slice(0, 3)) {
         let rawB64 = String(f.fileBase64 || "");
         const mime = String(f.fileMimeType || "");
         if (rawB64.includes(";base64,")) rawB64 = rawB64.split(";base64,")[1];

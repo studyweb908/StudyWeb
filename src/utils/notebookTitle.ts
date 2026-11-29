@@ -1,8 +1,9 @@
 /**
  * NotebookLM-style automatic title resolution and cleaning utilities.
- * Ensures that any uploaded YouTube video, web link, or document is given a clean,
- * human-readable academic title (e.g. "The Happy Prince – Class 9th") and never
- * displays a raw URL (https://www...) or generic placeholder as its name.
+ * Ensures that any uploaded YouTube video, web link, scanned note, or document is given a clean,
+ * human-readable academic title (e.g. "Photosynthesis & Light Reactions", "Newton's Laws of Motion")
+ * and never displays raw URLs, generic placeholder titles, or redundant filler phrases like
+ * "Notes on...", "Scanned Notes (date)", "Study Material for...", etc.
  */
 
 export function isRawUrlOrPlaceholderTitle(name?: string | null): boolean {
@@ -33,8 +34,20 @@ export function isRawUrlOrPlaceholderTitle(name?: string | null): boolean {
     lower === 'educational video lecture' ||
     lower === 'video lecture' ||
     lower === 'resource' ||
+    lower === 'scanned notes' ||
+    lower === 'scanned study notes' ||
+    lower === 'scanned note' ||
+    lower === 'scanned document' ||
+    lower === 'study notes' ||
+    lower === 'lecture notes' ||
+    lower === 'study material' ||
+    lower === 'document' ||
+    lower === 'attachment' ||
+    lower === 'new file' ||
     /^youtube video\s*\([a-z0-9_-]+\)$/i.test(trimmed) ||
-    /^(video|link|url|source)\s*:\s*https?:\/\//i.test(trimmed)
+    /^(video|link|url|source)\s*:\s*https?:\/\//i.test(trimmed) ||
+    /^scanned\s+(?:study\s+)?notes?\s*(?:\([^)]*\))?$/i.test(trimmed) ||
+    /^(?:study|lecture|class|chapter)?\s*notes?\s*(?:\([^)]*\))?$/i.test(trimmed)
   ) {
     return true;
   }
@@ -49,8 +62,8 @@ export function isRawUrlOrPlaceholderTitle(name?: string | null): boolean {
 
 /**
  * Checks whether a document filename looks like a raw camera/scanner/system filename
- * (e.g. "IMG_20260312.jpg", "scan_001.pdf", "document_final_v2.pdf") that should be
- * replaced by the AI-analyzed title of the material.
+ * (e.g. "IMG_20260312.jpg", "scan_001.pdf", "PXL_20261129.jpg") that should be
+ * replaced by the AI-analyzed academic title of the material.
  */
 export function isRawSystemFilename(name?: string | null): boolean {
   if (!name || typeof name !== 'string') return true;
@@ -62,8 +75,9 @@ export function isRawSystemFilename(name?: string | null): boolean {
 
   // Camera / screenshot / WhatsApp / scanner patterns
   if (
-    /^(img|dsc|scan|doc|file|image|video|audio|recording|screenshot|whatsapp|pxl|vid|aud)[-_~\s]*\d+/i.test(withoutExt) ||
+    /^(img|dsc|scan|doc|file|image|video|audio|recording|screenshot|screen\s*shot|whatsapp(?:\s*image)?|pxl|vid|aud|photo|pic|cam)[-_~\s]*\d+/i.test(withoutExt) ||
     /^[0-9a-f]{8,}(-[0-9a-f]{4,})*$/i.test(withoutExt) ||
+    /^\d{4}[-_]?\d{2}[-_]?\d{2}/.test(withoutExt) ||
     /^\d{6,}$/.test(withoutExt)
   ) {
     return true;
@@ -152,9 +166,25 @@ function toTitleCase(str: string): string {
     .split(/\s+/)
     .map((word, index) => {
       if (!word) return word;
-      // Preserve words that already have intentional uppercase (e.g., "CBSE", "DNA", "ATP", "II")
+      // Preserve words that already have intentional uppercase (e.g., "CBSE", "DNA", "ATP", "II", "RNA", "SI", "USA")
       if (word.length > 1 && word === word.toUpperCase() && /[A-Z]/.test(word)) {
         return word;
+      }
+      if (word.includes('-')) {
+        return word
+          .split('-')
+          .map((subWord, subIdx) => {
+            if (!subWord) return subWord;
+            if (subWord.length > 1 && subWord === subWord.toUpperCase() && /[A-Z]/.test(subWord)) {
+              return subWord;
+            }
+            const subLower = subWord.toLowerCase();
+            if ((index > 0 || subIdx > 0) && minorWords.has(subLower)) {
+              return subLower;
+            }
+            return subLower.charAt(0).toUpperCase() + subLower.slice(1);
+          })
+          .join('-');
       }
       const lower = word.toLowerCase();
       if (index > 0 && minorWords.has(lower)) {
@@ -166,11 +196,14 @@ function toTitleCase(str: string): string {
 }
 
 /**
- * Cleans any raw title (from YouTube, webpage <title>, Gemini, or filename)
- * into a crisp, NotebookLM-style title.
- * Example:
- *   "Class 9th English | The Happy Prince Full Chapter Explanation | CBSE 2025 - YouTube https://youtu.be/xyz"
- *   -> "The Happy Prince – Class 9th English"
+ * Cleans any raw title (from YouTube, webpage <title>, Gemini OCR, or filename)
+ * into a crisp, NotebookLM-style title without unnecessary filler words or noise.
+ * Examples:
+ *   "Scanned Notes (Nov 29, 07:36 AM)" -> derived from content
+ *   "Lecture Notes on Organic Reaction Mechanisms" -> "Organic Reaction Mechanisms"
+ *   "Study Material - Laws of Motion" -> "Laws of Motion"
+ *   "Comprehensive Study Guide on Photosynthesis" -> "Photosynthesis"
+ *   "The_Happy_Prince_Class_9.pdf" -> "The Happy Prince – Class 9"
  */
 export function cleanNotebookLMTitle(
   rawTitle?: string | null,
@@ -206,14 +239,30 @@ export function cleanNotebookLMTitle(
   title = title.replace(/#[a-zA-Z0-9_]+/g, '').trim();
 
   // 4. Clean file extensions if it looks like a filename (e.g., "The_Happy_Prince_Class_9.pdf")
-  if (/\.(pdf|docx?|pptx?|xlsx?|mp4|mp3|wav|m4a|webm|mov|txt|md)$/i.test(title)) {
-    title = title.replace(/\.(pdf|docx?|pptx?|xlsx?|mp4|mp3|wav|m4a|webm|mov|txt|md)$/i, '');
+  if (/\.(pdf|docx?|pptx?|xlsx?|mp4|mp3|wav|m4a|webm|mov|txt|md|jpe?g|png|webp|gif|bmp|svg|heic)$/i.test(title)) {
+    title = title.replace(/\.(pdf|docx?|pptx?|xlsx?|mp4|mp3|wav|m4a|webm|mov|txt|md|jpe?g|png|webp|gif|bmp|svg|heic)$/i, '');
     if (!/\s/.test(title) && /[_-]/.test(title)) {
       title = toTitleCase(title.replace(/[_-]+/g, ' '));
     }
   }
 
-  // 5. Clean pipe-separated or noisy YouTube titles into NotebookLM style
+  // 5. Aggressively strip unnecessary filler prefixes (e.g. "Scanned Notes on...", "Lecture Notes on...", "Comprehensive Guide to...")
+  const fillerPrefixRegex = /^(?:scanned\s+(?:study\s+)?notes?|lecture\s+notes?|study\s+notes?|class\s+notes?|chapter\s+notes?|study\s+material|lecture|notes?|summary\s+of|brief\s+summary\s+of|chapter\s+summary\s+of|overview\s+of|an\s+overview\s+of|introduction\s+to|intro\s+to|comprehensive\s+(?:study\s+)?guide\s+(?:to|for|on)|(?:a\s+)?guide\s+(?:to|for|on)|detailed\s+notes\s+on|detailed\s+analysis\s+of|analysis\s+of|document\s+title|title|topic|subject)\s*[:—–-]?\s*(?:on|for|about|of|:|-|–|—)?\s*/i;
+
+  let cleanedPrefix = title.replace(fillerPrefixRegex, '').trim();
+  if (cleanedPrefix.length >= 3 && !isRawUrlOrPlaceholderTitle(cleanedPrefix)) {
+    title = cleanedPrefix;
+  }
+
+  // 6. Strip trailing dates and timestamps like "(Nov 29, 07:36 AM)" or "(2026-11-29)" or "(Copy)"
+  title = title
+    .replace(/\s*\((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d{1,2}[/-]\d{1,2}|\d{4})[^\)]*\)$/i, '')
+    .replace(/\s*\(\d{1,2}:\d{2}(?:\s*[ap]m)?\)$/i, '')
+    .replace(/\s*\(\d+\)$/, '')
+    .replace(/\s*[-_]\s*copy$/i, '')
+    .trim();
+
+  // 7. Clean pipe-separated or noisy YouTube titles into NotebookLM style
   // e.g. "Class 9 English | The Happy Prince | Full Chapter Summary | Magnet Brains"
   if (title.includes('|')) {
     const parts = title
@@ -262,11 +311,98 @@ export function cleanNotebookLMTitle(
     return extractFallbackTitleFromUrl(sourceUrl, type);
   }
 
-  if (title.length > 90) {
-    title = title.slice(0, 87).trim() + '...';
+  if (title.length > 85) {
+    title = title.slice(0, 82).trim() + '...';
   }
 
-  return title;
+  return toTitleCase(title);
+}
+
+/**
+ * Analyzes document or scanned note content (extracted OCR text, markdown headings, or AI summary)
+ * to derive a clean, meaningful, concise academic topic title (2-6 words).
+ * Used when the filename is poor or generic (e.g., "IMG_1234.jpg", "Scanned Notes (date)", "document.pdf").
+ */
+export function deriveAcademicTitleFromContent(
+  content?: string | null,
+  fallbackName?: string,
+  type?: string
+): string {
+  if (!content || typeof content !== 'string') {
+    return cleanNotebookLMTitle(fallbackName, undefined, type);
+  }
+
+  const trimmed = content.trim();
+  if (trimmed.length < 10) {
+    return cleanNotebookLMTitle(fallbackName, undefined, type);
+  }
+
+  const lines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+  // 1. Look for explicit Markdown headings: "# Topic Name" or "## Topic Name"
+  for (const line of lines.slice(0, 15)) {
+    if (/^#+\s+/.test(line)) {
+      const candidate = line.replace(/^#+\s*/, '').replace(/[*_`]/g, '').trim();
+      const cleaned = cleanNotebookLMTitle(candidate, undefined, type);
+      if (cleaned && cleaned.length >= 3 && cleaned.length <= 80 && !isRawUrlOrPlaceholderTitle(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+
+  // 2. Look for explicit title or topic markers: "**Topic:** ...", "Title: ...", "**Title:** ..."
+  for (const line of lines.slice(0, 15)) {
+    const markerMatch = line.match(/^(?:\*\*)?(?:topic|title|subject|concept|chapter)(?:\*\*)?\s*[:—–-]\s*(.+)$/i);
+    if (markerMatch && markerMatch[1]) {
+      const candidate = markerMatch[1].replace(/[*_`]/g, '').trim();
+      const cleaned = cleanNotebookLMTitle(candidate, undefined, type);
+      if (cleaned && cleaned.length >= 3 && cleaned.length <= 80 && !isRawUrlOrPlaceholderTitle(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+
+  // 3. Look for the first meaningful non-meta heading-like line
+  for (const line of lines.slice(0, 10)) {
+    const cleanLine = line.replace(/^[-*•\d.)#\s]+/, '').replace(/[*_`]/g, '').trim();
+    if (
+      cleanLine.length >= 4 &&
+      cleanLine.length <= 70 &&
+      /[a-zA-Z]{3,}/.test(cleanLine) &&
+      !/^(summary|table of contents|introduction|overview|page \d+|date|notes?|scanned note)/i.test(cleanLine)
+    ) {
+      const cleaned = cleanNotebookLMTitle(cleanLine, undefined, type);
+      if (cleaned && !isRawUrlOrPlaceholderTitle(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+
+  // 4. Try extracting from first sentence of summary
+  const firstSentence = trimmed
+    .replace(/^#+\s+/gm, '')
+    .split(/(?<=[.!?])\s+|\n+/)[0]
+    ?.replace(/^[-*•\d.)\s]+/, '')
+    ?.replace(/[*_`]/g, '')
+    ?.trim();
+
+  if (firstSentence && firstSentence.length >= 6) {
+    // If the sentence mentions "covers X", "about X", "explaining X"
+    const topicMatch = firstSentence.match(/(?:covers|explains|discusses|about|focuses on|introducing)\s+([^,.;]{4,60})/i);
+    if (topicMatch && topicMatch[1]) {
+      const cleaned = cleanNotebookLMTitle(topicMatch[1].trim(), undefined, type);
+      if (cleaned && !isRawUrlOrPlaceholderTitle(cleaned)) {
+        return cleaned;
+      }
+    }
+    const shortCandidate = firstSentence.slice(0, 50).trim();
+    const cleaned = cleanNotebookLMTitle(shortCandidate, undefined, type);
+    if (cleaned && !isRawUrlOrPlaceholderTitle(cleaned)) {
+      return cleaned;
+    }
+  }
+
+  return cleanNotebookLMTitle(fallbackName, undefined, type);
 }
 
 /**
@@ -325,19 +461,30 @@ export async function resolveQuickLinkTitleClient(url: string, type?: string): P
 
 /**
  * Guaranteed UI display helper for any WorkspaceFile.
- * Never returns a raw URL (https://www...) even if an older un-repaired record exists in state.
+ * Never returns raw URLs or poor generic placeholder filenames like "IMG_20261129.jpg" or "Scanned Notes (date)".
  */
 export function getNotebookLMDisplayTitle(file: {
   name?: string | null;
   url?: string | null;
   type?: string;
   summary?: string | null;
+  transcription?: string | null;
+  contentText?: string | null;
 }): string {
   if (!file) return 'Study Material';
 
-  // If file.name is already a valid non-URL title, clean and return it
-  if (file.name && !isRawUrlOrPlaceholderTitle(file.name)) {
+  // If file.name is a clean, non-system, non-placeholder title, clean and return it
+  if (file.name && !isRawUrlOrPlaceholderTitle(file.name) && !isRawSystemFilename(file.name)) {
     return cleanNotebookLMTitle(file.name, file.url, file.type);
+  }
+
+  // If file.name looks generic (e.g. "IMG_1234.jpg", "Scanned Notes (Nov 29)"), derive title from content
+  const content = file.summary || file.transcription || file.contentText;
+  if (content && typeof content === 'string' && content.length > 15) {
+    const derived = deriveAcademicTitleFromContent(content, file.name || undefined, file.type);
+    if (derived && !isRawUrlOrPlaceholderTitle(derived)) {
+      return derived;
+    }
   }
 
   // Otherwise try to extract a quoted title from summary if available

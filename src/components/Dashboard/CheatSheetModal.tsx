@@ -65,9 +65,26 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
       }
       const body = String(f.summary || f.transcription || f.contentText || '').trim();
       if (body) {
+        // Extract mathematical and scientific equations directly from text
+        if (keyFormulas.length < 8) {
+          const formulaMatches = body.match(/(?:[A-Za-z0-9\s()^_{}\\]+\s*=\s*[^.\n,;]{2,60})|(?:\$[^$]+\$)|(?:\\frac\{[^}]+\}\{[^}]+\})/g);
+          if (formulaMatches) {
+            for (const fm of formulaMatches.slice(0, 4)) {
+              const cleaned = fm.replace(/^\$|\$$/g, '').trim();
+              if (cleaned.length >= 3 && cleaned.length <= 80 && /[=+\-*/^]/.test(cleaned) && !keyFormulas.some(kf => kf.formula === cleaned)) {
+                keyFormulas.push({
+                  name: `${fname} Equation`,
+                  formula: cleaned,
+                  note: 'Verify variables and SI units.'
+                });
+              }
+            }
+          }
+        }
+
         const sentences = body.split(/(?<=[.!?])\s+/).filter((s) => s.length > 25 && s.length < 220);
         for (const s of sentences.slice(0, 6)) {
-          const defMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,40}?)\s+(?:is defined as|is|are|refers to|means)\s+(.+)$/);
+          const defMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,40}?)\s+(?:is defined as|is|are|refers to|means|states that)\s+(.+)$/);
           if (defMatch && coreDefinitions.length < 6) {
             coreDefinitions.push({ term: defMatch[1].trim(), definition: defMatch[2].trim() });
           } else if (keyDiagramsAndConcepts.length < 6) {
@@ -134,7 +151,37 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
       const { data: sessionData } = await supabase.auth.getSession();
       const token = sessionData?.session?.access_token;
 
-      const compactFiles = (workspace.files || []).slice(0, 8).map((f) => {
+      let filesToUse = workspace.files || [];
+      try {
+        const needsHydration = filesToUse.some(f => !f.transcription && !f.contentText);
+        if (needsHydration && workspace.id) {
+          const { data: dbFiles } = await supabase
+            .from('workspace_files')
+            .select('*')
+            .eq('workspace_id', workspace.id);
+          if (dbFiles && dbFiles.length > 0) {
+            const dbMap = new Map(dbFiles.map((df: any) => [df.id, df]));
+            filesToUse = filesToUse.map(f => {
+              const fromDb = dbMap.get(f.id);
+              if (fromDb) {
+                return {
+                  ...f,
+                  summary: f.summary || fromDb.summary,
+                  transcription: f.transcription || fromDb.transcription || fromDb.content_text,
+                  contentText: f.contentText || fromDb.content_text || fromDb.transcription,
+                  formulas: (f.formulas && f.formulas.length > 0) ? f.formulas : fromDb.formulas,
+                  highlights: (f.highlights && f.highlights.length > 0) ? f.highlights : fromDb.highlights
+                };
+              }
+              return f;
+            });
+          }
+        }
+      } catch (hydrateErr) {
+        console.warn('Hydration notice for cheat sheet:', hydrateErr);
+      }
+
+      const compactFiles = filesToUse.slice(0, 10).map((f) => {
         let hydratedB64 = typeof f.fileBase64 === 'string' ? f.fileBase64 : undefined;
         let hydratedMime = f.fileMimeType;
         if (!hydratedB64 && typeof f.url === 'string' && f.url.startsWith('data:')) {

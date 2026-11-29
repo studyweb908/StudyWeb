@@ -23,6 +23,12 @@ import { supabase } from '../../lib/supabase';
 import { Workspace, WorkspaceFile } from './WorkspaceTypes';
 import MarkdownMathRenderer from './MarkdownMathRenderer';
 import { toValidUuid } from '../../utils/uuid';
+import {
+  cleanNotebookLMTitle,
+  deriveAcademicTitleFromContent,
+  isRawUrlOrPlaceholderTitle,
+  isRawSystemFilename
+} from '../../utils/notebookTitle';
 import { WorkspaceSyncService } from '../../services/WorkspaceSyncService';
 import {
   OCRService,
@@ -1155,11 +1161,17 @@ export default function CameraNoteScannerModal({
       setIsExtractingOcr(false);
       setScanResult((prev) => {
         if (!prev) return prev;
+        const rawCandidate = ocrResult.title || prev.title;
+        const candidateTitle =
+          rawCandidate && !isRawUrlOrPlaceholderTitle(rawCandidate) && !isRawSystemFilename(rawCandidate)
+            ? rawCandidate
+            : deriveAcademicTitleFromContent(ocrResult.extractedText || resolvedSummary, prev.title, 'image');
+        const resolvedTitle = cleanNotebookLMTitle(candidateTitle, undefined, 'image');
         return {
           ...prev,
           tempId: ocrResult.id || prev.tempId,
           extractedText: ocrResult.extractedText || prev.extractedText,
-          title: ocrResult.title || prev.title,
+          title: resolvedTitle || prev.title,
           summary: resolvedSummary || prev.summary,
           highlights: ocrResult.highlights?.length ? ocrResult.highlights : prev.highlights,
           formulas: ocrResult.formulas?.length ? ocrResult.formulas : prev.formulas,
@@ -1338,9 +1350,16 @@ export default function CameraNoteScannerModal({
               ? workspaces[0]
               : onCreateWorkspaceByName('Scanned Study Notes', 'Scanned Notes')));
 
+      const rawCandidate = scanResult.title;
+      const candidateTitle =
+        rawCandidate && !isRawUrlOrPlaceholderTitle(rawCandidate) && !isRawSystemFilename(rawCandidate)
+          ? rawCandidate
+          : deriveAcademicTitleFromContent(scanResult.extractedText || scanResult.summary, scanResult.title, 'image');
+      const resolvedSavedTitle = cleanNotebookLMTitle(candidateTitle, undefined, 'image') || scanResult.title;
+
       const wsFileObj: WorkspaceFile = {
         id: scanResult.tempId,
-        name: scanResult.title,
+        name: resolvedSavedTitle,
         size: scanResult.sizeFormatted,
         type: 'image',
         uploadDate: new Date().toISOString(),
@@ -1358,7 +1377,7 @@ export default function CameraNoteScannerModal({
 
       const draftPayload: ScannedNoteDraftPayload = {
         id: scanResult.tempId,
-        name: scanResult.title,
+        name: resolvedSavedTitle,
         size: scanResult.sizeFormatted,
         type: 'image',
         content: scanResult.extractedText,

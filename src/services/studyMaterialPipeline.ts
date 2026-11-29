@@ -4,7 +4,7 @@ import { createClient } from '@supabase/supabase-js';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import { toValidUuid, isValidUuid, generateUuid } from '../utils/uuid.js';
 import { TranscriptProcessor, TranscriptResult, TranscriptValidationStatus, TranscriptValidationResult } from './TranscriptProcessor.js';
-import { cleanNotebookLMTitle, isRawUrlOrPlaceholderTitle } from '../utils/notebookTitle.js';
+import { cleanNotebookLMTitle, isRawUrlOrPlaceholderTitle, deriveAcademicTitleFromContent, isRawSystemFilename } from '../utils/notebookTitle.js';
 import { getServerGeminiApiKey } from '../utils/serverEnv.js';
 
 export const studyMaterialRouter = express.Router();
@@ -667,7 +667,7 @@ CRITICAL RULES:
 
 You must return a valid JSON object strictly matching this schema:
 {
-  "title": "Clean, concise, human-readable NotebookLM-style title reflecting the exact topic of the material (e.g., if the image shows an AI tool, name that AI tool or topic). NEVER output a raw URL (https://...), domain name, generic filename like IMG_1234, or file extension.",
+  "title": "Clean, concise 2-5 word academic topic title naming ONLY the subject/concept (e.g. 'Photosynthesis', 'Newtonian Mechanics', 'Organic Reaction Mechanisms'). NEVER output filler words like 'Notes on', 'Comprehensive Guide to', 'Study Material for', 'Summary of', 'Lecture on', raw URLs (https://...), domain names, generic filenames like IMG_1234, or file extensions.",
   "summary": "A comprehensive 4-6 sentence summary explaining clearly what this image/video/link/resource is about, what is shown in it, and the main concepts or information presented",
   "detailedNotes": "In-depth, structured study notes formatted with Markdown headings and bullet points covering every section, visual element, text block, feature, concept, example, and explanation in the material",
   "tags": ["3 to 5 specific tags accurately describing the exact subject and topic of the material"],
@@ -836,10 +836,11 @@ Instructions:
           }
           const parsed = JSON.parse(text) as StructuredStudyAnalysis;
           if (parsed && parsed.summary) {
-            const isGenericFileName = /^(img|image|screenshot|photo|pic|scan|untitled|document|file)[-_ ]?\d*/i.test(String(enrichedName || '').trim());
-            const candidateTitle = (!isRawUrlOrPlaceholderName(parsed.title) && parsed.title.trim().length > 2)
-              ? parsed.title
-              : (!isRawUrlOrPlaceholderName(enrichedName) && !isGenericFileName ? enrichedName : (parsed.title || enrichedName || 'Analyzed Study Resource'));
+            const isGenericFileName = isRawSystemFilename(enrichedName) || isRawUrlOrPlaceholderName(enrichedName);
+            let candidateTitle = parsed.title;
+            if (isRawUrlOrPlaceholderName(candidateTitle) || isRawSystemFilename(candidateTitle)) {
+              candidateTitle = !isGenericFileName ? enrichedName : deriveAcademicTitleFromContent(parsed.summary || parsed.detailedNotes || parsed.transcription, enrichedName, type);
+            }
             const resolvedTitle = cleanNotebookLMTitle(candidateTitle, sourceUrl, type);
 
             const structuredResult: StructuredStudyAnalysis = {
@@ -983,17 +984,9 @@ export function generateReliableStudyFallback(
   sourceUrl?: string
 ): StructuredStudyAnalysis {
   const snippet = sourceText ? sourceText.slice(0, 14000).trim() : '';
-  const isGenericFileName = /^(img|image|screenshot|photo|pic|scan|untitled|document|file)[-_ ]?\d*/i.test(String(name || '').trim());
-
-  let derivedTitle = cleanNotebookLMTitle(name, sourceUrl, type);
-  if ((isGenericFileName || isRawUrlOrPlaceholderName(name)) && snippet.length > 10) {
-    const firstValidLine = snippet
-      .split('\n')
-      .map(l => l.replace(/^[#*>-]+\s*/, '').trim())
-      .find(l => l.length >= 6 && l.length <= 72 && /[a-zA-Z]{3,}/.test(l) && !l.startsWith('Visual study material'));
-    if (firstValidLine) {
-      derivedTitle = cleanNotebookLMTitle(firstValidLine, sourceUrl, type);
-    }
+  let derivedTitle = deriveAcademicTitleFromContent(snippet, name, type);
+  if (isRawUrlOrPlaceholderName(derivedTitle) || isRawSystemFilename(derivedTitle)) {
+    derivedTitle = cleanNotebookLMTitle(name, sourceUrl, type);
   }
 
   const pedagogicalTag = type === 'video' ? 'Lecture' : type === 'image' ? 'Visual Analysis' : 'Reading';
@@ -1330,8 +1323,11 @@ studyMaterialRouter.post('/process', async (req: Request, res: Response) => {
   const fullTranscription = analysis.transcription || sourceText || analysis.detailedNotes || analysis.summary;
 
   // Step 4: Update Supabase record with status 'completed'
+  let candidateTitle = !isRawUrlOrPlaceholderName(analysis.title) && !isRawSystemFilename(analysis.title)
+    ? analysis.title
+    : deriveAcademicTitleFromContent(analysis.summary || analysis.detailedNotes || fullTranscription, materialName, type);
   const finalNotebookTitle = cleanNotebookLMTitle(
-    !isRawUrlOrPlaceholderName(analysis.title) ? analysis.title : materialName,
+    candidateTitle,
     sourceUrl,
     type
   );
