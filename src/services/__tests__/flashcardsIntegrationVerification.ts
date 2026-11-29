@@ -171,6 +171,53 @@ async function runTests() {
     console.log('   Sample Light Card #1 Front:', lightData.flashcards[0].front);
     console.log('   Sample Light Card #1 Back:', lightData.flashcards[0].back);
 
+    // 2E. Multi-Resource Test: Video + PDF (Verifying multi-resource synthesis & ZERO title-based questions)
+    const multiRes = await fetch(`http://127.0.0.1:${port}/api/generate-flashcards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceType: 'uploaded',
+        files: [
+          {
+            id: 'file-video-1',
+            name: 'CrashCourse_Mitosis_Video_Lecture_1080p.mp4',
+            type: 'video',
+            url: 'https://youtube.com/watch?v=f-ldPgEfAHI',
+            summary: 'Educational video on eukaryotic cell division stages.',
+            transcription: 'Mitosis is the process of nuclear division in eukaryotic cells that occurs when a parent cell divides to produce two identical daughter cells. The four main stages of mitosis are prophase, metaphase, anaphase, and telophase. During metaphase, chromosomes align at the equatorial plate of the spindle apparatus.'
+          },
+          {
+            id: 'file-pdf-1',
+            name: 'Advanced_Genetics_Handout_Chapter4.pdf',
+            type: 'pdf',
+            summary: 'Study guide detailing chromosome structure and DNA replication.',
+            transcription: 'DNA replication is semiconservative: each daughter molecule contains one original template strand and one newly synthesized strand. DNA polymerase catalyzes the addition of deoxyribonucleotides to the 3 prime hydroxyl end of the growing strand.'
+          }
+        ],
+        count: 5,
+        difficulty: 'Medium'
+      })
+    });
+    const multiData: any = await multiRes.json();
+    assert.strictEqual(multiRes.ok, true, `Expected 200 OK for Multi-Resource synthesis, got ${multiRes.status}`);
+    assert(multiData.coverageSummary && multiData.coverageSummary.length > 50, 'Expected rich multi-resource Foundational Curriculum Knowledge synthesis');
+    assert(Array.isArray(multiData.flashcards) && multiData.flashcards.length > 0, 'Expected flashcards from multi-resource input');
+
+    for (const card of multiData.flashcards) {
+      // Must NOT contain video/document titles in front
+      assert(!card.front.toLowerCase().includes('crashcourse'), 'Must NOT use video filename in question');
+      assert(!card.front.toLowerCase().includes('handout'), 'Must NOT use PDF filename in question');
+      assert(!card.front.toLowerCase().includes('key principle #'), 'Must NOT use generic key principle template');
+      assert(!card.front.toLowerCase().includes('what is the main overview of'), 'Must NOT use main overview template');
+      // Must NOT leak video metadata
+      assert(!card.back.toLowerCase().includes('youtube'), 'Must NOT leak youtube in back');
+      assert(!card.back.toLowerCase().includes('duration:'), 'Must NOT leak duration in back');
+    }
+    console.log(`✅ Verified Multi-Resource (Video + PDF) generated ${multiData.flashcards.length} cards with ZERO title-based questions.`);
+    console.log('   Multi-Resource Foundational Knowledge Synthesis:', multiData.coverageSummary.slice(0, 160) + '...');
+    console.log('   Sample Card Front:', multiData.flashcards[0].front);
+    console.log('   Sample Card Back:', multiData.flashcards[0].back);
+
     console.log('\nALL LIVE FLASHCARDS VERIFICATION CHECKS PASSED! 🚀');
   } finally {
     serverProc.kill();

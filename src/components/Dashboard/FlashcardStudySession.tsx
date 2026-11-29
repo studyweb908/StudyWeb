@@ -661,8 +661,10 @@ export default function FlashcardStudySession({
       type: f.type,
       summary: f.summary,
       transcription: f.transcription || f.contentText,
+      contentText: f.contentText || f.transcription,
       highlights: f.highlights,
       formulas: f.formulas,
+      tags: f.tags,
       url: typeof f.url === 'string' && !f.url.startsWith('data:') ? f.url : undefined,
       fileBase64: hydratedBase64 && hydratedBase64.length < 5_000_000 ? hydratedBase64 : undefined,
       fileMimeType: hydratedMime
@@ -702,11 +704,23 @@ export default function FlashcardStudySession({
         body: JSON.stringify({
           sourceType: sourceMode,
           workspaceId: sourceMode === 'uploaded' ? targetWs?.id : undefined,
-          files: sourceMode === 'uploaded' ? filesToUse.slice(0, 6).map(compactFilePayload) : [],
-          notes: sourceMode === 'uploaded' ? notesToUse.slice(0, 6) : [],
+          files: sourceMode === 'uploaded' ? filesToUse.slice(0, 8).map(compactFilePayload) : [],
+          notes: sourceMode === 'uploaded' ? notesToUse.slice(0, 8) : [],
           internetTopic: sourceMode === 'internet' ? queryStr : '',
           topic: sourceMode === 'internet' ? queryStr : targetWs?.name || '',
-          internetSources: sourceMode === 'internet' ? internetList.slice(0, 6) : [],
+          internetSources: sourceMode === 'internet' ? internetList.slice(0, 8).map((s) => ({
+            id: s.id,
+            name: s.name,
+            title: s.name,
+            url: s.url,
+            type: s.type,
+            domain: s.domain,
+            summary: s.summary,
+            transcription: s.transcription,
+            highlights: s.highlights,
+            formulas: s.formulas,
+            resourceCategory: s.resourceCategory
+          })) : [],
           count: genCardCount,
           difficulty: genDifficulty
         })

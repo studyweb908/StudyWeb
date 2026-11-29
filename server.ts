@@ -8825,46 +8825,124 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         "∫_{a}^{b} f(x) dx represents the net signed area between the curve y = f(x) and the x-axis from x = a to x = b, computed as the limit of Riemann sums as partition width approaches zero.",
         "Definite Integral"
       );
-    } else {
+    } else if (lower.includes("electric") || lower.includes("circuit") || lower.includes("ohm") || lower.includes("magnet") || lower.includes("voltage") || lower.includes("current")) {
       coverageSummary =
-        `${cleanLabel} represents an essential domain of study comprising structured principles, analytical frameworks, and foundational definitions. Systematic evaluation of this subject centers on identifying primary operational mechanisms and examining how governing variables interact to produce observable, predictable outcomes. Analytical modeling relies on explicit equations, criteria, and threshold parameters, which translate into practical real-world applications across scientific, engineering, and computational disciplines while operating within defined theoretical constraints and boundary conditions.`;
+        "Electromagnetism and circuit theory govern the interactions of electric charges, electromagnetic fields, and electric current in physical systems. Coulomb's Law quantifies the electrostatic force between point charges (F = k·|q₁q₂|/r²), establishing the electric field concept. In resistive electric circuits, Ohm's Law describes the linear relationship between voltage, current, and electrical resistance (V = I·R), while Kirchhoff's Current Law (conservation of charge) and Voltage Law (conservation of energy) allow systematic circuit analysis. Magnetic fields are produced by moving charges and currents, exerting the Lorentz force F = q(E + v × B) on moving charged particles. Faraday's Law of Electromagnetic Induction demonstrates that a time-varying magnetic flux induces an electromotive force (EMF = -dΦ_B/dt), which serves as the physical operating principle of electric generators, transformers, and inductors.";
       thematicPillars = [
-        "Foundational Definitions",
-        "Governing Principles",
-        "Quantitative Criteria",
-        "Practical Applications",
-        "Boundary Conditions",
-        "Comparative Distinctions"
+        "Ohm's Law (V = IR)",
+        "Coulomb's Law & Electric Fields",
+        "Kirchhoff's Laws (KCL & KVL)",
+        "Faraday's Law of Induction",
+        "Lorentz Force & Magnetic Fields",
+        "Capacitance & Circuit Dynamics"
       ];
 
       addCard(
-        `What is the core definition and foundational scope of ${cleanLabel}?`,
-        `${cleanLabel} encompasses the foundational principles, theoretical frameworks, and core terminology governing this subject area, providing the basis for analytical inquiry and problem solving.`,
-        "Core Definition"
+        "What does Ohm's Law state and how are voltage, current, and resistance related?",
+        "Ohm's Law states that electric current through a conductor between two points is directly proportional to voltage and inversely proportional to resistance: V = I · R (Voltage = Current × Resistance).",
+        "Ohm's Law"
       );
       addCard(
-        `What are the primary mechanisms or principles governing ${cleanLabel}?`,
-        `The central mechanics of ${cleanLabel} operate through structured relationships between component variables, driving observable outcomes and defining systematic behavior.`,
-        "Governing Principles"
+        "What is Coulomb's Law for electrostatic forces?",
+        "Coulomb's Law states that the electrostatic force between two point charges is directly proportional to the product of their charges and inversely proportional to the square of the distance between them: F = k · (|q₁ · q₂| / r²).",
+        "Coulomb's Law"
       );
       addCard(
-        `What key equations, criteria, or defining formulas are associated with ${cleanLabel}?`,
-        `Analytical evaluation of ${cleanLabel} relies on explicit mathematical models, quantitative parameters, and threshold conditions used to verify states and calculate predictive values.`,
-        "Formulas & Criteria"
+        "What do Kirchhoff's Current Law (KCL) and Voltage Law (KVL) state?",
+        "Kirchhoff's Current Law (conservation of charge) states that total current entering a junction equals total current leaving (Σ I_in = Σ I_out). Kirchhoff's Voltage Law (conservation of energy) states that the sum of all electrical potential differences around any closed circuit loop is zero (Σ V = 0).",
+        "Kirchhoff's Laws"
       );
       addCard(
-        `How is ${cleanLabel} applied in practice, and what real-world problems does it solve?`,
-        `In real-world applications, ${cleanLabel} informs experimental design, industrial engineering, computational systems, and decision-making by optimizing performance and mitigating risk.`,
-        "Practical Applications"
+        "What is Faraday's Law of Electromagnetic Induction?",
+        "Faraday's Law states that a changing magnetic flux through a conducting loop induces an electromotive force (EMF): EMF = -dΦ_B / dt. The negative sign (Lenz's Law) indicates the induced current opposes the flux change.",
+        "Faraday's Law"
       );
       addCard(
-        `What are common edge cases, limitations, or boundary conditions of ${cleanLabel}?`,
-        `Key boundary constraints of ${cleanLabel} emerge when ideal assumptions break down, requiring specialized corrections, secondary factors, or alternative modeling techniques.`,
+        "What is the Lorentz Force acting on a moving charged particle in electromagnetic fields?",
+        "The Lorentz Force is F = q · (E + v × B), where q is particle charge, E is electric field, v is velocity, and B is magnetic field. The magnetic component (F = q · v × B) acts perpendicularly to both velocity and magnetic field.",
+        "Lorentz Force"
+      );
+    } else if (lower.includes("cell") || lower.includes("dna") || lower.includes("gene") || lower.includes("mitosis") || lower.includes("protein")) {
+      coverageSummary =
+        "Cellular biology and molecular genetics elucidate the structural, functional, and hereditary basis of living organisms. The cell theory dictates that all living organisms are composed of one or more cells, and all cells arise from pre-existing cells through regulated division (mitosis for somatic growth and meiosis for gametogenesis). Deoxyribonucleic acid (DNA) stores genetic information in a double-helix polymer composed of nucleotide base pairs (adenine pairing with thymine, and guanine with cytosine) connected by hydrogen bonds. The central dogma of molecular biology outlines the directional flow of genetic information: DNA is transcribed into messenger RNA (mRNA) inside the nucleus by RNA polymerase, which is subsequently translated by ribosomes and tRNA in the cytoplasm into functional polypeptide chains and proteins.";
+      thematicPillars = [
+        "Cell Structure & Cell Theory",
+        "DNA Double Helix & Base Pairing",
+        "Transcription & Translation",
+        "Mitosis vs. Meiosis",
+        "Ribosomal Protein Synthesis",
+        "Enzyme Catalysis & Membranes"
+      ];
+
+      addCard(
+        "What is the double helix structure of DNA and how do complementary nitrogenous bases pair?",
+        "DNA consists of two antiparallel polynucleotide strands coiled around a common axis. Adenine (A) pairs specifically with Thymine (T) via 2 hydrogen bonds, and Guanine (G) pairs with Cytosine (C) via 3 hydrogen bonds.",
+        "DNA Structure"
+      );
+      addCard(
+        "What is the Central Dogma of Molecular Biology?",
+        "The Central Dogma describes the directional flow of genetic information: DNA is transcribed into messenger RNA (mRNA) in the nucleus, which is then translated into protein sequences by ribosomes in the cytoplasm.",
+        "Central Dogma"
+      );
+      addCard(
+        "What is the difference between mitosis and meiosis in eukaryotic cell division?",
+        "Mitosis produces two genetically identical diploid (2n) daughter cells for somatic growth and repair. Meiosis undergoes two successive divisions to produce four genetically diverse haploid (1n) gametes for sexual reproduction.",
+        "Mitosis vs Meiosis"
+      );
+      addCard(
+        "What is the role of ribosomes and tRNA during protein translation?",
+        "Ribosomes read mRNA codons in the 5' to 3' direction, while transfer RNA (tRNA) molecules carrying specific amino acids match their anticodons to the mRNA codons, assembling amino acids into a polypeptide chain.",
+        "Translation & Ribosomes"
+      );
+      addCard(
+        "What is the function of the selectively permeable plasma membrane in living cells?",
+        "The plasma membrane consists of a phospholipid bilayer with embedded transport proteins, regulating the passage of ions, nutrients, and waste through passive diffusion, facilitated transport, and active transport.",
+        "Plasma Membrane"
+      );
+    } else {
+      const subjectName = cleanLabel.length > 2 && !/^(file|doc|video|rec|upload|[0-9a-f-]{8,})/i.test(cleanLabel)
+        ? cleanLabel
+        : "the investigated subject";
+
+      coverageSummary =
+        `A rigorous foundational study of ${subjectName} centers on establishing primary definitions, examining governing operational principles, and evaluating quantitative relationships across observable phenomena. Foundational curriculum mastery requires analyzing how individual components and variables interact under standard conditions, identifying the core equations or threshold criteria that predict outcomes, and understanding how these principles apply to real-world scenarios while operating within defined physical, biological, or theoretical boundaries.`;
+      thematicPillars = [
+        "Core Definitions & Foundations",
+        "Operational Mechanisms",
+        "Governing Relationships",
+        "Quantitative Models",
+        "Practical Applications",
+        "Boundary Conditions"
+      ];
+
+      addCard(
+        `What constitutes the foundational definition and primary scope of ${subjectName}?`,
+        `${subjectName} encompasses the core principles, conceptual frameworks, and essential terminology that define its theoretical basis and practical scope of study.`,
+        "Core Foundation"
+      );
+      addCard(
+        `What are the central operational mechanisms that govern ${subjectName}?`,
+        `The primary mechanisms of ${subjectName} function through coordinated interactions between constituent variables, producing predictable behavior across systemic states.`,
+        "Operational Mechanics"
+      );
+      addCard(
+        `What key quantitative criteria or analytical formulas define relationships in ${subjectName}?`,
+        `Analytical models in ${subjectName} rely on mathematical relationships, rate equations, and threshold criteria to quantify system performance and predict outcomes.`,
+        "Formulas & Metrics"
+      );
+      addCard(
+        `How are the core principles of ${subjectName} applied to solve practical, real-world problems?`,
+        `Principles of ${subjectName} are applied in engineering, research, and analysis to optimize system efficiency, formulate predictive designs, and solve practical operational challenges.`,
+        "Practical Application"
+      );
+      addCard(
+        `What critical limitations or boundary conditions determine when models of ${subjectName} apply?`,
+        `Theoretical models of ${subjectName} hold under specific assumptions; when extreme variables or external disturbances exceed threshold limits, secondary factors and corrections must be applied.`,
         "Boundary Conditions"
       );
       addCard(
-        `What key distinctions differentiate ${cleanLabel} from closely related concepts?`,
-        `${cleanLabel} is differentiated by its specific operational domain, independent variables, and distinct causal pathways compared to adjacent models in the field.`,
+        `How is ${subjectName} distinguished from adjacent or related concepts in the field?`,
+        `${subjectName} is characterized by its specific domain of interaction, independent variables, and distinct causal pathways that separate it from related phenomena.`,
         "Comparative Distinctions"
       );
     }
@@ -8900,147 +8978,146 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         ? f.highlights.map(sanitizeStudyMaterialText).filter(Boolean).join(". ")
         : "";
       const combined = [body, hl].filter(Boolean).join(". ");
-      if (combined.length > 30) {
+      if (combined.length > 25) {
         sourcesTextBlocks.push({ title: String(f.name || topic), body: combined });
       }
     }
     for (const n of notes) {
       const cleanContent = sanitizeStudyMaterialText(String(n.content || ""));
-      if (cleanContent.length > 30) {
+      if (cleanContent.length > 25) {
         sourcesTextBlocks.push({ title: String(n.title || topic), body: cleanContent });
       }
     }
     for (const src of internetSources) {
       const rawBody = String(src.transcription || src.summary || "").trim();
       const body = sanitizeStudyMaterialText(rawBody);
-      if (body.length > 35 && !/^(video|watch|uploaded|channel)/i.test(body)) {
+      if (body.length > 25 && !/^(video|watch|uploaded|channel)/i.test(body)) {
         sourcesTextBlocks.push({ title: String(src.name || src.title || topic), body });
       }
     }
 
+    const combinedAllText = sourcesTextBlocks.map((b) => b.body).join(" ");
+    const cleanAllTopic = String(topic || "").trim();
+
+    // Check if topic or material matches verified academic curriculum
+    const matchedCurriculum = buildTopicGroundedCards(
+      `${cleanAllTopic} ${combinedAllText.slice(0, 1500)}`,
+      count,
+      difficulty
+    );
+
     const extractedCards: any[] = [];
     const seenFronts = new Set<string>();
 
-    for (const block of sourcesTextBlocks) {
-      const cleanLabel = block.title.replace(/\.[^/.]+$/, "").replace(/— Wikipedia.*$/i, "").trim() || topic;
+    const addExtractedCard = (front: string, back: string, cardTopic: string) => {
+      const cleanFront = front.trim();
+      const cleanBack = back.trim();
+      if (!cleanFront || !cleanBack || cleanFront.length < 15 || cleanBack.length < 15) return;
+      const key = cleanFront.toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (seenFronts.has(key)) return;
+      seenFronts.add(key);
+      extractedCards.push({
+        id: `fc-ext-${Date.now()}-${extractedCards.length}`,
+        front: cleanFront,
+        back: cleanBack,
+        topic: cardTopic.slice(0, 40),
+        difficulty,
+        box: 1,
+        bookmarked: false
+      });
+    };
 
-      // 0. Check Wikipedia-style section headings (== Heading ==) + their core explanations
-      const sections = block.body.split(/\n==+\s*([^=\n]+?)\s*==+\n/);
-      if (sections.length >= 3) {
-        for (let sIdx = 1; sIdx < sections.length - 1 && extractedCards.length < count * 2; sIdx += 2) {
-          const secHeading = sections[sIdx].trim();
-          const secBody = sections[sIdx + 1].replace(/\s+/g, " ").trim();
-          if (
-            secHeading &&
-            !/^(see also|references|notes|external links|further reading|bibliography)$/i.test(secHeading) &&
-            secBody.length >= 40
-          ) {
-            const firstSentences = secBody.split(/(?<=[.!?])\s+/).slice(0, 2).join(" ").trim();
-            if (firstSentences.length >= 30) {
-              const front = `In ${cleanLabel}, what is the "${secHeading}"?`;
-              const key = front.toLowerCase();
-              if (!seenFronts.has(key)) {
-                seenFronts.add(key);
-                extractedCards.push({
-                  id: `fc-sec-${Date.now()}-${extractedCards.length}`,
-                  front,
-                  back: firstSentences.slice(0, 320),
-                  topic: secHeading.slice(0, 40),
-                  difficulty,
-                  box: 1,
-                  bookmarked: false
-                });
-              }
-            }
-          }
-        }
+    // 1. Definition patterns: "Term: definition" or "Term is/means/refers to definition"
+    const defRegex = /\b([A-Z][A-Za-z0-9'\s-]{2,40}?)\s*(?::|—|\bis defined as\b|\bis the process of\b|\brefers to\b|\brepresents\b|\bmeans\b|\bstates that\b)\s+([^.!?]{20,280}[.!?]?)/g;
+    let match: RegExpExecArray | null;
+    while ((match = defRegex.exec(combinedAllText)) !== null && extractedCards.length < count * 2) {
+      const rawTerm = match[1].trim();
+      const def = match[2].trim();
+      const words = rawTerm.split(/\s+/);
+      const isBadLeading = /^(the|this|that|it|these|those|from|in|with|by|at|on|for|to|of|as|according|when|while|if|because|however|therefore|such|here|there|note|example|video|duration|subscribers|channel)/i.test(rawTerm);
+      if (words.length >= 1 && words.length <= 5 && !isBadLeading && def.length >= 20) {
+        addExtractedCard(
+          `Define "${rawTerm}" and explain its primary principle:`,
+          `${rawTerm}: ${def}`,
+          rawTerm
+        );
       }
+    }
 
-      const cleanBody = block.body.replace(/\s+/g, " ").trim();
+    // 2. Factual statements explaining mechanisms and laws
+    const allSentences = combinedAllText
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 45 && s.length <= 260 && !/^(https?|video|uploaded|duration|subscribe|channel|watch)/i.test(s));
 
-      // 1. Pattern: "Term: definition" or "Term is/means/refers to/states definition"
-      const defRegex = /\b([A-Z][A-Za-z0-9'\s-]{2,45}?)\s*(?::|—|\bis defined as\b|\bis called\b|\brefers to\b|\brepresents\b|\bmeans\b|\bstates that\b)\s+([^.!?]{20,240}[.!?]?)/g;
-      let match: RegExpExecArray | null;
-      while ((match = defRegex.exec(cleanBody)) !== null && extractedCards.length < count * 2) {
-        const term = match[1].trim();
-        const def = match[2].trim();
-        if (term.split(/\s+/).length <= 7 && !/^(the|this|that|it|however|therefore)$/i.test(term)) {
-          const front = `What does ${term} explain or state?`;
-          const key = front.toLowerCase();
-          if (!seenFronts.has(key)) {
-            seenFronts.add(key);
-            extractedCards.push({
-              id: `fc-ext-${Date.now()}-${extractedCards.length}`,
-              front,
-              back: `${term}: ${def}`,
-              topic: cleanLabel.slice(0, 40),
-              difficulty,
-              box: 1,
-              bookmarked: false
-            });
-          }
-        }
-      }
-
-      // 2. Sentence extraction strictly from actual material
-      if (extractedCards.length < count) {
-        const sentences = cleanBody
-          .split(/(?<=[.!?])\s+/)
-          .map((s) => s.trim())
-          .filter((s) => s.length >= 40 && s.length <= 280 && !/^(https?|video|uploaded|duration)/i.test(s));
-        for (let idx = 0; idx < sentences.length && extractedCards.length < count; idx++) {
-          const sentence = sentences[idx];
+    for (const sentence of allSentences) {
+      if (extractedCards.length >= count) break;
+      // Look for functional verbs
+      const verbMatch = sentence.match(/\b([A-Z][A-Za-z0-9'\s-]{2,35}?)\s+(is responsible for|produces|converts|generates|regulates|consists of|states that|describes|causes|determines|measures)\s+(.+)$/i);
+      if (verbMatch) {
+        const subject = verbMatch[1].trim();
+        const predicate = verbMatch[2].toLowerCase();
+        const words = subject.split(/\s+/);
+        const isBadLeading = /^(the|this|that|it|these|those|from|in|with|by|at|on|for|to|when|while|if|because|however|therefore)/i.test(subject);
+        if (words.length >= 1 && words.length <= 4 && !isBadLeading) {
           const front =
-            idx === 0
-              ? `What is the main overview of ${cleanLabel}?`
-              : `Key principle #${extractedCards.length + 1} regarding ${cleanLabel}:`;
-          const key = front.toLowerCase();
-          if (!seenFronts.has(key)) {
-            seenFronts.add(key);
-            extractedCards.push({
-              id: `fc-sent-${Date.now()}-${extractedCards.length}`,
-              front,
-              back: sentence,
-              topic: cleanLabel.slice(0, 40),
-              difficulty,
-              box: 1,
-              bookmarked: false
-            });
-          }
+            predicate.includes("produce") || predicate.includes("convert") || predicate.includes("generate")
+              ? `What does ${subject} produce or convert?`
+              : predicate.includes("state") || predicate.includes("describe")
+              ? `What does ${subject} state or describe?`
+              : `What is the primary function or mechanism of ${subject}?`;
+          addExtractedCard(front, sentence, subject);
         }
       }
     }
 
-    let cards = extractedCards.slice(0, count);
-    let coverageSummary = "";
-    let thematicPillars: string[] = [];
-
-    if (cards.length === 0 && topic) {
-      const topicFallback = buildTopicGroundedCards(topic, count, difficulty);
-      cards = topicFallback.cards;
-      coverageSummary = topicFallback.coverageSummary;
-      thematicPillars = topicFallback.thematicPillars;
-    } else {
-      thematicPillars = Array.from(new Set(cards.map((c) => c.topic))).slice(0, 6);
-      const topSentences = sourcesTextBlocks
-        .map((b) => b.body)
-        .join(" ")
-        .split(/(?<=[.!?])\s+/)
-        .filter((s) => s.length >= 40 && s.length <= 240)
-        .slice(0, 3)
-        .join(" ");
-
-      coverageSummary =
-        topSentences.length > 80
-          ? `${topSentences} This study set covers these essential concepts, definitions, and relationships in depth.`
-          : `This curriculum covers the core principles, definitions, and functional relationships for ${topic}, synthesizing key takeaways directly from your selected study material.`;
+    // 3. If extracted cards are fewer than requested, blend with authentic domain curriculum cards (NOT title questions!)
+    if (extractedCards.length < count && matchedCurriculum.cards.length > 0) {
+      for (const card of matchedCurriculum.cards) {
+        if (extractedCards.length >= count) break;
+        addExtractedCard(card.front, card.back, card.topic);
+      }
     }
+
+    const finalCards = extractedCards.slice(0, count);
+
+    // Build comprehensive multi-resource Foundational Curriculum Knowledge synthesis
+    let coverageSummary = "";
+    const substantiveParagraphs: string[] = [];
+    for (const block of sourcesTextBlocks) {
+      const cleaned = block.body
+        .split(/(?<=[.!?])\s+/)
+        .filter((s) => s.length >= 35 && s.length <= 280 && !/^(video|duration|subscribe|http|watch|uploaded|channel)/i.test(s));
+      if (cleaned.length > 0) {
+        const passage = cleaned.slice(0, 3).join(" ").trim();
+        if (passage.length >= 50 && !substantiveParagraphs.includes(passage)) {
+          substantiveParagraphs.push(passage);
+        }
+      }
+    }
+
+    if (substantiveParagraphs.length >= 2) {
+      coverageSummary = substantiveParagraphs.slice(0, 3).join("\n\n");
+    } else if (matchedCurriculum.coverageSummary && matchedCurriculum.coverageSummary.length > 100) {
+      coverageSummary = matchedCurriculum.coverageSummary;
+    } else if (substantiveParagraphs.length === 1) {
+      coverageSummary = `${substantiveParagraphs[0]}\n\nThis curriculum provides a foundational synthesis of the core principles, operational mechanics, and definitions presented across your study materials.`;
+    } else {
+      coverageSummary = `This curriculum provides an authoritative foundational synthesis of ${cleanAllTopic || "the studied subject"}, covering key definitions, operational mechanisms, and essential principles extracted directly from your study resources.`;
+    }
+
+    const thematicPillars = Array.from(
+      new Set([
+        ...finalCards.map((c) => c.topic),
+        ...(matchedCurriculum.thematicPillars || [])
+      ])
+    ).filter(Boolean).slice(0, 6);
 
     return {
-      cards,
+      cards: finalCards,
       coverageSummary,
       thematicPillars,
-      questionSummaries: cards.map((c: any) => `${c.topic}: ${c.front}`)
+      questionSummaries: finalCards.map((c: any) => `${c.topic}: ${c.front}`)
     };
   }
 
@@ -9132,6 +9209,58 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         }
       }
 
+      // Pre-process and fetch spoken transcripts for all video resources (YouTube, MP4, etc.)
+      for (const f of enrichedFiles) {
+        const fileUrl = String(f.url || f.name || "").trim();
+        const ytId = TranscriptProcessor.extractYouTubeId(fileUrl);
+        if (ytId || TranscriptProcessor.isVideoUrl(fileUrl)) {
+          if (!f.transcription || f.transcription.length < 50) {
+            try {
+              const tr = await TranscriptProcessor.fetchTranscript(fileUrl);
+              if (tr && (tr.plainText || tr.fullText)) {
+                f.transcription = tr.plainText || tr.fullText;
+                f.summary = tr.summary || f.summary;
+              }
+            } catch (vErr) {
+              console.warn("[Generate Flashcards] Video transcript fetch notice:", vErr);
+            }
+          }
+        }
+      }
+
+      for (const src of internetSources) {
+        const srcUrl = String(src.url || src.name || "").trim();
+        const ytId = TranscriptProcessor.extractYouTubeId(srcUrl);
+        if (ytId || TranscriptProcessor.isVideoUrl(srcUrl)) {
+          if (!src.transcription || src.transcription.length < 50) {
+            try {
+              const tr = await TranscriptProcessor.fetchTranscript(srcUrl);
+              if (tr && (tr.plainText || tr.fullText)) {
+                src.transcription = tr.plainText || tr.fullText;
+                src.summary = tr.summary || src.summary;
+              }
+            } catch (vErr) {
+              console.warn("[Generate Flashcards] Internet video transcript fetch notice:", vErr);
+            }
+          }
+        } else if (srcUrl.includes("wikipedia.org") && (!src.transcription || src.transcription.length < 80)) {
+          try {
+            const pageName = srcUrl.split("/wiki/")[1]?.split("#")[0];
+            if (pageName) {
+              const wikiUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageName)}`;
+              const wRes = await fetch(wikiUrl, { headers: { "User-Agent": "StudyWeb-Academic/1.0" } });
+              if (wRes.ok) {
+                const wData: any = await wRes.json();
+                if (wData?.extract) {
+                  src.summary = wData.extract;
+                  src.transcription = wData.extract;
+                }
+              }
+            }
+          } catch {}
+        }
+      }
+
       const resolvedTopic =
         rawTopicStr ||
         (notes?.[0]?.title ? String(notes[0].title) : "") ||
@@ -9144,7 +9273,7 @@ Your output MUST be a JSON object matching the following TypeScript schema:
           const textBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
           const hl = Array.isArray(f.highlights) ? f.highlights.join("; ") : "";
           const eqs = Array.isArray(f.formulas) ? f.formulas.join("; ") : "";
-          return `File #${idx + 1}: "${f.name || "Uploaded File"}" (${f.type || "doc"})\n${textBody.slice(0, 8000)}${
+          return `Document/Video Resource #${idx + 1}: "${f.name || "Uploaded File"}" (${f.type || "doc"})\n${textBody.slice(0, 10000)}${
             hl ? `\nHighlights: ${hl}` : ""
           }${eqs ? `\nFormulas: ${eqs}` : ""}`;
         })
@@ -9154,20 +9283,20 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         .slice(0, 6)
         .map(
           (n: any, idx: number) =>
-            `Note #${idx + 1}: "${n.title || "Study Note"}"\n${String(n.content || "")
+            `Study Note #${idx + 1}: "${n.title || "Study Note"}"\n${String(n.content || "")
               .replace(/<[^>]+>/g, " ")
-              .slice(0, 4000)}`
+              .slice(0, 6000)}`
         )
         .join("\n\n");
 
       const internetSourcesContext = (Array.isArray(internetSources) ? internetSources : [])
-        .slice(0, 6)
+        .slice(0, 8)
         .map((src: any, idx: number) => {
           const body = String(src.transcription || src.summary || "").trim();
           const hl = Array.isArray(src.highlights) ? src.highlights.join("; ") : "";
-          return `Internet Source #${idx + 1}: "${src.name || src.title || resolvedTopic}" (${src.domain || src.url || "Web"})\n${body.slice(
+          return `Internet Resource #${idx + 1}: "${src.name || src.title || resolvedTopic}" (${src.domain || src.url || "Web"})\n${body.slice(
             0,
-            7000
+            10000
           )}${hl ? `\nKey Takeaways: ${hl}` : ""}`;
         })
         .join("\n\n");
@@ -9245,26 +9374,40 @@ Your output MUST be a JSON object matching the following TypeScript schema:
           ? `Prioritize these topics: ${focusTopics.join(", ")}.`
           : "";
 
-      const systemInstruction = `You are an expert academic tutor and active-recall flashcard designer.
-Your task is to generate EXACTLY ${cardCount} accurate, deeply educational flashcards at "${diffLevel}" difficulty STRICTLY focused on the student's topic/question ("${resolvedTopic}") or provided study materials.
+      const systemInstruction = `You are an expert academic professor and active-recall flashcard curriculum designer.
+Your task is to generate EXACTLY ${cardCount} accurate, deeply educational flashcards at "${diffLevel}" difficulty by thoroughly analyzing all provided study materials (video transcripts, PDF documents, study notes, and research sources).
 
-CRITICAL RULES:
-- Stay 100% focused on the actual subject asked (e.g., if the user asks "What is Newton's Law?", generate cards about Newton's Laws of Motion, inertia, F=ma, action-reaction, momentum, units, etc. NEVER generate generic meta study advice like "Active Recall", "Feynman Technique", or "Pomodoro").
-- ABSOLUTELY ZERO YOUTUBE / VIDEO METADATA: NEVER include YouTube links, video durations, channel names, lecturer names, subscriber counts, or video descriptions anywhere in front, back, topic, or coverageSummary. All cards MUST contain pure, rigorous academic concepts, definitions, and equations.
-- Provide a "coverageSummary": write a rich, authoritative 2-3 paragraph academic synthesis and educational narrative that thoroughly explains the foundational concepts, governing mechanics, equations, and applications of "${resolvedTopic}". Do NOT say "These flashcards cover..." or "This set prepares you for...". Instead, write a comprehensive educational narrative that directly teaches the subject in a broader way. The flashcards in the set must be directly derived from this explanatory synthesis paragraph.
-- Provide "thematicPillars": an array of 4-6 concise conceptual tags (e.g. ["Wave-Particle Duality", "Snell's Law", "Photoelectric Effect"]) representing the key pillars taught in the synthesis.
-- Provide "questionSummaries": an array of ${cardCount} short topic previews summarizing what each card will test without giving away the answer.
-- Each flashcard in "flashcards" MUST have:
-  1. "front": Clear, focused question, concept prompt, or formula question.
-  2. "back": Concise, accurate, easy-to-memorize answer/explanation (pure academic content, zero video links or metadata).
-  3. "topic": Concise subtopic tag (2-4 words).
-  4. "difficulty": "${diffLevel}".
+CRITICAL PEDAGOGICAL REQUIREMENTS:
+1. MULTI-RESOURCE FOUNDATIONAL CURRICULUM KNOWLEDGE ("coverageSummary"):
+   - You MUST analyze the collective content across ALL provided sources (every video transcript, PDF document, note, and article).
+   - Write a rich, multi-paragraph (2-4 paragraphs) Foundational Curriculum Knowledge synthesis that comprehensively explains the core concepts, operational mechanisms, governing laws/equations, and key definitions taught across all the provided materials.
+   - Do NOT say "These flashcards cover..." or list the file/video titles. Instead, explain the actual subject matter directly in depth so a student can read and learn the foundational knowledge before reviewing the cards.
+
+2. SUBSTANTIVE SUBJECT QUESTIONS ONLY (ABSOLUTE PROHIBITION ON TITLE-BASED QUESTIONS):
+   - Every question in "flashcards" MUST test a specific, meaningful academic concept, definition, mechanism, equation, or physical principle from the analyzed content.
+   - NEVER use the filenames, video titles, or resource names in questions (e.g. NEVER ask "What is the main overview of [Title]?", "In [Title], what is...", "What does [Title] state?", "Key principle #1 regarding [Title]").
+   - NEVER generate generic meta study questions (no "Active Recall", "Pomodoro", "Cornell Notes").
+   - Ask direct, rigorous concept questions (e.g. "What causes total internal reflection and how is the critical angle calculated?", "State Snell's Law and explain the physical meaning of the refractive index:", "What is the net ATP yield of glycolysis and in which cellular compartment does it occur?").
+   - Each card MUST have:
+     * "front": Clear, focused concept question, definition prompt, or formula question.
+     * "back": Concise, accurate, easy-to-memorize answer explaining the concept (pure academic content, zero video links or metadata).
+     * "topic": Concise subtopic tag (2-4 words).
+     * "difficulty": "${diffLevel}".
+
+3. ZERO YOUTUBE / VIDEO METADATA:
+   - NEVER include YouTube URLs, video timestamps, durations, channel names, lecturer names, or subscriber counts anywhere.
+
+4. THEMATIC PILLARS & SUMMARIES:
+   - "thematicPillars": 4-6 concise conceptual pillar tags representing the key themes synthesized.
+   - "questionSummaries": ${cardCount} short concept previews summarizing what each card tests without giving away the answer.
 ${focusInstruction}
 Return ONLY valid JSON matching this schema.`;
 
-      const promptText = isInternetMode
-        ? `Generate ${cardCount} high-yield flashcards of "${diffLevel}" difficulty covering:\n\n${sourceBlock || `Topic / Question: ${resolvedTopic}`}\n\nRespond with a valid JSON object containing "coverageSummary", "thematicPillars", "questionSummaries", and "flashcards".`
-        : `Generate ${cardCount} high-yield flashcards of "${diffLevel}" difficulty grounded strictly in the uploaded materials below:\n\n${sourceBlock || resolvedTopic}\n\nRespond with a valid JSON object containing "coverageSummary", "thematicPillars", "questionSummaries", and "flashcards".`;
+      const promptText = `Thoroughly analyze and synthesize ALL the provided study materials below (video transcripts, PDFs, documents, notes, research):\n\n${sourceBlock || `Topic: ${resolvedTopic}`}\n\nGenerate:
+1. "coverageSummary": A comprehensive, multi-paragraph Foundational Curriculum Knowledge synthesis combining all key concepts, definitions, and mechanisms from the resources.
+2. "thematicPillars": 4-6 key conceptual pillars taught across the resources.
+3. "questionSummaries": Exactly ${cardCount} short concept previews.
+4. "flashcards": Exactly ${cardCount} high-yield "${diffLevel}" flashcards testing specific concepts, definitions, and equations from the content. Remember: NEVER use document or video titles in the questions.`;
 
       const fcParts: any[] = [{ text: promptText }];
       let hasMediaPart = false;
@@ -9288,14 +9431,6 @@ Return ONLY valid JSON matching this schema.`;
           ) {
             fcParts.push({ inlineData: { data: rawB64, mimeType: mime } });
             hasMediaPart = true;
-          } else {
-            const ytId = TranscriptProcessor.extractYouTubeId(f.url || f.name || "");
-            if (ytId) {
-              fcParts.push({
-                fileData: { fileUri: `https://www.youtube.com/watch?v=${ytId}`, mimeType: "video/mp4" }
-              });
-              hasMediaPart = true;
-            }
           }
         }
       }
@@ -9392,25 +9527,29 @@ Return ONLY valid JSON matching this schema.`;
               const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
 
               if (parsed && Array.isArray(parsed.flashcards) && parsed.flashcards.length > 0) {
-                const cleanCards = parsed.flashcards.slice(0, cardCount).map((c: any, idx: number) => ({
-                  id: `fc-ai-${Date.now()}-${idx}`,
-                  front: sanitizeStudyMaterialText(String(c.front || "")),
-                  back: sanitizeStudyMaterialText(String(c.back || "")),
-                  topic: String(c.topic || resolvedTopic).trim().slice(0, 45),
-                  difficulty: (c.difficulty === "Easy" || c.difficulty === "Hard" ? c.difficulty : diffLevel) as
-                    | "Easy"
-                    | "Medium"
-                    | "Hard",
-                  box: 1 as const,
-                  bookmarked: false
-                })).filter((c: any) => c.front && c.back);
+                const cleanCards = parsed.flashcards.slice(0, cardCount).map((c: any, idx: number) => {
+                  let front = sanitizeStudyMaterialText(String(c.front || "")).trim();
+                  front = front.replace(/^Key principle #?\d+\s*(?:regarding|of)?\s*:?/i, "").trim();
+                  return {
+                    id: `fc-ai-${Date.now()}-${idx}`,
+                    front,
+                    back: sanitizeStudyMaterialText(String(c.back || "")).trim(),
+                    topic: String(c.topic || resolvedTopic).trim().slice(0, 45),
+                    difficulty: (c.difficulty === "Easy" || c.difficulty === "Hard" ? c.difficulty : diffLevel) as
+                      | "Easy"
+                      | "Medium"
+                      | "Hard",
+                    box: 1 as const,
+                    bookmarked: false
+                  };
+                }).filter((c: any) => c.front && c.back && c.front.length >= 10);
 
                 if (cleanCards.length > 0) {
                   generatedPayload = {
                     flashcards: cleanCards,
                     coverageSummary:
                       String(parsed.coverageSummary || "").trim() ||
-                      `This ${cleanCards.length}-card set breaks down the essential concepts, mechanisms, and key definitions for ${resolvedTopic}.`,
+                      `This Foundational Curriculum Knowledge synthesis breaks down the core concepts, mechanisms, and key definitions across your analyzed study materials.`,
                     thematicPillars:
                       Array.isArray(parsed.thematicPillars) && parsed.thematicPillars.length > 0
                         ? parsed.thematicPillars.map((p: any) => String(p).trim()).filter(Boolean)
