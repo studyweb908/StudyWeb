@@ -10,6 +10,23 @@ import { cleanNotebookLMTitle, deriveAcademicTitleFromContent, isRawUrlOrPlaceho
 import { toValidUuid } from "./src/utils/uuid.js";
 import { getServerGeminiApiKey, getServerGeminiApiKeyCandidates, diagnoseServerGeminiApiKey } from "./src/utils/serverEnv.js";
 import {
+  buildSourceUnderstanding,
+  buildQuizGenerationPrompts,
+  buildFlashcardGenerationPrompts,
+  QUIZ_RESPONSE_SCHEMA,
+  FLASHCARD_RESPONSE_SCHEMA,
+  verifyAndRepairQuizQuestions,
+  verifyAndRepairFlashcards,
+  runAiQuizVerificationPass,
+  buildCleanGroundedQuizFallback,
+  cleanSourceAnnouncements,
+  stripVideoAndScraperJunk,
+  scoreInternetSourceAuthority,
+  extractStructuredConcepts,
+  type DifficultyLevel,
+  type QuizQuestionType
+} from "./src/services/studyGenerationEngine.js";
+import {
   resolveAITutorContext,
   isAuthorizedForUser,
   sanitizeUntrustedDocumentText,
@@ -6228,411 +6245,306 @@ Return a valid JSON object matching the requested schema.`
     internetSources: any[] = [],
     internetTopic: string = ""
   ) {
-    const detectedTopics: string[] = [];
-    const keyConcepts: string[] = [];
+    const understanding = buildSourceUnderstanding({
+      mode: internetSources.length > 0 || (internetTopic && files.length === 0 && notes.length === 0) ? "internet" : "uploaded",
+      topic: internetTopic,
+      files,
+      notes,
+      internetSources,
+      requestedCount: 8
+    });
 
-    for (const f of files.slice(0, 10)) {
-      if (f?.name) detectedTopics.push(String(f.name).replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " "));
-      if (Array.isArray(f?.tags)) {
-        f.tags.slice(0, 3).forEach((t: any) => t && detectedTopics.push(String(t)));
-      }
-      if (Array.isArray(f?.highlights)) {
-        f.highlights.slice(0, 2).forEach((h: any) => h && keyConcepts.push(String(h).slice(0, 140)));
-      }
-    }
-    for (const n of notes.slice(0, 8)) {
-      if (n?.title) detectedTopics.push(String(n.title));
-    }
-    for (const src of internetSources.slice(0, 6)) {
-      if (src?.name) detectedTopics.push(String(src.name));
-      if (Array.isArray(src?.highlights)) {
-        src.highlights.slice(0, 2).forEach((h: any) => h && keyConcepts.push(String(h).slice(0, 140)));
-      }
-    }
-    if (internetTopic && !detectedTopics.includes(internetTopic)) {
-      detectedTopics.unshift(internetTopic);
-    }
+    const detectedTopics = Array.from(
+      new Set(
+        understanding.extractedConcepts
+          .map((c) => cleanSourceAnnouncements(c.topicLabel))
+          .filter(Boolean)
+      )
+    ).slice(0, 8);
 
-    const uniqueTopics = Array.from(new Set(detectedTopics.filter(Boolean))).slice(0, 8);
-    const uniqueConcepts = Array.from(new Set(keyConcepts.filter(Boolean))).slice(0, 6);
+    const keyConcepts = understanding.extractedConcepts
+      .slice(0, 6)
+      .map((c) => cleanSourceAnnouncements(`${c.term}: ${c.detail}`).slice(0, 150));
+
     const sourceCount = files.length + notes.length + internetSources.length;
 
     return {
-      summary: internetTopic
-        ? `Analyzed ${sourceCount || 1} web source(s) covering "${internetTopic}" and identified key study concepts for assessment.`
-        : `Analyzed ${sourceCount} selected study material(s) (${files.length} file(s), ${notes.length} note(s)) and identified core testable topics.`,
-      detectedTopics: uniqueTopics.length > 0 ? uniqueTopics : ["Core Concepts", "Key Terminology"],
-      keyConcepts:
-        uniqueConcepts.length > 0
-          ? uniqueConcepts
-          : uniqueTopics.map((t) => `Foundational principles and applications of ${t}.`),
-      recommendedQuestionCount: sourceCount >= 3 ? 10 : 5,
-      recommendedCardCount: sourceCount >= 3 ? 10 : 6
+      summary:
+        understanding.sufficiency === "empty"
+          ? understanding.limitationReason || "No readable educational content was detected in the selected items."
+          : keyConcepts.length > 0
+          ? `Key subject concepts identified around ${understanding.resolvedTopic}, covering ${detectedTopics.slice(0, 3).join(", ") || "core definitions and principles"}.`
+          : `Foundational overview of ${understanding.resolvedTopic}.`,
+      detectedTopics: detectedTopics.length > 0 ? detectedTopics : [understanding.resolvedTopic || "Core Concepts"],
+      keyConcepts: keyConcepts.length > 0 ? keyConcepts : [`Core principles of ${understanding.resolvedTopic}.`],
+      recommendedQuestionCount: Math.min(20, Math.max(3, understanding.maxSupportableItems || (sourceCount >= 3 ? 10 : 5))),
+      recommendedCardCount: Math.min(20, Math.max(3, understanding.maxSupportableItems || (sourceCount >= 3 ? 10 : 6))),
+      ...(understanding.limitationReason ? { limitationNotice: understanding.limitationReason } : {})
     };
   }
 
-  // Helper: Local resilient fallback quiz generator grounded strictly in extracted educational content
-  function buildFallbackQuizQuestions(
-    files: any[] = [],
-    notes: any[] = [],
-    internetSources: any[] = [],
-    internetTopic: string = "",
-    questionCount: number = 5,
-    diffLevel: string = "Medium",
-    qType: string = "MCQ"
-  ) {
-    const facts: Array<{ term: string; detail: string; topic: string }> = [];
-    const seenDetails = new Set<string>();
+  /**
+   * Unified Source Retrieval & Enrichment Layer (PART 10)
+   * Shared by both Quiz Generation and Flashcard Generation pipelines:
+   * 1. Hydrates workspace files from Supabase
+   * 2. Fetches spoken video transcripts & scrapes authoritative Wikipedia/web extracts when links are thin
+   * 3. Executes RAG retrieval against indexed workspace chunks
+   * 4. Produces a deduplicated, sufficiency-checked SourceUnderstanding
+   */
+  async function retrieveAndEnrichStudySources(params: {
+    mode: "internet" | "uploaded";
+    workspaceId?: string;
+    authHeader?: string;
+    files?: any[];
+    notes?: any[];
+    internetTopic?: string;
+    internetSources?: any[];
+    focusTopics?: string[];
+    requestedCount: number;
+    purpose: "quiz" | "flashcards";
+    aiForRag?: any;
+  }) {
+    const {
+      mode,
+      workspaceId,
+      authHeader,
+      files = [],
+      notes = [],
+      internetTopic = "",
+      internetSources = [],
+      focusTopics = [],
+      requestedCount,
+      purpose,
+      aiForRag = null
+    } = params;
 
-    const cleanTopicLabel = (raw: string) =>
-      String(raw || "Study Material")
-        .replace(/\.[^/.]+$/, "")
-        .replace(/[_|]+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
+    let enrichedFiles = Array.isArray(files) ? files.map((f) => ({ ...f })) : [];
+    let enrichedInternet = Array.isArray(internetSources) ? internetSources.map((s) => ({ ...s })) : [];
 
-    const primaryTopic =
-      cleanTopicLabel(
-        internetTopic ||
-        (files[0] && files[0].name) ||
-        (notes[0] && notes[0].title) ||
-        (internetSources[0] && internetSources[0].name) ||
-        "Educational Study Topic"
-      );
-
-    const extractFromText = (text: string, rawTopicName: string) => {
-      const topicName = cleanTopicLabel(rawTopicName);
-      const cleaned = String(text || "")
-        .replace(/<[^>]+>/g, " ")
-        .replace(/\[?\b\d{1,2}:\d{2}(?::\d{2})?\b\]?/g, " ")
-        .replace(/[#*`]+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!cleaned || isDummyMetadataLine(cleaned)) return;
-
-      const sentences = cleaned
-        .split(/(?<=[.!?])\s+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 20 && s.length < 260 && !isDummyMetadataLine(s));
-
-      for (const s of sentences) {
-        if (/^(?:subscribe|like and share|watch the full|in this video|welcome to|click the link)/i.test(s)) continue;
-
-        // 1. Definition patterns
-        const defMatch = s.match(
-          /^([A-Z][A-Za-z0-9\s\-()]{2,50}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that|occurs when|consists of|involves)\s+(.+)$/
-        );
-        if (defMatch) {
-          const term = defMatch[1].trim();
-          const detail = defMatch[2].replace(/[.]+$/, "").trim();
-          const key = `${term.toLowerCase()}::${detail.toLowerCase().slice(0, 50)}`;
-          if (term.length >= 2 && detail.length >= 10 && !seenDetails.has(key)) {
-            seenDetails.add(key);
-            facts.push({ term, detail, topic: topicName });
-            continue;
-          }
-        }
-
-        // 2. Colon / Dash separated terms: "Photosynthesis: process of..." or "Kinematics - study of motion"
-        const colonMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,40}?)\s*[:—–-]\s*(.+)$/);
-        if (colonMatch) {
-          const term = colonMatch[1].trim();
-          const detail = colonMatch[2].replace(/[.]+$/, "").trim();
-          const key = `${term.toLowerCase()}::${detail.toLowerCase().slice(0, 50)}`;
-          if (term.length >= 2 && detail.length >= 10 && !seenDetails.has(key)) {
-            seenDetails.add(key);
-            facts.push({ term, detail, topic: topicName });
-            continue;
-          }
-        }
-
-        // 3. Mathematical or scientific relations: "F = ma represents..."
-        const eqMatch = s.match(/([A-Za-z0-9\s^_{}()+\-*/=]{3,40}\s*=\s*[A-Za-z0-9\s^_{}()+\-*/=]{1,40})/);
-        if (eqMatch) {
-          const eq = eqMatch[1].trim();
-          const key = `eq::${eq.toLowerCase()}`;
-          if (!seenDetails.has(key)) {
-            seenDetails.add(key);
-            facts.push({ term: eq, detail: s.replace(/[.]+$/, "").trim(), topic: topicName });
-            continue;
-          }
-        }
-      }
-
-      // If sentences didn't yield enough, capture meaningful sentences directly as factual statements
-      if (facts.length < questionCount) {
-        for (const s of sentences) {
-          const words = s.split(/\s+/);
-          if (words.length >= 5 && words.length <= 35) {
-            const potentialTerm = words.slice(0, 3).join(" ").replace(/[^a-zA-Z0-9\s]/g, "").trim();
-            const key = `sentence::${s.toLowerCase().slice(0, 50)}`;
-            if (potentialTerm.length >= 3 && !seenDetails.has(key)) {
-              seenDetails.add(key);
-              facts.push({ term: potentialTerm, detail: s.replace(/[.]+$/, "").trim(), topic: topicName });
+    // 1. Server-side hydration from Supabase workspace_files (Workspace mode)
+    if (mode === "uploaded" && workspaceId) {
+      try {
+        const supabase = getSupabaseServerClient(authHeader);
+        if (supabase) {
+          const { data: dbFiles } = await supabase
+            .from("workspace_files")
+            .select("*")
+            .eq("workspace_id", toValidUuid(workspaceId));
+          if (dbFiles && dbFiles.length > 0) {
+            for (const dbf of dbFiles) {
+              const existing = enrichedFiles.find(
+                (f: any) =>
+                  f.id === dbf.id ||
+                  (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase())
+              );
+              if (existing) {
+                existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
+                existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
+                existing.summary = existing.summary || dbf.summary;
+                existing.formulas =
+                  Array.isArray(existing.formulas) && existing.formulas.length > 0 ? existing.formulas : dbf.formulas;
+                existing.highlights =
+                  Array.isArray(existing.highlights) && existing.highlights.length > 0
+                    ? existing.highlights
+                    : dbf.highlights;
+              } else if (enrichedFiles.length === 0) {
+                enrichedFiles.push({
+                  id: dbf.id,
+                  name: dbf.name,
+                  type: dbf.type,
+                  summary: dbf.summary,
+                  transcription: dbf.transcription || dbf.content_text,
+                  contentText: dbf.content_text || dbf.transcription,
+                  formulas: dbf.formulas,
+                  highlights: dbf.highlights,
+                  url: dbf.url
+                });
+              }
             }
           }
         }
+      } catch (dbErr) {
+        console.warn(`[StudySources:${purpose}] Supabase file enrichment notice:`, dbErr);
       }
-    };
-
-    files.forEach((f: any) => {
-      const tName = String(f?.name || "Study Material");
-      if (f?.summary) extractFromText(f.summary, tName);
-      if (f?.transcription || f?.contentText) extractFromText(f.transcription || f.contentText, tName);
-      if (Array.isArray(f?.highlights)) {
-        f.highlights.forEach((h: any) => extractFromText(String(h), tName));
-      }
-      if (Array.isArray(f?.formulas)) {
-        f.formulas.forEach((eq: any) => {
-          const cleanedEq = String(eq || "").trim();
-          if (cleanedEq.length >= 3) {
-            facts.push({ term: cleanedEq, detail: `Core mathematical / physical equation for ${cleanTopicLabel(tName)}`, topic: cleanTopicLabel(tName) });
-          }
-        });
-      }
-    });
-    notes.forEach((n: any) => extractFromText(n?.content || "", n?.title || "Study Note"));
-    internetSources.forEach((s: any) => {
-      extractFromText(s?.summary || "", s?.name || internetTopic || "Web Resource");
-      extractFromText(s?.transcription || "", s?.name || internetTopic || "Web Resource");
-    });
-
-    // If still 0 facts (e.g. file is completely blank or only has title), synthesize core topic questions
-    if (facts.length === 0) {
-      facts.push({ term: primaryTopic, detail: `the primary educational concept and foundation of this study material`, topic: primaryTopic });
-      facts.push({ term: `Core Principles of ${primaryTopic}`, detail: `the fundamental laws, mechanisms, and rules governing ${primaryTopic}`, topic: primaryTopic });
-      facts.push({ term: `Applications of ${primaryTopic}`, detail: `how theoretical knowledge of ${primaryTopic} is applied in practical problem solving`, topic: primaryTopic });
-      facts.push({ term: `Key Variables in ${primaryTopic}`, detail: `the essential measured quantities, parameters, and notation used in ${primaryTopic}`, topic: primaryTopic });
-      facts.push({ term: `Analytical Framework of ${primaryTopic}`, detail: `the standard step-by-step method used to analyze problems in ${primaryTopic}`, topic: primaryTopic });
     }
 
-    // Ensure we have at least questionCount facts
-    while (facts.length < questionCount) {
-      const base = facts[facts.length % Math.max(1, facts.length)];
-      facts.push({
-        term: `${base.term} (${facts.length + 1})`,
-        detail: `examination concept related to ${base.detail}`,
-        topic: base.topic
-      });
-    }
-
-    const questions: any[] = [];
-    const maxQuestions = Math.min(questionCount, facts.length);
-
-    // Pool of plausible academic distractor terms for the subject
-    const distractorPool = [
-      `Alternative mechanism in ${primaryTopic}`,
-      `Complementary theorem in ${primaryTopic}`,
-      `Standard control condition`,
-      `Inverse proportionality law`,
-      `Auxiliary variable`,
-      `Secondary hypothesis`
-    ];
-
-    for (let i = 0; i < maxQuestions; i++) {
-      const fact = facts[i];
-      if (qType === "FillBlank") {
-        const escapedTerm = fact.term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const cleanDetail = fact.detail.replace(new RegExp(escapedTerm, "gi"), "_______");
-        questions.push({
-          id: `ai-quiz-${Date.now()}-${i}`,
-          question: `_______ is described as: ${cleanDetail.includes("_______") ? cleanDetail : `_______ — ${fact.detail}`}.`,
-          options: [fact.term],
-          acceptedAnswers: [fact.term, fact.term.toLowerCase()],
-          correctIndex: 0,
-          explanation: `"${fact.term}" matches this concept: ${fact.detail}.`,
-          difficulty: diffLevel,
-          type: "FillBlank",
-          topic: fact.topic
-        });
-      } else if (qType === "MatchFollowing") {
-        const pairSlice: Array<{ id: string; left: string; right: string }> = [];
-        const usedLefts = new Set<string>();
-        const usedRights = new Set<string>();
-        for (let p = 0; p < facts.length && pairSlice.length < 4; p++) {
-          const item = facts[(i + p) % facts.length];
-          const cleanLeft = String(item.term || "").slice(0, 35).trim();
-          const cleanRight = String(item.detail || "").slice(0, 100).trim();
-          const leftKey = cleanLeft.toLowerCase();
-          const rightKey = cleanRight.toLowerCase();
-          if (cleanLeft && cleanRight && !usedLefts.has(leftKey) && !usedRights.has(rightKey)) {
-            usedLefts.add(leftKey);
-            usedRights.add(rightKey);
-            pairSlice.push({
-              id: `pair-${i}-${pairSlice.length}`,
-              left: cleanLeft,
-              right: cleanRight
-            });
+    // 2. Enrich video transcripts (YouTube/video) for workspace resources
+    if (mode === "uploaded") {
+      for (const f of enrichedFiles.slice(0, 6)) {
+        const fileUrl = String(f.url || f.name || "").trim();
+        const ytId = TranscriptProcessor.extractYouTubeId(fileUrl);
+        if (ytId || TranscriptProcessor.isVideoUrl(fileUrl)) {
+          if (!f.transcription || String(f.transcription).length < 50) {
+            try {
+              const tr = await TranscriptProcessor.fetchTranscript(fileUrl);
+              if (tr && tr.plainText) {
+                f.transcription = tr.plainText;
+                f.summary = tr.description ? tr.description.slice(0, 500) : f.summary;
+              }
+            } catch {}
           }
         }
-        while (pairSlice.length < 2) {
-          pairSlice.push({
-            id: `pair-${i}-${pairSlice.length}`,
-            left: `${primaryTopic} Concept ${pairSlice.length + 1}`,
-            right: `Standard core principle of ${primaryTopic}`
-          });
-        }
-        questions.push({
-          id: `ai-quiz-${Date.now()}-${i}`,
-          question: `Match each concept from ${fact.topic} with its accurate description:`,
-          options: [],
-          pairs: pairSlice,
-          correctIndex: 0,
-          explanation: pairSlice.map((p) => `${p.left} -> ${p.right}`).join("; "),
-          difficulty: diffLevel,
-          type: "MatchFollowing",
-          topic: fact.topic
-        });
-      } else if (qType === "TF") {
-        const isTrue = i % 2 === 0;
-        const qPrompt = isTrue
-          ? `True or False: In ${fact.topic}, ${fact.term} refers to ${fact.detail}.`
-          : `True or False: In ${fact.topic}, ${fact.term} is completely unrelated to ${fact.detail}.`;
-        questions.push({
-          id: `ai-quiz-${Date.now()}-${i}`,
-          question: qPrompt,
-          options: ["True", "False"],
-          correctIndex: isTrue ? 0 : 1,
-          explanation: `${isTrue ? "True" : "False"} — ${fact.term} refers to ${fact.detail}.`,
-          difficulty: diffLevel,
-          type: "TF",
-          topic: fact.topic
-        });
-      } else {
-        // MCQ
-        const otherTerms = Array.from(
-          new Set(facts.filter((_, idx) => idx !== i).map((f) => f.term))
-        ).filter((t) => t.toLowerCase() !== fact.term.toLowerCase());
+      }
+    }
 
-        const candidateDistractors = [...otherTerms, ...distractorPool].filter(
-          (d) => d.toLowerCase() !== fact.term.toLowerCase()
+    // 3. Enrich internet sources: prioritize authoritative domains, fetch video transcripts, Wikipedia extracts & web content
+    if (mode === "internet") {
+      enrichedInternet.sort((a, b) => scoreInternetSourceAuthority(b) - scoreInternetSourceAuthority(a));
+      for (const src of enrichedInternet.slice(0, 6)) {
+        const srcUrl = String(src.url || "").trim();
+        const ytId = TranscriptProcessor.extractYouTubeId(srcUrl || String(src.name || ""));
+        if (ytId || (srcUrl && TranscriptProcessor.isVideoUrl(srcUrl))) {
+          if (!src.transcription || String(src.transcription).length < 50) {
+            try {
+              const tr = await TranscriptProcessor.fetchTranscript(srcUrl);
+              if (tr && tr.plainText) {
+                src.transcription = tr.plainText;
+                src.summary = tr.description ? tr.description.slice(0, 500) : src.summary;
+              }
+            } catch {}
+          }
+        } else if (srcUrl.includes("wikipedia.org") && (!src.transcription || String(src.transcription).length < 180)) {
+          try {
+            const pageName = srcUrl.split("/wiki/")[1]?.split("#")[0];
+            if (pageName) {
+              const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=7500&format=json&titles=${encodeURIComponent(decodeURIComponent(pageName))}`;
+              const wRes = await fetch(wikiUrl, {
+                signal: AbortSignal.timeout(4000),
+                headers: { "User-Agent": "StudyWeb-Academic/1.0" }
+              });
+              if (wRes.ok) {
+                const wData: any = await wRes.json();
+                const firstPage = Object.values(wData?.query?.pages || {})[0] as any;
+                if (firstPage?.extract && String(firstPage.extract).length > 80) {
+                  src.transcription = String(firstPage.extract);
+                  src.summary = src.summary || String(firstPage.extract).split("\n\n")[0];
+                }
+              }
+            }
+          } catch {}
+        } else if (srcUrl.startsWith("http") && isValidPublicUrl(srcUrl) && (!src.transcription || String(src.transcription).length < 120)) {
+          try {
+            const scraped = await scrapeWebPage(srcUrl);
+            if (scraped?.text && scraped.text.length > 100) {
+              src.transcription = scraped.text.slice(0, 8000);
+              src.summary = src.summary || scraped.description || scraped.text.slice(0, 320);
+            }
+          } catch {}
+        }
+      }
+
+      // If no rich internet sources were supplied yet and an internetTopic exists, fetch Wikipedia extracts eagerly
+      const hasRichInternet = enrichedInternet.some(
+        (s) => String(s?.transcription || s?.summary || "").trim().length >= 120
+      );
+      if (!hasRichInternet && internetTopic.trim()) {
+        const wikiItems = await fetchWikipediaMaterialForTopic(internetTopic.trim());
+        if (wikiItems.length > 0) {
+          enrichedInternet = [
+            ...enrichedInternet,
+            ...wikiItems.map((w, idx) => ({
+              id: `wiki-live-${Date.now()}-${idx}`,
+              name: w.name,
+              type: "url",
+              domain: "en.wikipedia.org",
+              sourcePlatform: "Wikipedia",
+              url: `https://en.wikipedia.org/wiki/${encodeURIComponent(w.name.replace(/\s+/g, "_"))}`,
+              summary: w.summary,
+              transcription: w.transcription
+            }))
+          ];
+        }
+      }
+    }
+
+    // 4. Advanced RAG retrieval for workspace documents & notes
+    let ragContext = "";
+    if (mode === "uploaded" && (enrichedFiles.length > 0 || (Array.isArray(notes) && notes.length > 0))) {
+      try {
+        const focusTerm =
+          Array.isArray(focusTopics) && focusTopics.length > 0
+            ? focusTopics.join(", ")
+            : "all core definitions, laws, equations, mechanisms, and facts";
+        const ragQuery = `Retrieve detailed study content for ${purpose} covering ${focusTerm}.`;
+        const rawRag = await performAdvancedRAG(
+          aiForRag,
+          ragQuery,
+          enrichedFiles,
+          notes,
+          20,
+          workspaceId,
+          authHeader
         );
-        const optionsList = [fact.term, ...candidateDistractors.slice(0, 3)];
-        while (optionsList.length < 4) {
-          optionsList.push(`Alternative ${primaryTopic} Principle ${optionsList.length}`);
+        if (rawRag && !rawRag.includes("No documents or notes exist")) {
+          ragContext = rawRag;
         }
-        const shift = i % 4;
-        const rotated = optionsList.map((_, idx) => optionsList[(idx - shift + 4) % 4]);
-        const correctIdx = rotated.indexOf(fact.term);
-        questions.push({
-          id: `ai-quiz-${Date.now()}-${i}`,
-          question: `In the study of ${fact.topic}, which concept best corresponds to: "${fact.detail}"?`,
-          options: rotated,
-          correctIndex: correctIdx >= 0 ? correctIdx : 0,
-          explanation: `${fact.term} directly represents this: ${fact.detail}.`,
-          difficulty: diffLevel,
-          type: "MCQ",
-          topic: fact.topic
-        });
+      } catch {
+        ragContext = "";
       }
     }
-    return questions;
+
+    const understanding = buildSourceUnderstanding({
+      mode,
+      topic: internetTopic,
+      files: enrichedFiles,
+      notes,
+      internetSources: enrichedInternet,
+      ragContext,
+      requestedCount
+    });
+
+    return {
+      enrichedFiles,
+      enrichedInternet,
+      ragContext,
+      understanding
+    };
   }
 
   // Core Material Analysis Handler (used by Quiz, Flashcards, and Workspace RAG exploration)
   const handleMaterialAnalysis = async (req: any, res: any) => {
     const { files = [], notes = [], internetTopic = "", internetSources = [], workspaceId } = req.body || {};
     try {
-      // 1. Server-side hydration from Supabase workspace_files if workspaceId is present
-      let enrichedFiles = Array.isArray(files) ? [...files] : [];
-      if (workspaceId) {
-        try {
-          const supabase = getSupabaseServerClient(req.headers.authorization);
-          if (supabase) {
-            const { data: dbFiles } = await supabase
-              .from('workspace_files')
-              .select('*')
-              .eq('workspace_id', toValidUuid(workspaceId));
-            if (dbFiles && dbFiles.length > 0) {
-              for (const dbf of dbFiles) {
-                const existing = enrichedFiles.find((f: any) => f.id === dbf.id || (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase()));
-                if (existing) {
-                  existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
-                  existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
-                  existing.summary = existing.summary || dbf.summary;
-                  existing.formulas = (Array.isArray(existing.formulas) && existing.formulas.length > 0) ? existing.formulas : dbf.formulas;
-                  existing.highlights = (Array.isArray(existing.highlights) && existing.highlights.length > 0) ? existing.highlights : dbf.highlights;
-                } else if (enrichedFiles.length === 0) {
-                  enrichedFiles.push({
-                    id: dbf.id,
-                    name: dbf.name,
-                    type: dbf.type,
-                    summary: dbf.summary,
-                    transcription: dbf.transcription || dbf.content_text,
-                    contentText: dbf.content_text || dbf.transcription,
-                    formulas: dbf.formulas,
-                    highlights: dbf.highlights,
-                    url: dbf.url
-                  });
-                }
-              }
-            }
-          }
-        } catch (dbErr) {
-          console.warn("[Analyze Materials] Supabase file enrichment notice:", dbErr);
-        }
-      }
+      const mode: "internet" | "uploaded" =
+        internetSources.length > 0 || (internetTopic && (!Array.isArray(files) || files.length === 0) && (!Array.isArray(notes) || notes.length === 0))
+          ? "internet"
+          : "uploaded";
+      const keyCandidates = getServerGeminiApiKeyCandidates();
+      const primaryAi =
+        keyCandidates.length > 0
+          ? new GoogleGenAI({
+              apiKey: keyCandidates[0].key,
+              apiVersion: "v1beta",
+              httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+            })
+          : null;
 
-      const apiKey = getGeminiApiKey();
-      if (!apiKey) {
+      const { enrichedFiles, understanding } = await retrieveAndEnrichStudySources({
+        mode,
+        workspaceId,
+        authHeader: req.headers.authorization,
+        files: Array.isArray(files) ? files : [],
+        notes: Array.isArray(notes) ? notes : [],
+        internetTopic: String(internetTopic || "").trim(),
+        internetSources: Array.isArray(internetSources) ? internetSources : [],
+        requestedCount: 10,
+        purpose: "quiz",
+        aiForRag: primaryAi
+      });
+
+      if (keyCandidates.length === 0) {
         return res.json(buildLocalQuizMaterialAnalysis(enrichedFiles, notes, internetSources, internetTopic));
       }
 
-      const ai = new GoogleGenAI({
-        apiKey,
-        apiVersion: "v1beta",
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-      });
-
-      const fileContext = (Array.isArray(enrichedFiles) ? enrichedFiles : [])
-        .slice(0, 8)
-        .map((f: any, idx: number) => {
-          const textBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
-          const hl = Array.isArray(f.highlights) ? f.highlights.join("; ") : "";
-          const eqs = Array.isArray(f.formulas) ? f.formulas.join("; ") : "";
-          return `Material #${idx + 1} ("${f.name || "File"}", type: ${f.type || "doc"}):\n${textBody.slice(0, 6000)}${hl ? `\nHighlights: ${hl}` : ""}${eqs ? `\nFormulas: ${eqs}` : ""}`;
-        })
-        .join("\n\n");
-
-      const noteContext = (Array.isArray(notes) ? notes : [])
-        .slice(0, 8)
-        .map((n: any, idx: number) => `Note #${idx + 1} ("${n.title || "Note"}"):\n${String(n.content || "").replace(/<[^>]+>/g, " ").slice(0, 3000)}`)
-        .join("\n\n");
-
-      const webContext = (Array.isArray(internetSources) ? internetSources : [])
-        .slice(0, 6)
-        .map((s: any, idx: number) => `Web Source #${idx + 1} ("${s.name || s.title || "Source"}", ${s.url || ""}):\n${String(s.transcription || s.summary || "").slice(0, 4000)}`)
-        .join("\n\n");
-
-      let workspaceRagContext = "";
-      if (workspaceId && (enrichedFiles.length > 0 || (Array.isArray(notes) && notes.length > 0))) {
-        try {
-          workspaceRagContext = await performAdvancedRAG(
-            ai,
-            "Summarize all major chapters, key concepts, definitions, formulas, and examinable facts from this workspace's uploaded materials.",
-            enrichedFiles,
-            notes,
-            16,
-            workspaceId,
-            req.headers.authorization
-          );
-        } catch (ragErr) {
-          console.warn("[Analyze Materials] Advanced RAG retrieval notice:", ragErr);
-          workspaceRagContext = "";
-        }
-      }
-
-      const prompt = `Analyze the following study content carefully so the student knows exactly what topics and concepts are present before generating study modules (flashcards, quizzes, cheat sheets).${internetTopic ? `\nTarget Internet Topic: "${internetTopic}"` : ""}
-
-${fileContext ? `=== UPLOADED FILES (SUPABASE) ===\n${fileContext}\n` : ""}
-${noteContext ? `=== STUDY NOTES ===\n${noteContext}\n` : ""}
-${workspaceRagContext ? `=== INDEXED WORKSPACE CONTENT (RAG) ===\n${workspaceRagContext.slice(0, 14000)}\n` : ""}
-${webContext ? `=== INTERNET SOURCES ===\n${webContext}\n` : ""}
+      const internalNames = understanding.internalProvenance.map((p) => p.label);
+      const prompt = `Analyze the subject content below so key topics and examinable concepts are summarized cleanly without citing filenames, PDF titles, or saying "According to your notes".
+${internetTopic ? `Target Subject: "${internetTopic}"\n` : ""}
+${understanding.cleanKnowledgeDigest ? `Educational Content:\n${understanding.cleanKnowledgeDigest.slice(0, 18000)}` : ""}
 
 Return ONLY JSON matching this schema:
-- summary: Clear 2-4 sentence summary explaining the core subject matter, key mechanisms, and scope found in these materials.
-- detectedTopics: 4 to 8 concise topic/chapter titles actually present in these materials.
-- keyConcepts: 4 to 6 key facts, definitions, or formulas extracted from the materials.
+- summary: Clear 2-3 sentence summary explaining the core subject matter, key mechanisms, and scope directly (NO filename references).
+- detectedTopics: 4 to 8 concise academic topic titles present in this subject.
+- keyConcepts: 4 to 6 key facts, definitions, or formulas (clean LaTeX where helpful).
 - recommendedQuestionCount: Recommended integer (5, 10, or 15).
 - recommendedCardCount: Recommended integer (6, 12, or 18).`;
 
@@ -6653,40 +6565,61 @@ Return ONLY JSON matching this schema:
         }
       }
 
-      const { response } = await generateContentWithModelFailover(ai, {
-        contents: analysisParts,
-        preferredModels: ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3-flash-preview"],
-        timeoutMs: 16000,
-        label: "AnalyzeStudyMaterials",
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              detectedTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
-              keyConcepts: { type: Type.ARRAY, items: { type: Type.STRING } },
-              recommendedQuestionCount: { type: Type.INTEGER },
-              recommendedCardCount: { type: Type.INTEGER }
-            },
-            required: ["summary", "detectedTopics", "keyConcepts"]
-          }
-        }
-      });
+      for (const candidate of keyCandidates) {
+        try {
+          const ai = new GoogleGenAI({
+            apiKey: candidate.key,
+            apiVersion: "v1beta",
+            httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+          });
 
-      let text = String(response?.text || "").trim();
-      if (text.startsWith("```")) {
-        text = text.replace(/^```(?:json)?\n?/i, "").replace(/\n?```$/, "").trim();
+          const { response } = await generateContentWithModelFailover(ai, {
+            contents: analysisParts,
+            preferredModels: ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3-flash-preview"],
+            timeoutMs: 16000,
+            label: "AnalyzeStudyMaterials",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  summary: { type: Type.STRING },
+                  detectedTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  keyConcepts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  recommendedQuestionCount: { type: Type.INTEGER },
+                  recommendedCardCount: { type: Type.INTEGER }
+                },
+                required: ["summary", "detectedTopics", "keyConcepts"]
+              }
+            }
+          });
+
+          let text = String(response?.text || "").trim();
+          if (text.startsWith("```")) {
+            text = text.replace(/^```(?:json)?\n?/i, "").replace(/\n?```$/, "").trim();
+          }
+          const parsed = JSON.parse(text);
+          return res.json({
+            summary:
+              cleanSourceAnnouncements(stripVideoAndScraperJunk(String(parsed.summary || "")), internalNames) ||
+              "Core academic concepts analyzed and ready for study generation.",
+            detectedTopics: Array.isArray(parsed.detectedTopics)
+              ? parsed.detectedTopics.map((t: any) => cleanSourceAnnouncements(String(t), internalNames)).filter(Boolean)
+              : [],
+            keyConcepts: Array.isArray(parsed.keyConcepts)
+              ? parsed.keyConcepts.map((c: any) => cleanSourceAnnouncements(String(c), internalNames)).filter(Boolean)
+              : [],
+            recommendedQuestionCount: Number(parsed.recommendedQuestionCount) || 5,
+            recommendedCardCount: Number(parsed.recommendedCardCount) || 6,
+            ...(understanding.limitationReason ? { limitationNotice: understanding.limitationReason } : {}),
+            workspaceId
+          });
+        } catch (candidateErr: any) {
+          if (!isAuthOrInvalidApiKeyError(candidateErr)) throw candidateErr;
+        }
       }
-      const parsed = JSON.parse(text);
-      return res.json({
-        summary: parsed.summary || "Materials analyzed and ready for study generation.",
-        detectedTopics: Array.isArray(parsed.detectedTopics) ? parsed.detectedTopics : [],
-        keyConcepts: Array.isArray(parsed.keyConcepts) ? parsed.keyConcepts : [],
-        recommendedQuestionCount: Number(parsed.recommendedQuestionCount) || 5,
-        recommendedCardCount: Number(parsed.recommendedCardCount) || 6,
-        workspaceId
-      });
+
+      return res.json(buildLocalQuizMaterialAnalysis(enrichedFiles, notes, internetSources, internetTopic));
     } catch (err: any) {
       console.error("[Analyze Materials Server Error]:", {
         message: err?.message,
@@ -6699,7 +6632,7 @@ Return ONLY JSON matching this schema:
       return res.json({
         ...fallback,
         serverError: true,
-        errorMessage: "Analysis encountered a server issue, falling back to local material inspection."
+        errorMessage: "Analysis encountered a temporary issue, using local concept extraction."
       });
     }
   };
@@ -6720,13 +6653,14 @@ Return ONLY JSON matching this schema:
         workspaceId,
         internetTopic = "",
         internetSources = [],
-        focusTopics = []
+        focusTopics = [],
+        sourceType
       } = req.body || {};
 
-      const questionCount = Math.min(25, Math.max(1, Number(count) || 5));
-      const diffLevel = (difficulty === "Easy" || difficulty === "Hard" ? difficulty : "Medium") as "Easy" | "Medium" | "Hard";
+      const questionCount = Math.min(30, Math.max(1, Number(count) || 5));
+      const diffLevel = (difficulty === "Easy" || difficulty === "Hard" ? difficulty : "Medium") as DifficultyLevel;
       const rawType = String(questionType || "MCQ");
-      const qType: "MCQ" | "TF" | "FillBlank" | "MatchFollowing" =
+      const qType: QuizQuestionType =
         rawType === "TF"
           ? "TF"
           : rawType === "FillBlank"
@@ -6735,370 +6669,327 @@ Return ONLY JSON matching this schema:
           ? "MatchFollowing"
           : "MCQ";
 
-      // Server-side hydration from Supabase workspace_files before checking empty materials
-      let enrichedFiles = Array.isArray(files) ? [...files] : [];
-      if (workspaceId) {
-        try {
-          const supabase = getSupabaseServerClient(req.headers.authorization);
-          if (supabase) {
-            const { data: dbFiles } = await supabase
-              .from('workspace_files')
-              .select('*')
-              .eq('workspace_id', toValidUuid(workspaceId));
-            if (dbFiles && dbFiles.length > 0) {
-              for (const dbf of dbFiles) {
-                const existing = enrichedFiles.find((f: any) => f.id === dbf.id || (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase()));
-                if (existing) {
-                  existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
-                  existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
-                  existing.summary = existing.summary || dbf.summary;
-                  existing.formulas = (Array.isArray(existing.formulas) && existing.formulas.length > 0) ? existing.formulas : dbf.formulas;
-                  existing.highlights = (Array.isArray(existing.highlights) && existing.highlights.length > 0) ? existing.highlights : dbf.highlights;
-                } else if (enrichedFiles.length === 0) {
-                  enrichedFiles.push({
-                    id: dbf.id,
-                    name: dbf.name,
-                    type: dbf.type,
-                    summary: dbf.summary,
-                    transcription: dbf.transcription || dbf.content_text,
-                    contentText: dbf.content_text || dbf.transcription,
-                    formulas: dbf.formulas,
-                    highlights: dbf.highlights,
-                    url: dbf.url
-                  });
-                }
-              }
-            }
-          }
-        } catch (dbErr) {
-          console.warn("[Generate Quiz] Supabase file enrichment notice:", dbErr);
-        }
-      }
-
       const hasNotes = Array.isArray(notes) && notes.length > 0;
-      const hasFiles = enrichedFiles.length > 0;
-      const hasInternet =
-        Boolean(String(internetTopic || "").trim()) ||
-        (Array.isArray(internetSources) && internetSources.length > 0) ||
-        (Array.isArray(focusTopics) && focusTopics.length > 0);
+      const hasFiles = Array.isArray(files) && files.length > 0;
+      const cleanTopic = String(internetTopic || "").trim();
+      const hasInternetSources = Array.isArray(internetSources) && internetSources.length > 0;
+      const hasFocus = Array.isArray(focusTopics) && focusTopics.length > 0;
 
-      if (!hasNotes && !hasFiles && !hasInternet) {
-        return res.json({
-          questions: buildFallbackQuizQuestions(
-            enrichedFiles,
-            Array.isArray(notes) ? notes : [],
-            Array.isArray(internetSources) ? internetSources : [],
-            String(internetTopic || (Array.isArray(focusTopics) && focusTopics[0]) || "Core Study Concepts"),
-            questionCount,
-            diffLevel,
-            qType
-          )
+      const isInternetMode =
+        sourceType === "internet" ||
+        (!hasNotes && !hasFiles && !workspaceId && (Boolean(cleanTopic) || hasInternetSources || hasFocus));
+
+      if (!isInternetMode && !hasNotes && !hasFiles && !workspaceId) {
+        return res.status(400).json({
+          error: "Please select workspace study materials or enter an internet topic before generating a quiz.",
+          code: "MISSING_STUDY_INPUT"
         });
       }
 
-      let typeInstruction = "";
-      if (qType === "TF") {
-        typeInstruction =
-          "The quiz MUST consist ONLY of True/False questions (options MUST be exactly ['True', 'False'], correctIndex MUST be 0 for True or 1 for False).";
-      } else if (qType === "FillBlank") {
-        typeInstruction =
-          "The quiz MUST consist ONLY of Fill in the Blank questions. Each question text MUST contain '_______' representing the single missing key term/value/phrase. Put the primary exact answer in options[0] (array of 1 string), set correctIndex to 0, and provide 1-3 valid accepted phrasing/spelling variants in acceptedAnswers (array of strings).";
-      } else if (qType === "MatchFollowing") {
-        typeInstruction =
-          "The quiz MUST consist ONLY of Match the Following questions. Each question MUST include a clear prompt (e.g., 'Match each concept from the study material with its correct definition/role') AND a 'pairs' array of EXACTLY 4 objects, each with { id: 'p1'|'p2'|'p3'|'p4', left: 'concise unique term/concept (2-8 words)', right: 'concise unique matching definition/outcome (4-18 words)' }. CRITICAL: Every 'left' value MUST be completely distinct, every 'right' value MUST be completely distinct, and each pair MUST have an unambiguous 1-to-1 correspondence grounded in the provided material. Set options to [] and correctIndex to 0.";
-      } else {
-        typeInstruction =
-          "The quiz MUST consist ONLY of standard Multiple-Choice Questions (MCQ) with EXACTLY 4 distinct, plausible options and a valid correctIndex (0, 1, 2, or 3). NEVER use generic filler choices like 'All of the above', 'None of the above', or 'Option 3'.";
-      }
-
-      const focusInstruction =
-        Array.isArray(focusTopics) && focusTopics.length > 0
-          ? `Prioritize covering these analyzed topics: ${focusTopics.join(", ")}.`
-          : "";
-
-      const systemInstruction = `You are an expert educator and academic assessment designer.
-Generate EXACTLY ${questionCount} high-quality, exam-grade practice questions at "${diffLevel}" difficulty grounded STRICTLY in the provided uploaded workspace materials, study notes, and/or selected internet research sources.
-YOU MUST RETURN EXACTLY ${questionCount} UNIQUE QUESTIONS covering different facts/concepts from the material (never repeat the same question twice).
-
-${typeInstruction}
-${focusInstruction}
-
-Strict Content Quality Rules:
-- Test ONLY the actual educational subject matter, definitions, laws, formulas, mechanisms, cause-and-effect relationships, and worked examples taught INSIDE the video, document, or notes.
-- NEVER ask questions about a file name, document title, video title, channel name, or metadata (for example, NEVER write "Which concept in '<File/Video Title>'...", "What is the title of...", or "According to the video title...").
-- NEVER generate vague, generic, or filler questions (such as "Active Recall", "Option 3", or meta-questions about studying). Every single question must test real academic knowledge from the material.
-- Write self-contained, clear questions without vague meta-references like "According to file #1" when the actual subject concept can be named directly.
-- Vary the correctIndex across MCQ questions so the answer is not always index 0.
-
-Difficulty calibration for "${diffLevel}":
-- Easy: Direct recall of core definitions, facts, and main ideas from the material.
-- Medium: Conceptual understanding, comparisons, mechanisms, and applied examples.
-- Hard: Multi-step reasoning, subtle distinctions, edge cases, and deep synthesis.
-
-Each question MUST include:
-1. "question": Clear, well-written prompt.
-2. "options": Array of choices (4 for MCQ, 2 ['True','False'] for TF, 1 exact answer string for FillBlank, [] for MatchFollowing).
-3. "correctIndex": Valid integer index into options (0 for FillBlank/MatchFollowing).
-4. "acceptedAnswers": (Required for FillBlank) Array of valid short answer variants.
-5. "pairs": (Required for MatchFollowing) Array of 4 unique { id, left, right } objects with unambiguous 1-to-1 matches.
-6. "explanation": Detailed, encouraging educational explanation of why the answer is right and how concepts connect.
-7. "difficulty": "${diffLevel}"
-8. "type": "${qType}"
-9. "topic": Concise subtopic label.
-
-Return ONLY valid JSON matching the requested schema.`;
-
-      const apiKey = getGeminiApiKey();
-      if (!apiKey) {
-        return res.json({
-          questions: buildFallbackQuizQuestions(enrichedFiles, notes, internetSources, internetTopic, questionCount, diffLevel, qType)
+      if (isInternetMode && !cleanTopic && !hasInternetSources && !hasFocus) {
+        return res.status(400).json({
+          error: "Please enter a topic or select internet research sources before generating a quiz.",
+          code: "MISSING_INTERNET_TOPIC"
         });
       }
 
-      const ai = new GoogleGenAI({
-        apiKey,
-        apiVersion: "v1beta",
-        httpOptions: {
-          headers: { "User-Agent": "aistudio-build" }
-        }
+      const mode: "internet" | "uploaded" = isInternetMode ? "internet" : "uploaded";
+      const keyCandidates = getServerGeminiApiKeyCandidates();
+      const primaryAi =
+        keyCandidates.length > 0
+          ? new GoogleGenAI({
+              apiKey: keyCandidates[0].key,
+              apiVersion: "v1beta",
+              httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+            })
+          : null;
+
+      const effectiveTopicInput = cleanTopic || (hasFocus ? String(focusTopics[0] || "").trim() : "");
+      const { enrichedFiles, enrichedInternet, understanding } = await retrieveAndEnrichStudySources({
+        mode,
+        workspaceId,
+        authHeader: req.headers.authorization,
+        files: Array.isArray(files) ? files : [],
+        notes: Array.isArray(notes) ? notes : [],
+        internetTopic: effectiveTopicInput,
+        internetSources: Array.isArray(internetSources) ? internetSources : [],
+        focusTopics: Array.isArray(focusTopics) ? focusTopics : [],
+        requestedCount: questionCount,
+        purpose: "quiz",
+        aiForRag: primaryAi
       });
 
-      let contextText = "";
-      if (hasFiles || hasNotes) {
-        const focusTerm = Array.isArray(focusTopics) && focusTopics.length > 0 ? focusTopics.join(", ") : "all core concepts, definitions, formulas, mechanisms, and examples";
-        const ragQuery = `Extract detailed study material for a ${diffLevel} difficulty ${qType} quiz with ${questionCount} questions covering ${focusTerm}.`;
-        try {
-          const rawContext = await performAdvancedRAG(ai, ragQuery, enrichedFiles, notes, 20, workspaceId, req.headers.authorization);
-          if (rawContext && !rawContext.includes("No documents or notes exist")) {
-            contextText = rawContext;
-          }
-        } catch {
-          contextText = "";
-        }
+      if (understanding.sufficiency === "empty") {
+        return res.status(422).json({
+          error:
+            understanding.limitationReason ||
+            "No readable text or extractable educational content was found in the selected materials.",
+          code: "NO_EXTRACTABLE_CONTENT",
+          limitationNotice: understanding.limitationReason
+        });
       }
 
-      const directFilesContext = enrichedFiles
-        .slice(0, 8)
-        .map((f: any, idx: number) => {
-          const textBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
-          const hl = Array.isArray(f.highlights) ? f.highlights.join("; ") : "";
-          const eqs = Array.isArray(f.formulas) ? f.formulas.join("; ") : "";
-          return `File #${idx + 1}: "${f.name || "Uploaded File"}" (${f.type || "doc"})\n${textBody.slice(0, 8000)}${hl ? `\nHighlights: ${hl}` : ""}${eqs ? `\nFormulas: ${eqs}` : ""}`;
-        })
-        .join("\n\n");
+      const effectiveTargetCount =
+        understanding.sufficiency === "limited"
+          ? Math.min(questionCount, Math.max(1, understanding.maxSupportableItems))
+          : questionCount;
+      const internalNames = understanding.internalProvenance.map((p) => p.label);
 
-      const directNotesContext = (Array.isArray(notes) ? notes : [])
-        .slice(0, 6)
-        .map((n: any, idx: number) => `Note #${idx + 1}: "${n.title || "Study Note"}"\n${String(n.content || "").replace(/<[^>]+>/g, " ").slice(0, 4000)}`)
-        .join("\n\n");
+      // Clean offline / local grounded fallback when AI API key is absent
+      if (keyCandidates.length === 0) {
+        const cleanFallback = buildCleanGroundedQuizFallback({
+          understanding,
+          questionCount: effectiveTargetCount,
+          difficulty: diffLevel,
+          questionType: qType
+        });
 
-      const internetSourcesContext = (Array.isArray(internetSources) ? internetSources : [])
-        .slice(0, 6)
-        .map((src: any, idx: number) => {
-          const body = String(src.transcription || src.summary || "").trim();
-          const hl = Array.isArray(src.highlights) ? src.highlights.join("; ") : "";
-          return `Internet Source #${idx + 1}: "${src.name || src.title || internetTopic || "Web Source"}" (${src.domain || src.url || "Web"})\n${body.slice(0, 7000)}${hl ? `\nKey Takeaways: ${hl}` : ""}`;
-        })
-        .join("\n\n");
+        if (cleanFallback.questions.length === 0) {
+          return res.status(422).json({
+            error:
+              understanding.limitationReason ||
+              "Unable to extract enough structured educational concepts from the provided material to build reliable questions.",
+            code: "NO_EXTRACTABLE_CONTENT",
+            limitationNotice: understanding.limitationReason
+          });
+        }
 
-      const sourceBlock = [
-        internetTopic ? `Internet Topic Selected: "${internetTopic}"` : "",
-        internetSourcesContext,
-        directFilesContext,
-        directNotesContext,
-        contextText
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+        const formattedQuestions = cleanFallback.questions.map((q, idx) => ({
+          ...q,
+          id: `quiz-q-${Date.now()}-${idx}`
+        }));
 
-      const prompt = `Generate EXACTLY ${questionCount} quiz questions of difficulty "${diffLevel}" and type "${qType}" strictly grounded in the materials/topic below.
-CRITICAL INSTRUCTION: Even if only ONE uploaded file or study note was selected by the student, generate ALL ${questionCount} questions covering different concepts, definitions, formulas, and principles from that material. NEVER return an empty question list.\n\n${sourceBlock}`;
+        const limitationNotice =
+          cleanFallback.limitationNotice ||
+          (formattedQuestions.length < questionCount
+            ? `Generated ${formattedQuestions.length} verified questions supported by the source concepts without fabricating unsupported items.`
+            : undefined);
+
+        return res.json({
+          questions: formattedQuestions,
+          topic: understanding.resolvedTopic,
+          ...(limitationNotice ? { limitationNotice } : {}),
+          verificationSummary: {
+            verified: true,
+            sourceCount: understanding.usableSourcesCount,
+            mode: "grounded-extraction"
+          }
+        });
+      }
+
+      const { systemInstruction, prompt } = buildQuizGenerationPrompts({
+        understanding,
+        questionCount: effectiveTargetCount,
+        difficulty: diffLevel,
+        questionType: qType,
+        focusTopics: Array.isArray(focusTopics) ? focusTopics : []
+      });
 
       const quizParts: any[] = [{ text: prompt }];
       let hasMediaOrVideoQuizPart = false;
-      for (const f of enrichedFiles.slice(0, 4)) {
-        let rawB64 = String(f.fileBase64 || "");
-        let mime = String(f.fileMimeType || "");
-        if (!rawB64 && typeof f.url === "string" && f.url.startsWith("data:") && f.url.includes(";base64,")) {
-          const m = f.url.match(/^data:([^;]+);base64,(.+)$/);
-          if (m) {
-            mime = mime || m[1];
-            rawB64 = m[2];
+      if (mode === "uploaded") {
+        for (const f of enrichedFiles.slice(0, 4)) {
+          let rawB64 = String(f.fileBase64 || "");
+          let mime = String(f.fileMimeType || "");
+          if (!rawB64 && typeof f.url === "string" && f.url.startsWith("data:") && f.url.includes(";base64,")) {
+            const m = f.url.match(/^data:([^;]+);base64,(.+)$/);
+            if (m) {
+              mime = mime || m[1];
+              rawB64 = m[2];
+            }
           }
-        }
-        if (rawB64.includes(";base64,")) rawB64 = rawB64.split(";base64,")[1];
-        if (rawB64 && rawB64.length > 20 && rawB64.length < 10_000_000 && (mime.startsWith("image/") || mime === "application/pdf")) {
-          quizParts.push({ inlineData: { data: rawB64, mimeType: mime } });
-          hasMediaOrVideoQuizPart = true;
-        } else {
-          // Attach YouTube video URLs as native Gemini fileData so Gemini analyzes the actual video lecture content, not just its title
-          const ytId = TranscriptProcessor.extractYouTubeId(f.url || f.name || "");
-          if (ytId) {
-            quizParts.push({
-              fileData: {
-                fileUri: `https://www.youtube.com/watch?v=${ytId}`,
-                mimeType: "video/mp4"
-              }
-            });
+          if (rawB64.includes(";base64,")) rawB64 = rawB64.split(";base64,")[1];
+          if (
+            rawB64 &&
+            rawB64.length > 20 &&
+            rawB64.length < 10_000_000 &&
+            (mime.startsWith("image/") || mime === "application/pdf")
+          ) {
+            quizParts.push({ inlineData: { data: rawB64, mimeType: mime } });
             hasMediaOrVideoQuizPart = true;
+          } else {
+            const ytId = TranscriptProcessor.extractYouTubeId(f.url || f.name || "");
+            if (ytId) {
+              quizParts.push({
+                fileData: {
+                  fileUri: `https://www.youtube.com/watch?v=${ytId}`,
+                  mimeType: "video/mp4"
+                }
+              });
+              hasMediaOrVideoQuizPart = true;
+            }
           }
         }
       }
 
       const useSearchTool =
-        hasInternet &&
-        (!internetSourcesContext || internetSourcesContext.length < 150) &&
+        mode === "internet" &&
+        understanding.readableWordCount < 120 &&
         !hasMediaOrVideoQuizPart &&
         !isGoogleSearchOnCooldown();
-      const quizConfig: Record<string, any> = {
-        systemInstruction,
-        temperature: 0.4,
-        ...(useSearchTool ? { tools: [{ googleSearch: {} }] } : { responseMimeType: "application/json" }),
-        ...(!useSearchTool
-          ? {
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  questions: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        question: { type: Type.STRING },
-                        options: { type: Type.ARRAY, items: { type: Type.STRING } },
-                        correctIndex: { type: Type.INTEGER },
-                        acceptedAnswers: { type: Type.ARRAY, items: { type: Type.STRING } },
-                        pairs: {
-                          type: Type.ARRAY,
-                          items: {
-                            type: Type.OBJECT,
-                            properties: {
-                              id: { type: Type.STRING },
-                              left: { type: Type.STRING },
-                              right: { type: Type.STRING }
-                            },
-                            required: ["left", "right"]
-                          }
-                        },
-                        explanation: { type: Type.STRING },
-                        difficulty: { type: Type.STRING },
-                        type: { type: Type.STRING },
-                        topic: { type: Type.STRING }
-                      },
-                      required: ["question", "options", "correctIndex", "explanation", "difficulty", "type"]
-                    }
-                  }
-                },
-                required: ["questions"]
+
+      let verifiedResult: any[] | null = null;
+      let modelUsedFinal = "";
+      let lastErr: any = null;
+
+      for (let k = 0; k < keyCandidates.length; k++) {
+        const ai = new GoogleGenAI({
+          apiKey: keyCandidates[k].key,
+          apiVersion: "v1beta",
+          httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+        });
+
+        const attemptConfigs: Array<Record<string, any>> = useSearchTool
+          ? [
+              { systemInstruction, temperature: 0.35, tools: [{ googleSearch: {} }] },
+              {
+                systemInstruction,
+                temperature: 0.35,
+                responseMimeType: "application/json",
+                responseSchema: QUIZ_RESPONSE_SCHEMA
               }
-            }
-          : {})
-      };
+            ]
+          : [
+              {
+                systemInstruction,
+                temperature: 0.35,
+                responseMimeType: "application/json",
+                responseSchema: QUIZ_RESPONSE_SCHEMA
+              }
+            ];
 
-      const { response, modelUsed } = await generateContentWithModelFailover(ai, {
-        contents: quizParts,
-        preferredModels: ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3-flash-preview"],
-        config: quizConfig,
-        timeoutMs: 32000,
-        maxPasses: 2,
-        label: "GenerateQuiz"
-      });
+        for (const quizConfig of attemptConfigs) {
+          try {
+            const { response, modelUsed } = await generateContentWithModelFailover(ai, {
+              contents: quizParts,
+              preferredModels: ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3-flash-preview"],
+              config: quizConfig,
+              timeoutMs: 32000,
+              maxPasses: 2,
+              label: "GenerateQuiz"
+            });
 
-      if (response && response.text) {
-        let text = response.text.trim();
-        if (text.startsWith("```")) {
-          text = text.replace(/^```(?:json)?\n?/i, "").replace(/\n?```$/, "").trim();
-        }
-        const jsonMatch = text.match(/\{[\s\S]*\}/);
-        const data = JSON.parse(jsonMatch ? jsonMatch[0] : text);
-        if (data && Array.isArray(data.questions) && data.questions.length > 0) {
-          let quizQuestions = data.questions.slice(0, questionCount);
+            if (response && response.text) {
+              let text = response.text.trim();
+              if (text.startsWith("```")) {
+                text = text.replace(/^```(?:json)?\n?/i, "").replace(/\n?```$/, "").trim();
+              }
+              const jsonMatch = text.match(/\{[\s\S]*\}/);
+              const data = JSON.parse(jsonMatch ? jsonMatch[0] : text);
 
-          const quizWithIds = quizQuestions.map((q: any, i: number) => {
-            let safeOptions = Array.isArray(q.options) ? q.options.map((o: any) => String(o)) : [];
-            let safeCorrectIndex = Number.isInteger(q.correctIndex) ? q.correctIndex : 0;
-            let safePairs: Array<{ id: string; left: string; right: string }> | undefined = undefined;
-            if (Array.isArray(q.pairs)) {
-              const seenLeft = new Set<string>();
-              const seenRight = new Set<string>();
-              const deduped: Array<{ id: string; left: string; right: string }> = [];
-              for (let pIdx = 0; pIdx < q.pairs.length; pIdx++) {
-                const p = q.pairs[pIdx];
-                const left = String(p?.left || "").trim();
-                const right = String(p?.right || "").trim();
-                if (!left || !right) continue;
-                const lKey = left.toLowerCase();
-                const rKey = right.toLowerCase();
-                if (seenLeft.has(lKey) || seenRight.has(rKey)) continue;
-                seenLeft.add(lKey);
-                seenRight.add(rKey);
-                deduped.push({
-                  id: `pair-${i}-${deduped.length}`,
-                  left,
-                  right
+              if (data && Array.isArray(data.questions) && data.questions.length > 0) {
+                const initialPass = verifyAndRepairQuizQuestions({
+                  rawQuestions: data.questions,
+                  questionType: qType,
+                  difficulty: diffLevel,
+                  defaultTopic: understanding.resolvedTopic,
+                  internalSourceNames: internalNames,
+                  maxCount: effectiveTargetCount
                 });
-              }
-              if (deduped.length > 0) {
-                safePairs = deduped.slice(0, 5);
+
+                if (initialPass.verifiedQuestions.length > 0) {
+                  // PART 6: Independent AI Answer Verification & Self-Correction Pass
+                  const aiChecked = await runAiQuizVerificationPass({
+                    ai,
+                    generateContentWithFailover: generateContentWithModelFailover,
+                    questions: initialPass.verifiedQuestions,
+                    understanding,
+                    questionType: qType
+                  });
+
+                  const postChecked = verifyAndRepairQuizQuestions({
+                    rawQuestions: aiChecked,
+                    questionType: qType,
+                    difficulty: diffLevel,
+                    defaultTopic: understanding.resolvedTopic,
+                    internalSourceNames: internalNames,
+                    maxCount: effectiveTargetCount
+                  });
+
+                  if (postChecked.verifiedQuestions.length > 0) {
+                    verifiedResult = postChecked.verifiedQuestions.map((q, idx) => ({
+                      ...q,
+                      id: `ai-quiz-${Date.now()}-${idx}`
+                    }));
+                    modelUsedFinal = modelUsed;
+                    break;
+                  }
+                }
               }
             }
-
-            if (qType === "TF") {
-              safeOptions = ["True", "False"];
-              if (safeCorrectIndex !== 0 && safeCorrectIndex !== 1) {
-                safeCorrectIndex = 0;
-              }
-            } else if (qType === "FillBlank") {
-              const primaryAns = String(safeOptions[0] || q.acceptedAnswers?.[0] || "Answer").trim();
-              safeOptions = [primaryAns];
-              safeCorrectIndex = 0;
-            } else if (qType === "MatchFollowing") {
-              if (!safePairs || safePairs.length < 2) {
-                const fallbackPairs = buildFallbackQuizQuestions(files, notes, internetSources, internetTopic, 1, diffLevel, "MatchFollowing")[0].pairs;
-                safePairs = fallbackPairs;
-              }
-              safeOptions = [];
-              safeCorrectIndex = 0;
-            } else {
-              while (safeOptions.length < 4) {
-                safeOptions.push(`Option ${safeOptions.length + 1}`);
-              }
-              safeOptions = safeOptions.slice(0, 4);
-              if (safeCorrectIndex < 0 || safeCorrectIndex >= safeOptions.length) {
-                safeCorrectIndex = 0;
-              }
+          } catch (attemptErr: any) {
+            lastErr = attemptErr;
+            if (isAuthOrInvalidApiKeyError(attemptErr)) {
+              break;
             }
+          }
+        }
 
-            return {
-              id: `ai-quiz-${Date.now()}-${i}`,
-              question: String(q.question || "Review question"),
-              options: safeOptions,
-              correctIndex: safeCorrectIndex,
-              acceptedAnswers:
-                qType === "FillBlank"
-                  ? Array.from(
-                      new Set(
-                        [
-                          safeOptions[0],
-                          ...(Array.isArray(q.acceptedAnswers) ? q.acceptedAnswers.map((a: any) => String(a).trim()) : [])
-                        ].filter(Boolean)
-                      )
-                    )
-                  : undefined,
-              pairs: qType === "MatchFollowing" ? safePairs : undefined,
-              explanation: String(q.explanation || "Review the source material for full details."),
-              difficulty: diffLevel,
-              type: qType,
-              topic: q.topic ? String(q.topic) : internetTopic || undefined
-            };
-          });
-
-          console.log(`[Generate Quiz] Generated ${quizWithIds.length} questions using ${modelUsed}`);
-          return res.json({ questions: quizWithIds });
+        if (verifiedResult) break;
+        if (!isAuthOrInvalidApiKeyError(lastErr)) {
+          break;
         }
       }
 
-      throw new Error("Invalid quiz payload returned");
+      if (verifiedResult && verifiedResult.length > 0) {
+        const limitationNotice =
+          verifiedResult.length < questionCount
+            ? understanding.limitationReason ||
+              `Generated ${verifiedResult.length} verified questions supported by the source concepts without fabricating unsupported items.`
+            : undefined;
+
+        console.log(`[Generate Quiz] Generated & verified ${verifiedResult.length} questions using ${modelUsedFinal}`);
+        return res.json({
+          questions: verifiedResult,
+          topic: understanding.resolvedTopic,
+          ...(limitationNotice ? { limitationNotice } : {}),
+          verificationSummary: {
+            verified: true,
+            modelUsed: modelUsedFinal,
+            mode: "ai-verified"
+          }
+        });
+      }
+
+      // If all AI attempts failed, fall back cleanly to verified extraction if grounded concepts exist
+      console.warn("[Generate Quiz] AI generation unavailable, attempting clean grounded extraction:", summarizeModelError(lastErr));
+      const fallbackResult = buildCleanGroundedQuizFallback({
+        understanding,
+        questionCount: effectiveTargetCount,
+        difficulty: diffLevel,
+        questionType: qType
+      });
+
+      if (fallbackResult.questions.length > 0) {
+        const formatted = fallbackResult.questions.map((q, idx) => ({
+          ...q,
+          id: `quiz-q-${Date.now()}-${idx}`
+        }));
+        const limitationNotice =
+          fallbackResult.limitationNotice ||
+          (formatted.length < questionCount
+            ? `Generated ${formatted.length} verified questions supported by the available study concepts.`
+            : undefined);
+
+        return res.json({
+          questions: formatted,
+          topic: understanding.resolvedTopic,
+          ...(limitationNotice ? { limitationNotice } : {}),
+          fallback: true,
+          verificationSummary: {
+            verified: true,
+            sourceCount: enrichedInternet.length || enrichedFiles.length,
+            mode: "grounded-extraction"
+          }
+        });
+      }
+
+      return res.status(422).json({
+        error:
+          understanding.limitationReason ||
+          "Unable to extract enough verified educational concepts from the provided material.",
+        code: "NO_EXTRACTABLE_CONTENT"
+      });
     } catch (error: any) {
       console.error("[Generate Quiz Server Error]:", {
         message: error?.message,
@@ -7106,23 +6997,10 @@ CRITICAL INSTRUCTION: Even if only ONE uploaded file or study note was selected 
         workspaceId: req.body?.workspaceId,
         timestamp: new Date().toISOString()
       });
-      const {
-        notes = [],
-        files = [],
-        count,
-        difficulty,
-        questionType,
-        internetTopic = "",
-        internetSources = []
-      } = req.body || {};
-      const questionCount = Math.min(25, Math.max(1, Number(count) || 5));
-      const diffLevel = difficulty === "Easy" || difficulty === "Hard" ? difficulty : "Medium";
-      const rawType = String(questionType || "MCQ");
-      const qType = rawType === "TF" ? "TF" : rawType === "FillBlank" ? "FillBlank" : rawType === "MatchFollowing" ? "MatchFollowing" : "MCQ";
-      return res.json({
-        questions: buildFallbackQuizQuestions(files, notes, internetSources, internetTopic, questionCount, diffLevel, qType),
-        serverError: true,
-        errorMessage: "Quiz generated via fallback due to a server issue."
+      return res.status(500).json({
+        error: "Unable to generate the quiz right now due to a temporary server issue. Please try again.",
+        code: "QUIZ_GENERATION_FAILED",
+        retryable: true
       });
     }
   };
@@ -8592,16 +8470,26 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
         );
       }
 
-      const researchBrief = geminiData.researchBrief || {
+      // Prioritize authoritative educational domains (.edu, .gov, OpenStax, Wikipedia, academic journals) above low-authority pages
+      combined.sort((a: any, b: any) => scoreInternetSourceAuthority(b) - scoreInternetSourceAuthority(a));
+
+      const rawBrief = geminiData.researchBrief || {
         title: `Research Synthesis: ${searchQuery} — ${activeAngle.label}`,
-        overview: `This research brief synthesizes fresh insights on **${searchQuery}** focused on **${activeAngle.label.toLowerCase()}** across ${combined.length} verified web sources. Select at least one web source below to analyze and generate your quiz.`,
-        keyTakeaways: combined.slice(0, 4).map((s: any) => `${s.name}: ${s.summary}`),
+        overview: `This research brief synthesizes verified educational concepts on **${searchQuery}** focused on **${activeAngle.label.toLowerCase()}**.`,
+        keyTakeaways: combined.slice(0, 4).map((s: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(`${s.summary || s.name}`))),
         formulas: [],
         suggestedQuestions: [
           `Explain ${activeAngle.focusPrompt} of ${searchQuery}.`,
           `What are the most important exam takeaways and formulas for ${searchQuery}?`,
-          `Create a step-by-step study summary comparing all my sources on ${searchQuery}.`
+          `Compare key mechanisms and edge cases in ${searchQuery}.`
         ]
+      };
+      const researchBrief = {
+        ...rawBrief,
+        overview: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(rawBrief.overview || ""))),
+        keyTakeaways: Array.isArray(rawBrief.keyTakeaways)
+          ? rawBrief.keyTakeaways.map((t: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(t)))).filter(Boolean)
+          : []
       };
 
       res.json({
@@ -9273,8 +9161,10 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     };
   }
 
-  // Helper: Extract genuine material-grounded flashcards strictly from actual text/sources (never dummy Pomodoro/Active Recall trivia)
+  // Helper: Extract genuine single-objective active-recall flashcards strictly from verified concepts (zero source announcements, zero padding)
   function buildMaterialGroundedFallbackFlashcards(params: {
+    mode?: "internet" | "uploaded";
+    understanding?: any;
     notes: any[];
     files: any[];
     internetSources?: any[];
@@ -9286,126 +9176,183 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     coverageSummary: string;
     thematicPillars: string[];
     questionSummaries: string[];
+    limitationNotice?: string;
   } {
-    const { notes = [], files = [], internetSources = [], topic, count, difficulty } = params;
+    const {
+      mode = "uploaded",
+      understanding,
+      notes = [],
+      files = [],
+      internetSources = [],
+      topic,
+      count,
+      difficulty
+    } = params;
+    const diffLevel = (difficulty === "Easy" || difficulty === "Hard" ? difficulty : "Medium") as DifficultyLevel;
     const sourcesTextBlocks: Array<{ title: string; body: string }> = [];
 
     for (const f of files) {
       const rawBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
-      const body = sanitizeStudyMaterialText(rawBody);
+      const body = stripVideoAndScraperJunk(sanitizeStudyMaterialText(rawBody));
       const hl = Array.isArray(f.highlights)
-        ? f.highlights.map(sanitizeStudyMaterialText).filter(Boolean).join(". ")
+        ? f.highlights.map((h: any) => stripVideoAndScraperJunk(sanitizeStudyMaterialText(String(h)))).filter(Boolean).join(". ")
         : "";
       const combined = [body, hl].filter(Boolean).join(". ");
-      if (combined.length > 25) {
+      if (combined.length > 20) {
         sourcesTextBlocks.push({ title: String(f.name || topic), body: combined });
       }
     }
     for (const n of notes) {
-      const cleanContent = sanitizeStudyMaterialText(String(n.content || ""));
-      if (cleanContent.length > 25) {
+      const cleanContent = stripVideoAndScraperJunk(sanitizeStudyMaterialText(String(n.content || "")));
+      if (cleanContent.length > 20) {
         sourcesTextBlocks.push({ title: String(n.title || topic), body: cleanContent });
       }
     }
     for (const src of internetSources) {
       const rawBody = String(src.transcription || src.summary || "").trim();
-      const body = sanitizeStudyMaterialText(rawBody);
-      if (body.length > 25 && !/^(video|watch|uploaded|channel)/i.test(body)) {
+      const body = stripVideoAndScraperJunk(sanitizeStudyMaterialText(rawBody));
+      if (body.length > 20 && !/^(video|watch|uploaded|channel)/i.test(body)) {
         sourcesTextBlocks.push({ title: String(src.name || src.title || topic), body });
       }
     }
 
-    const combinedAllText = sourcesTextBlocks.map((b) => b.body).join(" ");
-    const cleanAllTopic = String(topic || "").trim();
+    const internalNames: string[] = understanding?.internalProvenance
+      ? understanding.internalProvenance.map((p: any) => String(p.label || "")).filter(Boolean)
+      : [
+          ...files.map((f: any) => String(f?.name || "")),
+          ...notes.map((n: any) => String(n?.title || ""))
+        ].filter(Boolean);
 
-    // Check if topic or material matches verified academic curriculum
-    const matchedCurriculum = buildTopicGroundedCards(
-      `${cleanAllTopic} ${combinedAllText.slice(0, 1500)}`,
-      count,
-      difficulty
-    );
+    const combinedAllText = sourcesTextBlocks.map((b) => b.body).join("\n");
+    const cleanAllTopic = cleanSourceAnnouncements(String(topic || understanding?.resolvedTopic || "").trim(), internalNames)
+      .replace(/\.[^/.]+$/, "")
+      .trim();
 
-    const extractedCards: any[] = [];
-    const seenFronts = new Set<string>();
+    const extractedConcepts =
+      Array.isArray(understanding?.extractedConcepts) && understanding.extractedConcepts.length > 0
+        ? understanding.extractedConcepts
+        : extractStructuredConcepts(combinedAllText, cleanAllTopic || "Concepts").concepts;
 
-    const addExtractedCard = (front: string, back: string, cardTopic: string) => {
-      const cleanFront = front.trim();
-      const cleanBack = back.trim();
-      if (!cleanFront || !cleanBack || cleanFront.length < 15 || cleanBack.length < 15) return;
+    const extractedFormulas: string[] = Array.isArray(understanding?.formulas)
+      ? understanding.formulas
+      : extractStructuredConcepts(combinedAllText, cleanAllTopic || "Concepts").formulas;
+
+    const candidateCards: any[] = [];
+    const seenKeys = new Set<string>();
+
+    const pushCandidate = (front: string, back: string, cardTopic: string, cardFormat = "definition") => {
+      const cleanFront = cleanSourceAnnouncements(stripVideoAndScraperJunk(front), internalNames).trim();
+      const cleanBack = cleanSourceAnnouncements(stripVideoAndScraperJunk(back), internalNames).trim();
+      if (!cleanFront || !cleanBack || cleanFront.length < 10 || cleanBack.length < 6) return;
       const key = cleanFront.toLowerCase().replace(/[^a-z0-9]/g, "");
-      if (seenFronts.has(key)) return;
-      seenFronts.add(key);
-      extractedCards.push({
-        id: `fc-ext-${Date.now()}-${extractedCards.length}`,
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      candidateCards.push({
+        id: `fc-ext-${Date.now()}-${candidateCards.length}`,
         front: cleanFront,
         back: cleanBack,
-        topic: cardTopic.slice(0, 40),
-        difficulty,
+        topic: cleanSourceAnnouncements(cardTopic, internalNames).replace(/\.[^/.]+$/, "").slice(0, 42) || cleanAllTopic || "Concepts",
+        difficulty: diffLevel,
+        cardFormat,
         box: 1,
         bookmarked: false
       });
     };
 
-    // 1. Definition patterns: "Term: definition" or "Term is/means/refers to definition"
-    const defRegex = /\b([A-Z][A-Za-z0-9'\s-]{2,40}?)\s*(?::|—|\bis defined as\b|\bis the process of\b|\brefers to\b|\brepresents\b|\bmeans\b|\bstates that\b)\s+([^.!?]{20,280}[.!?]?)/g;
-    let match: RegExpExecArray | null;
-    while ((match = defRegex.exec(combinedAllText)) !== null && extractedCards.length < count * 2) {
-      const rawTerm = match[1].trim();
-      const def = match[2].trim();
-      const words = rawTerm.split(/\s+/);
-      const isBadLeading = /^(the|this|that|it|these|those|from|in|with|by|at|on|for|to|of|as|according|when|while|if|because|however|therefore|such|here|there|note|example|video|duration|subscribers|channel)/i.test(rawTerm);
-      if (words.length >= 1 && words.length <= 5 && !isBadLeading && def.length >= 20) {
-        addExtractedCard(
-          `Define "${rawTerm}" and explain its primary principle:`,
-          `${rawTerm}: ${def}`,
-          rawTerm
-        );
-      }
+    // 1. Dedicated formula flashcards (LaTeX preserved cleanly)
+    for (const eq of extractedFormulas.slice(0, Math.min(4, count))) {
+      const trimmedEq = String(eq).trim();
+      if (!trimmedEq || trimmedEq.length < 4 || trimmedEq.length > 48) continue;
+      const formattedEq = trimmedEq.includes("$") ? trimmedEq : `$$${trimmedEq}$$`;
+      const lhs = trimmedEq.split("=")[0]?.replace(/\$+/g, "").trim();
+      const front =
+        lhs && lhs.length >= 1 && lhs.length <= 18 && /^[A-Za-z0-9_\\^{}()+*/\-\s]+$/.test(lhs)
+          ? `What mathematical formula expresses $${lhs}$?`
+          : `State the governing mathematical relationship for ${cleanAllTopic || "this principle"}:`;
+      pushCandidate(front, formattedEq, cleanAllTopic || "Formulas", "formula");
     }
 
-    // 2. Factual statements explaining mechanisms and laws
-    const allSentences = combinedAllText
-      .split(/(?<=[.!?])\s+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length >= 45 && s.length <= 260 && !/^(https?|video|uploaded|duration|subscribe|channel|watch)/i.test(s));
+    // 2. Single-objective active-recall flashcards from extracted structured concepts
+    for (const c of extractedConcepts) {
+      if (candidateCards.length >= count * 2) break;
+      const term = cleanSourceAnnouncements(c.term, internalNames).trim();
+      const detail = cleanSourceAnnouncements(c.detail, internalNames).trim();
+      if (!term || !detail) continue;
 
-    for (const sentence of allSentences) {
-      if (extractedCards.length >= count) break;
-      // Look for functional verbs
-      const verbMatch = sentence.match(/\b([A-Z][A-Za-z0-9'\s-]{2,35}?)\s+(is responsible for|produces|converts|generates|regulates|consists of|states that|describes|causes|determines|measures)\s+(.+)$/i);
-      if (verbMatch) {
-        const subject = verbMatch[1].trim();
-        const predicate = verbMatch[2].toLowerCase();
-        const words = subject.split(/\s+/);
-        const isBadLeading = /^(the|this|that|it|these|those|from|in|with|by|at|on|for|to|when|while|if|because|however|therefore)/i.test(subject);
-        if (words.length >= 1 && words.length <= 4 && !isBadLeading) {
-          const front =
-            predicate.includes("produce") || predicate.includes("convert") || predicate.includes("generate")
-              ? `What does ${subject} produce or convert?`
-              : predicate.includes("state") || predicate.includes("describe")
-              ? `What does ${subject} state or describe?`
-              : `What is the primary function or mechanism of ${subject}?`;
-          addExtractedCard(front, sentence, subject);
+      const questionTerm = /^(?:the|a|an)\s+/i.test(term)
+        ? `${term.slice(0, term.indexOf(" ")).toLowerCase()}${term.slice(term.indexOf(" "))}`
+        : term;
+
+      const lowerDetail = detail.toLowerCase();
+      let front = `What is ${questionTerm}?`;
+      let cardFormat = "definition";
+
+      if (c.kind === "formula" || (/=/.test(detail) && detail.length <= 90)) {
+        front = `What is the formula or quantitative rule for ${questionTerm}?`;
+        cardFormat = "formula";
+      } else if (c.kind === "fact") {
+        front = `Explain the core principle involving ${questionTerm}:`;
+        cardFormat = "concept";
+      } else if (/(causes|leads to|results in|because|due to)/i.test(lowerDetail)) {
+        front = `Why does ${questionTerm} occur, or what effect does it produce?`;
+        cardFormat = "cause_effect";
+      } else if (/(converts|produces|generates|synthesizes|catalyzes|regulates|transports)/i.test(lowerDetail)) {
+        front = `What is the primary function or output of ${questionTerm}?`;
+        cardFormat = "concept";
+      } else if (/(whereas|unlike|compared to|contrast)/i.test(lowerDetail)) {
+        front = `How is ${questionTerm} distinguished conceptually?`;
+        cardFormat = "comparison";
+      }
+
+      pushCandidate(front, detail, c.topicLabel || term, cardFormat);
+    }
+
+    // 3. For Internet mode ONLY, if live web extracts yielded fewer than requested and a recognized core curriculum matches, supplement with domain cards (never generic "Academic Concept" templates)
+    if (mode === "internet" && candidateCards.length < count) {
+      const lowerTopic = `${cleanAllTopic} ${combinedAllText.slice(0, 800)}`.toLowerCase();
+      const isKnownCanonicalTopic =
+        lowerTopic.includes("light") ||
+        lowerTopic.includes("optics") ||
+        lowerTopic.includes("photon") ||
+        lowerTopic.includes("refraction") ||
+        lowerTopic.includes("reflection") ||
+        lowerTopic.includes("electromagnet") ||
+        lowerTopic.includes("newton") ||
+        lowerTopic.includes("thermo") ||
+        lowerTopic.includes("entropy") ||
+        lowerTopic.includes("cell") ||
+        lowerTopic.includes("dna") ||
+        lowerTopic.includes("mitosis") ||
+        lowerTopic.includes("photosynthesis");
+      if (isKnownCanonicalTopic) {
+        const matchedCurriculum = buildTopicGroundedCards(cleanAllTopic, count, diffLevel);
+        for (const card of matchedCurriculum.cards) {
+          if (candidateCards.length >= count) break;
+          pushCandidate(card.front, card.back, card.topic, "concept");
         }
       }
     }
 
-    // 3. If extracted cards are fewer than requested, blend with authentic domain curriculum cards (NOT title questions!)
-    if (extractedCards.length < count && matchedCurriculum.cards.length > 0) {
-      for (const card of matchedCurriculum.cards) {
-        if (extractedCards.length >= count) break;
-        addExtractedCard(card.front, card.back, card.topic);
-      }
-    }
+    const effectiveCap =
+      mode === "uploaded" && understanding?.sufficiency === "limited"
+        ? Math.min(count, Math.max(1, understanding.maxSupportableItems || extractedConcepts.length || 1))
+        : count;
 
-    const finalCards = extractedCards.slice(0, count);
+    const { verifiedCards } = verifyAndRepairFlashcards({
+      rawCards: candidateCards,
+      difficulty: diffLevel,
+      defaultTopic: cleanAllTopic || "Concepts",
+      internalSourceNames: internalNames,
+      maxCount: effectiveCap
+    });
 
-    // Build comprehensive multi-resource Foundational Curriculum Knowledge synthesis
+    // Build pure subject Foundational Curriculum Knowledge synthesis with ZERO source narration
     let coverageSummary = "";
     const substantiveParagraphs: string[] = [];
     for (const block of sourcesTextBlocks) {
       const cleaned = block.body
         .split(/(?<=[.!?])\s+/)
+        .map((s) => cleanSourceAnnouncements(s, internalNames))
         .filter((s) => s.length >= 35 && s.length <= 280 && !/^(video|duration|subscribe|http|watch|uploaded|channel)/i.test(s));
       if (cleaned.length > 0) {
         const passage = cleaned.slice(0, 3).join(" ").trim();
@@ -9417,26 +9364,37 @@ Your output MUST be a JSON object matching the following TypeScript schema:
 
     if (substantiveParagraphs.length >= 2) {
       coverageSummary = substantiveParagraphs.slice(0, 3).join("\n\n");
-    } else if (matchedCurriculum.coverageSummary && matchedCurriculum.coverageSummary.length > 100) {
-      coverageSummary = matchedCurriculum.coverageSummary;
     } else if (substantiveParagraphs.length === 1) {
-      coverageSummary = `${substantiveParagraphs[0]}\n\nThis curriculum provides a foundational synthesis of the core principles, operational mechanics, and definitions presented across your study materials.`;
+      coverageSummary = `${substantiveParagraphs[0]}\n\nKey principles, governing mechanisms, and defining terminology across ${cleanAllTopic || "this domain"} connect conceptual definitions with practical applications.`;
+    } else if (verifiedCards.length > 0) {
+      coverageSummary = verifiedCards
+        .slice(0, 4)
+        .map((c) => c.back)
+        .join(" ");
     } else {
-      coverageSummary = `This curriculum provides an authoritative foundational synthesis of ${cleanAllTopic || "the studied subject"}, covering key definitions, operational mechanisms, and essential principles extracted directly from your study resources.`;
+      coverageSummary = `Foundational concepts and principles of ${cleanAllTopic || "this subject"}, covering essential definitions, mechanisms, and analytical relationships.`;
     }
 
+    coverageSummary = cleanSourceAnnouncements(stripVideoAndScraperJunk(coverageSummary), internalNames).trim();
+
     const thematicPillars = Array.from(
-      new Set([
-        ...finalCards.map((c) => c.topic),
-        ...(matchedCurriculum.thematicPillars || [])
-      ])
-    ).filter(Boolean).slice(0, 6);
+      new Set(verifiedCards.map((c) => c.topic))
+    )
+      .filter(Boolean)
+      .slice(0, 6);
+
+    const limitationNotice =
+      verifiedCards.length > 0 && verifiedCards.length < count && mode === "uploaded"
+        ? understanding?.limitationReason ||
+          `Generated ${verifiedCards.length} verified flashcards supported by the available distinct concepts without inventing filler.`
+        : understanding?.limitationReason;
 
     return {
-      cards: finalCards,
+      cards: verifiedCards,
       coverageSummary,
       thematicPillars,
-      questionSummaries: finalCards.map((c: any) => `${c.topic}: ${c.front}`)
+      questionSummaries: verifiedCards.map((c) => `${c.topic}: ${c.front}`),
+      limitationNotice
     };
   }
 
@@ -9461,272 +9419,110 @@ Your output MUST be a JSON object matching the following TypeScript schema:
       const rawTopicStr = String(internetTopic || topic || "").trim();
       const hasInternetSources = Array.isArray(internetSources) && internetSources.length > 0;
       const isInternetMode =
-        sourceType === "internet" || (!hasNotes && !hasFiles && (Boolean(rawTopicStr) || hasInternetSources));
+        sourceType === "internet" || (!hasNotes && !hasFiles && !workspaceId && (Boolean(rawTopicStr) || hasInternetSources));
 
-      if (!isInternetMode && !hasNotes && !hasFiles) {
-        res.status(400).json({
-          error: "Please select at least one uploaded file or note, or switch to Internet Resources to generate flashcards."
+      if (!isInternetMode && !hasNotes && !hasFiles && !workspaceId) {
+        return res.status(400).json({
+          error: "Please select at least one uploaded file or note, or switch to Internet Resources to generate flashcards.",
+          code: "MISSING_STUDY_INPUT"
         });
-        return;
       }
       if (isInternetMode && !rawTopicStr && !hasInternetSources) {
-        res.status(400).json({
-          error: "Please enter a topic/question or select internet resources to generate flashcards."
+        return res.status(400).json({
+          error: "Please enter a topic or select internet resources to generate flashcards.",
+          code: "MISSING_INTERNET_TOPIC"
         });
-        return;
       }
 
-      const cardCount = Math.min(20, Math.max(3, Number(count) || 6));
-      const diffLevel = (difficulty === "Easy" || difficulty === "Hard" ? difficulty : "Medium") as
-        | "Easy"
-        | "Medium"
-        | "Hard";
-
-      // Server-side hydration from Supabase workspace_files (matching Quiz pipeline)
-      let enrichedFiles = Array.isArray(files) ? [...files] : [];
-      if (!isInternetMode && workspaceId && req.headers.authorization) {
-        try {
-          const supabase = getSupabaseServerClient(req.headers.authorization);
-          if (supabase) {
-            const { data: dbFiles } = await supabase
-              .from("workspace_files")
-              .select("*")
-              .eq("workspace_id", toValidUuid(workspaceId));
-            if (dbFiles && dbFiles.length > 0) {
-              for (const dbf of dbFiles) {
-                const existing = enrichedFiles.find(
-                  (f: any) => f.id === dbf.id || (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase())
-                );
-                if (existing) {
-                  existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
-                  existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
-                  existing.summary = existing.summary || dbf.summary;
-                  existing.formulas =
-                    Array.isArray(existing.formulas) && existing.formulas.length > 0 ? existing.formulas : dbf.formulas;
-                  existing.highlights =
-                    Array.isArray(existing.highlights) && existing.highlights.length > 0
-                      ? existing.highlights
-                      : dbf.highlights;
-                } else if (enrichedFiles.length === 0) {
-                  enrichedFiles.push({
-                    id: dbf.id,
-                    name: dbf.name,
-                    type: dbf.type,
-                    summary: dbf.summary,
-                    transcription: dbf.transcription || dbf.content_text,
-                    contentText: dbf.content_text || dbf.transcription,
-                    formulas: dbf.formulas,
-                    highlights: dbf.highlights,
-                    url: dbf.url
-                  });
-                }
-              }
-            }
-          }
-        } catch (dbErr) {
-          console.warn("[Generate Flashcards] Supabase file enrichment notice:", dbErr);
-        }
-      }
-
-      // Pre-process and fetch spoken transcripts for all video resources (YouTube, MP4, etc.)
-      for (const f of enrichedFiles) {
-        const fileUrl = String(f.url || f.name || "").trim();
-        const ytId = TranscriptProcessor.extractYouTubeId(fileUrl);
-        if (ytId || TranscriptProcessor.isVideoUrl(fileUrl)) {
-          if (!f.transcription || f.transcription.length < 50) {
-            try {
-              const tr = await TranscriptProcessor.fetchTranscript(fileUrl);
-              if (tr && tr.plainText) {
-                f.transcription = tr.plainText;
-                f.summary = tr.description ? tr.description.slice(0, 500) : f.summary;
-              }
-            } catch (vErr) {
-              console.warn("[Generate Flashcards] Video transcript fetch notice:", vErr);
-            }
-          }
-        }
-      }
-
-      for (const src of internetSources) {
-        const srcUrl = String(src.url || src.name || "").trim();
-        const ytId = TranscriptProcessor.extractYouTubeId(srcUrl);
-        if (ytId || TranscriptProcessor.isVideoUrl(srcUrl)) {
-          if (!src.transcription || src.transcription.length < 50) {
-            try {
-              const tr = await TranscriptProcessor.fetchTranscript(srcUrl);
-              if (tr && tr.plainText) {
-                src.transcription = tr.plainText;
-                src.summary = tr.description ? tr.description.slice(0, 500) : src.summary;
-              }
-            } catch (vErr) {
-              console.warn("[Generate Flashcards] Internet video transcript fetch notice:", vErr);
-            }
-          }
-        } else if (srcUrl.includes("wikipedia.org") && (!src.transcription || src.transcription.length < 80)) {
-          try {
-            const pageName = srcUrl.split("/wiki/")[1]?.split("#")[0];
-            if (pageName) {
-              const wikiUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageName)}`;
-              const wRes = await fetch(wikiUrl, { headers: { "User-Agent": "StudyWeb-Academic/1.0" } });
-              if (wRes.ok) {
-                const wData: any = await wRes.json();
-                if (wData?.extract) {
-                  src.summary = wData.extract;
-                  src.transcription = wData.extract;
-                }
-              }
-            }
-          } catch {}
-        }
-      }
-
-      const resolvedTopic =
-        rawTopicStr ||
-        (notes?.[0]?.title ? String(notes[0].title) : "") ||
-        (enrichedFiles?.[0]?.name ? String(enrichedFiles[0].name).replace(/\.[^/.]+$/, "") : "") ||
-        (internetSources?.[0]?.name ? String(internetSources[0].name) : "Study Concepts");
-
-      const directFilesContext = enrichedFiles
-        .slice(0, 8)
-        .map((f: any, idx: number) => {
-          const textBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
-          const hl = Array.isArray(f.highlights) ? f.highlights.join("; ") : "";
-          const eqs = Array.isArray(f.formulas) ? f.formulas.join("; ") : "";
-          return `Document/Video Resource #${idx + 1}: "${f.name || "Uploaded File"}" (${f.type || "doc"})\n${textBody.slice(0, 10000)}${
-            hl ? `\nHighlights: ${hl}` : ""
-          }${eqs ? `\nFormulas: ${eqs}` : ""}`;
-        })
-        .join("\n\n");
-
-      const directNotesContext = (Array.isArray(notes) ? notes : [])
-        .slice(0, 6)
-        .map(
-          (n: any, idx: number) =>
-            `Study Note #${idx + 1}: "${n.title || "Study Note"}"\n${String(n.content || "")
-              .replace(/<[^>]+>/g, " ")
-              .slice(0, 6000)}`
-        )
-        .join("\n\n");
-
-      const internetSourcesContext = (Array.isArray(internetSources) ? internetSources : [])
-        .slice(0, 8)
-        .map((src: any, idx: number) => {
-          const body = String(src.transcription || src.summary || "").trim();
-          const hl = Array.isArray(src.highlights) ? src.highlights.join("; ") : "";
-          return `Internet Resource #${idx + 1}: "${src.name || src.title || resolvedTopic}" (${src.domain || src.url || "Web"})\n${body.slice(
-            0,
-            10000
-          )}${hl ? `\nKey Takeaways: ${hl}` : ""}`;
-        })
-        .join("\n\n");
+      const cardCount = Math.min(30, Math.max(1, Number(count) || 6));
+      const diffLevel = (difficulty === "Easy" || difficulty === "Hard" ? difficulty : "Medium") as DifficultyLevel;
+      const mode: "internet" | "uploaded" = isInternetMode ? "internet" : "uploaded";
 
       const keyCandidates = getServerGeminiApiKeyCandidates();
+      const primaryAi =
+        keyCandidates.length > 0
+          ? new GoogleGenAI({
+              apiKey: keyCandidates[0].key,
+              apiVersion: "v1beta",
+              httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+            })
+          : null;
+
+      const { enrichedFiles, enrichedInternet, understanding } = await retrieveAndEnrichStudySources({
+        mode,
+        workspaceId,
+        authHeader: req.headers.authorization,
+        files: Array.isArray(files) ? files : [],
+        notes: Array.isArray(notes) ? notes : [],
+        internetTopic: rawTopicStr,
+        internetSources: Array.isArray(internetSources) ? internetSources : [],
+        focusTopics: Array.isArray(focusTopics) ? focusTopics : [],
+        requestedCount: cardCount,
+        purpose: "flashcards",
+        aiForRag: primaryAi
+      });
+
+      if (understanding.sufficiency === "empty") {
+        return res.status(422).json({
+          error:
+            understanding.limitationReason ||
+            "No readable text or extractable educational content was found in the selected materials.",
+          code: "NO_EXTRACTABLE_CONTENT",
+          limitationNotice: understanding.limitationReason
+        });
+      }
+
+      const resolvedTopic = understanding.resolvedTopic || rawTopicStr || "Study Concepts";
+      const effectiveCardCount =
+        understanding.sufficiency === "limited"
+          ? Math.min(cardCount, Math.max(1, understanding.maxSupportableItems))
+          : cardCount;
+      const internalNames = understanding.internalProvenance.map((p) => p.label);
+
       if (keyCandidates.length === 0) {
-        let fallbackSources = Array.isArray(internetSources) ? [...internetSources] : [];
-        if (
-          isInternetMode &&
-          (fallbackSources.length === 0 || fallbackSources.every((s: any) => !s.transcription && (!s.summary || s.summary.length < 80))) &&
-          resolvedTopic
-        ) {
-          fallbackSources = await fetchWikipediaMaterialForTopic(resolvedTopic);
-        }
         const materialFallback = buildMaterialGroundedFallbackFlashcards({
+          mode,
+          understanding,
           notes,
           files: enrichedFiles,
-          internetSources: fallbackSources,
+          internetSources: enrichedInternet,
           topic: resolvedTopic,
-          count: cardCount,
+          count: effectiveCardCount,
           difficulty: diffLevel
         });
+
+        if (materialFallback.cards.length === 0) {
+          return res.status(422).json({
+            error:
+              understanding.limitationReason ||
+              "Could not extract enough distinct study concepts to build flashcards. Please add fuller text or notes.",
+            code: "NO_EXTRACTABLE_CONTENT",
+            limitationNotice: understanding.limitationReason
+          });
+        }
+
+        const limitationNotice =
+          materialFallback.limitationNotice ||
+          (materialFallback.cards.length < cardCount && mode === "uploaded"
+            ? `Generated ${materialFallback.cards.length} verified flashcards supported by the source concepts without inventing filler.`
+            : undefined);
 
         return res.json({
           flashcards: materialFallback.cards,
           coverageSummary: materialFallback.coverageSummary,
           thematicPillars: materialFallback.thematicPillars,
           questionSummaries: materialFallback.questionSummaries,
-          topic: resolvedTopic
+          topic: resolvedTopic,
+          ...(limitationNotice ? { limitationNotice } : {})
         });
       }
 
-      let ragContextText = "";
-      if (!isInternetMode && (enrichedFiles.length > 0 || hasNotes)) {
-        try {
-          const ragAi = new GoogleGenAI({
-            apiKey: keyCandidates[0].key,
-            apiVersion: "v1beta",
-            httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-          });
-          const focusTerm =
-            Array.isArray(focusTopics) && focusTopics.length > 0
-              ? focusTopics.join(", ")
-              : "all key definitions, principles, equations, mechanisms, and facts";
-          const ragQuery = `Extract detailed study material for ${cardCount} ${diffLevel} flashcards covering ${focusTerm}.`;
-          const rawRag = await performAdvancedRAG(
-            ragAi,
-            ragQuery,
-            enrichedFiles,
-            notes,
-            18,
-            workspaceId,
-            req.headers.authorization
-          );
-          if (rawRag && !rawRag.includes("No documents or notes exist")) {
-            ragContextText = rawRag;
-          }
-        } catch {
-          ragContextText = "";
-        }
-      }
-
-      const sourceBlock = [
-        isInternetMode && resolvedTopic ? `Target Study Topic / Question: "${resolvedTopic}"` : "",
-        internetSourcesContext,
-        directFilesContext,
-        directNotesContext,
-        ragContextText
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-
-      const focusInstruction =
-        Array.isArray(focusTopics) && focusTopics.length > 0
-          ? `Prioritize these topics: ${focusTopics.join(", ")}.`
-          : "";
-
-      const systemInstruction = `You are an expert academic professor and active-recall flashcard curriculum designer.
-Your task is to generate EXACTLY ${cardCount} accurate, deeply educational flashcards at "${diffLevel}" difficulty by thoroughly analyzing all provided study materials (video transcripts, PDF documents, study notes, and research sources).
-
-CRITICAL PEDAGOGICAL REQUIREMENTS:
-1. MULTI-RESOURCE FOUNDATIONAL CURRICULUM KNOWLEDGE ("coverageSummary"):
-   - You MUST analyze the collective content across ALL provided sources (every video transcript, PDF document, note, and article).
-   - Write a rich, multi-paragraph (2-4 paragraphs) Foundational Curriculum Knowledge synthesis that comprehensively explains the core concepts, operational mechanisms, governing laws/equations, and key definitions taught across all the provided materials.
-   - Do NOT say "These flashcards cover..." or list the file/video titles. Instead, explain the actual subject matter directly in depth so a student can read and learn the foundational knowledge before reviewing the cards.
-
-2. SUBSTANTIVE SUBJECT QUESTIONS ONLY (ABSOLUTE PROHIBITION ON TITLE-BASED QUESTIONS):
-   - Every question in "flashcards" MUST test a specific, meaningful academic concept, definition, mechanism, equation, or physical principle from the analyzed content.
-   - NEVER use the filenames, video titles, or resource names in questions (e.g. NEVER ask "What is the main overview of [Title]?", "In [Title], what is...", "What does [Title] state?", "Key principle #1 regarding [Title]").
-   - NEVER generate generic meta study questions (no "Active Recall", "Pomodoro", "Cornell Notes").
-   - Ask direct, rigorous concept questions (e.g. "What causes total internal reflection and how is the critical angle calculated?", "State Snell's Law and explain the physical meaning of the refractive index:", "What is the net ATP yield of glycolysis and in which cellular compartment does it occur?").
-   - Each card MUST have:
-     * "front": Clear, focused concept question, definition prompt, or formula question.
-     * "back": Concise, accurate, easy-to-memorize answer explaining the concept (pure academic content, zero video links or metadata).
-     * "topic": Concise subtopic tag (2-4 words).
-     * "difficulty": "${diffLevel}".
-
-3. ZERO YOUTUBE / VIDEO METADATA:
-   - NEVER include YouTube URLs, video timestamps, durations, channel names, lecturer names, or subscriber counts anywhere.
-
-4. THEMATIC PILLARS & SUMMARIES:
-   - "thematicPillars": 4-6 concise conceptual pillar tags representing the key themes synthesized.
-   - "questionSummaries": ${cardCount} short concept previews summarizing what each card tests without giving away the answer.
-${focusInstruction}
-Return ONLY valid JSON matching this schema.`;
-
-      const promptText = `Thoroughly analyze and synthesize ALL the provided study materials below (video transcripts, PDFs, documents, notes, research):\n\n${sourceBlock || `Topic: ${resolvedTopic}`}\n\nGenerate:
-1. "coverageSummary": A comprehensive, multi-paragraph Foundational Curriculum Knowledge synthesis combining all key concepts, definitions, and mechanisms from the resources.
-2. "thematicPillars": 4-6 key conceptual pillars taught across the resources.
-3. "questionSummaries": Exactly ${cardCount} short concept previews.
-4. "flashcards": Exactly ${cardCount} high-yield "${diffLevel}" flashcards testing specific concepts, definitions, and equations from the content. Remember: NEVER use document or video titles in the questions.`;
+      const { systemInstruction, prompt: promptText } = buildFlashcardGenerationPrompts({
+        understanding,
+        cardCount: effectiveCardCount,
+        difficulty: diffLevel,
+        focusTopics: Array.isArray(focusTopics) ? focusTopics : []
+      });
 
       const fcParts: any[] = [{ text: promptText }];
       let hasMediaPart = false;
@@ -9754,38 +9550,9 @@ Return ONLY valid JSON matching this schema.`;
         }
       }
 
-      const structuredResponseSchema = {
-        type: Type.OBJECT,
-        properties: {
-          coverageSummary: { type: Type.STRING },
-          thematicPillars: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING }
-          },
-          questionSummaries: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING }
-          },
-          flashcards: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                front: { type: Type.STRING },
-                back: { type: Type.STRING },
-                topic: { type: Type.STRING },
-                difficulty: { type: Type.STRING }
-              },
-              required: ["front", "back", "topic", "difficulty"]
-            }
-          }
-        },
-        required: ["coverageSummary", "questionSummaries", "flashcards"]
-      };
-
       const useSearchTool =
         isInternetMode &&
-        (!internetSourcesContext || internetSourcesContext.length < 150) &&
+        understanding.readableWordCount < 120 &&
         !hasMediaPart &&
         !isGoogleSearchOnCooldown();
 
@@ -9806,23 +9573,22 @@ Return ONLY valid JSON matching this schema.`;
           httpOptions: { headers: { "User-Agent": "aistudio-build" } }
         });
 
-        // Try with googleSearch when appropriate; if search call fails or yields invalid JSON, retry with strict JSON schema
         const attemptConfigs: Array<Record<string, any>> = useSearchTool
           ? [
-              { systemInstruction, temperature: 0.45, tools: [{ googleSearch: {} }] },
+              { systemInstruction, temperature: 0.4, tools: [{ googleSearch: {} }] },
               {
                 systemInstruction,
-                temperature: 0.45,
+                temperature: 0.4,
                 responseMimeType: "application/json",
-                responseSchema: structuredResponseSchema
+                responseSchema: FLASHCARD_RESPONSE_SCHEMA
               }
             ]
           : [
               {
                 systemInstruction,
-                temperature: 0.45,
+                temperature: 0.4,
                 responseMimeType: "application/json",
-                responseSchema: structuredResponseSchema
+                responseSchema: FLASHCARD_RESPONSE_SCHEMA
               }
             ];
 
@@ -9846,37 +9612,38 @@ Return ONLY valid JSON matching this schema.`;
               const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
 
               if (parsed && Array.isArray(parsed.flashcards) && parsed.flashcards.length > 0) {
-                const cleanCards = parsed.flashcards.slice(0, cardCount).map((c: any, idx: number) => {
-                  let front = sanitizeStudyMaterialText(String(c.front || "")).trim();
-                  front = front.replace(/^Key principle #?\d+\s*(?:regarding|of)?\s*:?/i, "").trim();
-                  return {
-                    id: `fc-ai-${Date.now()}-${idx}`,
-                    front,
-                    back: sanitizeStudyMaterialText(String(c.back || "")).trim(),
-                    topic: String(c.topic || resolvedTopic).trim().slice(0, 45),
-                    difficulty: (c.difficulty === "Easy" || c.difficulty === "Hard" ? c.difficulty : diffLevel) as
-                      | "Easy"
-                      | "Medium"
-                      | "Hard",
-                    box: 1 as const,
-                    bookmarked: false
-                  };
-                }).filter((c: any) => c.front && c.back && c.front.length >= 10);
+                const { verifiedCards } = verifyAndRepairFlashcards({
+                  rawCards: parsed.flashcards,
+                  difficulty: diffLevel,
+                  defaultTopic: resolvedTopic,
+                  internalSourceNames: internalNames,
+                  maxCount: effectiveCardCount
+                });
 
-                if (cleanCards.length > 0) {
+                if (verifiedCards.length > 0) {
+                  const cleanCoverage =
+                    cleanSourceAnnouncements(stripVideoAndScraperJunk(String(parsed.coverageSummary || "")), internalNames).trim() ||
+                    `Foundational principles, mechanisms, and key relationships governing ${resolvedTopic}.`;
+                  const cleanPillars =
+                    Array.isArray(parsed.thematicPillars) && parsed.thematicPillars.length > 0
+                      ? parsed.thematicPillars
+                          .map((p: any) => cleanSourceAnnouncements(String(p), internalNames).trim())
+                          .filter(Boolean)
+                          .slice(0, 6)
+                      : Array.from(new Set(verifiedCards.map((c) => c.topic))).slice(0, 6);
+                  const cleanSummaries =
+                    Array.isArray(parsed.questionSummaries) && parsed.questionSummaries.length > 0
+                      ? parsed.questionSummaries
+                          .map((s: any) => cleanSourceAnnouncements(String(s), internalNames).trim())
+                          .filter(Boolean)
+                          .slice(0, verifiedCards.length)
+                      : verifiedCards.map((c) => `${c.topic}: ${c.front}`);
+
                   generatedPayload = {
-                    flashcards: cleanCards,
-                    coverageSummary:
-                      String(parsed.coverageSummary || "").trim() ||
-                      `This Foundational Curriculum Knowledge synthesis breaks down the core concepts, mechanisms, and key definitions across your analyzed study materials.`,
-                    thematicPillars:
-                      Array.isArray(parsed.thematicPillars) && parsed.thematicPillars.length > 0
-                        ? parsed.thematicPillars.map((p: any) => String(p).trim()).filter(Boolean)
-                        : Array.from(new Set(cleanCards.map((c: any) => c.topic))),
-                    questionSummaries:
-                      Array.isArray(parsed.questionSummaries) && parsed.questionSummaries.length > 0
-                        ? parsed.questionSummaries.map((s: any) => String(s)).slice(0, cleanCards.length)
-                        : cleanCards.map((c: any) => `${c.topic}: ${c.front}`),
+                    flashcards: verifiedCards,
+                    coverageSummary: cleanCoverage,
+                    thematicPillars: cleanPillars,
+                    questionSummaries: cleanSummaries,
                     modelUsed
                   };
                   break;
@@ -9886,47 +9653,61 @@ Return ONLY valid JSON matching this schema.`;
           } catch (attemptErr: any) {
             lastErr = attemptErr;
             if (isAuthOrInvalidApiKeyError(attemptErr)) {
-              break; // switch to next API key
+              break;
             }
-            // Otherwise allow next attemptConfig (e.g. strict JSON schema without googleSearch)
           }
         }
 
         if (generatedPayload) break;
         if (!isAuthOrInvalidApiKeyError(lastErr)) {
-          // If it's a non-auth failure after all model fallbacks & schema retry, no need to loop duplicate keys unless auth failed
           break;
         }
       }
 
       if (generatedPayload) {
+        const limitationNotice =
+          generatedPayload.flashcards.length < cardCount && mode === "uploaded"
+            ? understanding.limitationReason ||
+              `Generated ${generatedPayload.flashcards.length} verified flashcards supported by the source concepts without inventing filler.`
+            : undefined;
+
         return res.json({
           flashcards: generatedPayload.flashcards,
           coverageSummary: generatedPayload.coverageSummary,
           thematicPillars: generatedPayload.thematicPillars,
           questionSummaries: generatedPayload.questionSummaries,
           topic: resolvedTopic,
-          modelUsed: generatedPayload.modelUsed
+          modelUsed: generatedPayload.modelUsed,
+          ...(limitationNotice ? { limitationNotice } : {})
         });
       }
 
-      console.warn("[Generate Flashcards] All AI attempts unavailable, using guaranteed topic-grounded generator:", summarizeModelError(lastErr));
-      let fallbackSources = Array.isArray(internetSources) ? [...internetSources] : [];
-      if (
-        isInternetMode &&
-        (fallbackSources.length === 0 || fallbackSources.every((s: any) => !s.transcription && (!s.summary || s.summary.length < 80))) &&
-        resolvedTopic
-      ) {
-        fallbackSources = await fetchWikipediaMaterialForTopic(resolvedTopic);
-      }
+      console.warn("[Generate Flashcards] All AI attempts unavailable, using clean grounded extractor:", summarizeModelError(lastErr));
       const materialFallback = buildMaterialGroundedFallbackFlashcards({
+        mode,
+        understanding,
         notes,
         files: enrichedFiles,
-        internetSources: fallbackSources,
+        internetSources: enrichedInternet,
         topic: resolvedTopic,
-        count: cardCount,
+        count: effectiveCardCount,
         difficulty: diffLevel
       });
+
+      if (materialFallback.cards.length === 0) {
+        return res.status(422).json({
+          error:
+            understanding.limitationReason ||
+            "Could not extract enough structured concepts to generate verified flashcards from the provided material.",
+          code: "NO_EXTRACTABLE_CONTENT"
+        });
+      }
+
+      const limitationNotice =
+        materialFallback.limitationNotice ||
+        (materialFallback.cards.length < cardCount && mode === "uploaded"
+          ? `Generated ${materialFallback.cards.length} verified flashcards supported by the available study concepts.`
+          : undefined);
 
       return res.json({
         flashcards: materialFallback.cards,
@@ -9934,7 +9715,8 @@ Return ONLY valid JSON matching this schema.`;
         thematicPillars: materialFallback.thematicPillars,
         questionSummaries: materialFallback.questionSummaries,
         topic: resolvedTopic,
-        fallback: true
+        fallback: true,
+        ...(limitationNotice ? { limitationNotice } : {})
       });
     } catch (error: any) {
       console.error("[Generate Flashcards Server Error]:", {
@@ -9944,8 +9726,8 @@ Return ONLY valid JSON matching this schema.`;
         timestamp: new Date().toISOString()
       });
       return res.status(500).json({
-        error: "Something went wrong. There is a server error. Please try again.",
-        details: error?.message,
+        error: "Unable to generate flashcards right now due to a temporary server issue. Please try again.",
+        code: "FLASHCARD_GENERATION_FAILED",
         retryable: true
       });
     }

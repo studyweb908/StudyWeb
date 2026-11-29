@@ -777,28 +777,26 @@ export default function QuizCenterView({
     topicStr: string,
     chosenCount: number,
     chosenDifficulty: DifficultyOption,
-    chosenType: QuizTypeOption,
-    workspaceName?: string
+    chosenType: QuizTypeOption
   ): QuizQuestionItem[] => {
     const facts: Array<{ term: string; detail: string; topic: string }> = [];
     const seen = new Set<string>();
 
-    const cleanLabel = (raw?: string) =>
-      String(raw || 'Study Material')
+    const cleanTopicTag = (raw?: string) =>
+      String(raw || 'Concepts')
         .replace(/\.[^/.]+$/, '')
         .replace(/[_|-]+/g, ' ')
+        .replace(/\b(notes|guide|chapter\s*\d+|lecture|pdf|slides|handout|transcript|document)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim() || 'Concepts';
+
+    const stripSourceFraming = (raw: string) =>
+      String(raw || '')
+        .replace(/^(?:according to|based on|from|as (?:stated|mentioned|discussed|shown|explained|noted) in)\s+(?:your\s+)?(?:the\s+)?(?:uploaded\s+|provided\s+)?(?:study\s+master\s+guide|study\s+guide|reference\s+guide|notes?|pdf|document|article|chapter\s*\d+|textbook|video|source|workspace\s+resources?)[^,.:;]*[,.:;]?\s*/gi, '')
+        .replace(/^(?:in\s+(?:the\s+study\s+of|your\s+(?:notes?|document|pdf|guide|chapter|material))[^,.:;]*[,.:;]?\s*)/gi, '')
+        .replace(/^(?:your\s+(?:document|notes?|pdf|guide)\s+(?:explains?|states?|shows?|mentions?|describes?)\s+(?:that\s+)?)/gi, '')
         .replace(/\s+/g, ' ')
         .trim();
-
-    const primaryTopic = cleanLabel(
-      topicStr ||
-        selectedFocusTopics[0] ||
-        filesToUse[0]?.name ||
-        notesToUse[0]?.title ||
-        internetList[0]?.name ||
-        workspaceName ||
-        'Core Study Topic'
-    );
 
     const extractFromText = (rawText: string, topicLabel: string) => {
       const cleaned = String(rawText || '')
@@ -810,16 +808,16 @@ export default function QuizCenterView({
 
       const sentences = cleaned
         .split(/(?<=[.!?])\s+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 20 && s.length < 250);
+        .map((s) => stripSourceFraming(s.trim()))
+        .filter((s) => s.length > 20 && s.length < 260);
 
       for (const s of sentences) {
         const defMatch = s.match(
-          /^([A-Z][A-Za-z0-9\s\-()]{2,45}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that|occurs when)\s+(.+)$/
+          /^([A-Z][A-Za-z0-9\s\-()$\\^_]{2,50}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that|occurs when)\s+(.+)$/
         );
         if (defMatch) {
-          const term = defMatch[1].trim();
-          const detail = defMatch[2].replace(/[.]+$/, '').trim();
+          const term = stripSourceFraming(defMatch[1].trim());
+          const detail = stripSourceFraming(defMatch[2].replace(/[.]+$/, '').trim());
           const key = `${term.toLowerCase()}::${detail.toLowerCase().slice(0, 40)}`;
           if (term.length >= 2 && detail.length >= 10 && !seen.has(key)) {
             seen.add(key);
@@ -828,10 +826,10 @@ export default function QuizCenterView({
           }
         }
 
-        const colonMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,40}?)\s*[:—–-]\s*(.+)$/);
+        const colonMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()$\\^_]{2,45}?)\s*[:—–]\s+(.+)$/);
         if (colonMatch) {
-          const term = colonMatch[1].trim();
-          const detail = colonMatch[2].replace(/[.]+$/, '').trim();
+          const term = stripSourceFraming(colonMatch[1].trim());
+          const detail = stripSourceFraming(colonMatch[2].replace(/[.]+$/, '').trim());
           const key = `${term.toLowerCase()}::${detail.toLowerCase().slice(0, 40)}`;
           if (term.length >= 2 && detail.length >= 10 && !seen.has(key)) {
             seen.add(key);
@@ -844,7 +842,7 @@ export default function QuizCenterView({
       if (facts.length < chosenCount) {
         for (const s of sentences) {
           const words = s.split(/\s+/);
-          if (words.length >= 5 && words.length <= 35) {
+          if (words.length >= 6 && words.length <= 38) {
             const term = words.slice(0, 3).join(' ').replace(/[^A-Za-z0-9\s-]/g, '').trim();
             const key = `sent::${s.toLowerCase().slice(0, 45)}`;
             if (term.length >= 3 && !seen.has(key)) {
@@ -856,8 +854,17 @@ export default function QuizCenterView({
       }
     };
 
+    const primaryTopic = cleanTopicTag(
+      topicStr ||
+        selectedFocusTopics[0] ||
+        filesToUse[0]?.tags?.[0] ||
+        notesToUse[0]?.title ||
+        internetList[0]?.name ||
+        'Concepts'
+    );
+
     filesToUse.forEach((f) => {
-      const label = cleanLabel(f.name || primaryTopic);
+      const label = cleanTopicTag(f.tags?.[0] || primaryTopic);
       if (f.summary) extractFromText(f.summary, label);
       if (f.transcription || f.contentText) extractFromText(f.transcription || f.contentText || '', label);
       if (Array.isArray(f.highlights)) {
@@ -866,10 +873,11 @@ export default function QuizCenterView({
       if (Array.isArray(f.formulas)) {
         f.formulas.forEach((eq) => {
           const cleanEq = String(eq || '').trim();
-          if (cleanEq.length >= 3) {
+          if (cleanEq.length >= 3 && !seen.has(`eq::${cleanEq.toLowerCase()}`)) {
+            seen.add(`eq::${cleanEq.toLowerCase()}`);
             facts.push({
-              term: cleanEq,
-              detail: `fundamental mathematical/scientific equation governing ${label}`,
+              term: cleanEq.includes('$') ? cleanEq : `$${cleanEq}$`,
+              detail: `quantitative relationship expressing ${label}`,
               topic: label
             });
           }
@@ -878,11 +886,11 @@ export default function QuizCenterView({
     });
 
     notesToUse.forEach((n) => {
-      extractFromText(n.content || '', cleanLabel(n.title || primaryTopic));
+      extractFromText(n.content || '', cleanTopicTag(n.title || primaryTopic));
     });
 
     internetList.forEach((s) => {
-      const label = cleanLabel(s.name || primaryTopic);
+      const label = cleanTopicTag(s.name || primaryTopic);
       extractFromText(s.summary || '', label);
       extractFromText(s.transcription || '', label);
       if (Array.isArray(s.highlights)) {
@@ -891,64 +899,25 @@ export default function QuizCenterView({
     });
 
     if (facts.length === 0) {
-      facts.push({
-        term: primaryTopic,
-        detail: `the primary educational concept and foundation of ${primaryTopic}`,
-        topic: primaryTopic
-      });
-      facts.push({
-        term: `Core Principles of ${primaryTopic}`,
-        detail: `the fundamental laws, mechanisms, and rules governing ${primaryTopic}`,
-        topic: primaryTopic
-      });
-      facts.push({
-        term: `Applications of ${primaryTopic}`,
-        detail: `how theoretical knowledge of ${primaryTopic} is applied to practical problem-solving`,
-        topic: primaryTopic
-      });
-      facts.push({
-        term: `Key Variables in ${primaryTopic}`,
-        detail: `the essential measured quantities, parameters, and relationships in ${primaryTopic}`,
-        topic: primaryTopic
-      });
-      facts.push({
-        term: `Analytical Framework of ${primaryTopic}`,
-        detail: `the step-by-step methodology used to evaluate problems in ${primaryTopic}`,
-        topic: primaryTopic
-      });
+      return [];
     }
 
-    while (facts.length < chosenCount) {
-      const base = facts[facts.length % Math.max(1, facts.length)];
-      facts.push({
-        term: `${base.term} (${facts.length + 1})`,
-        detail: `core examination concept related to ${base.detail}`,
-        topic: base.topic
-      });
-    }
-
-    const distractorPool = [
-      `Alternative mechanism in ${primaryTopic}`,
-      `Complementary principle in ${primaryTopic}`,
-      `Standard control condition`,
-      `Inverse proportionality relation`,
-      `Auxiliary boundary variable`,
-      `Secondary analytical hypothesis`
-    ];
-
+    const cap = Math.min(chosenCount, facts.length);
     const built: QuizQuestionItem[] = [];
-    for (let i = 0; i < chosenCount; i++) {
+    for (let i = 0; i < cap; i++) {
       const fact = facts[i];
       if (chosenType === 'FillBlank') {
         const escaped = fact.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const masked = fact.detail.replace(new RegExp(escaped, 'gi'), '_______');
         built.push({
           id: `local-quiz-${Date.now()}-${i}`,
-          question: `_______ is described as: ${masked.includes('_______') ? masked : `_______ — ${fact.detail}`}.`,
+          question: masked.includes('_______')
+            ? `Complete the statement: ${masked}.`
+            : `_______ is characterized by: ${fact.detail}.`,
           options: [fact.term],
           acceptedAnswers: [fact.term, fact.term.toLowerCase()],
           correctIndex: 0,
-          explanation: `"${fact.term}" matches this concept: ${fact.detail}.`,
+          explanation: `"${fact.term}" completes this principle: ${fact.detail}.`,
           difficulty: chosenDifficulty,
           type: 'FillBlank',
           topic: fact.topic
@@ -967,16 +936,10 @@ export default function QuizCenterView({
             pairs.push({ id: `p${pairs.length + 1}`, left: l, right: r });
           }
         }
-        while (pairs.length < 2) {
-          pairs.push({
-            id: `p${pairs.length + 1}`,
-            left: `${primaryTopic} Concept ${pairs.length + 1}`,
-            right: `Core principle of ${primaryTopic}`
-          });
-        }
+        if (pairs.length < 2) continue;
         built.push({
           id: `local-quiz-${Date.now()}-${i}`,
-          question: `Match each concept from ${fact.topic} with its accurate description:`,
+          question: `Match each concept in ${fact.topic} with its accurate description:`,
           options: [],
           pairs,
           correctIndex: 0,
@@ -987,14 +950,17 @@ export default function QuizCenterView({
         });
       } else if (chosenType === 'TF') {
         const isTrue = i % 2 === 0;
+        const decoy = facts[(i + 1) % facts.length];
+        const falseStmt =
+          decoy && decoy.term.toLowerCase() !== fact.term.toLowerCase()
+            ? `${fact.term} is defined as ${decoy.detail}.`
+            : `${fact.term} is unrelated to ${fact.detail}.`;
         built.push({
           id: `local-quiz-${Date.now()}-${i}`,
-          question: isTrue
-            ? `True or False: In ${fact.topic}, ${fact.term} refers to ${fact.detail}.`
-            : `True or False: In ${fact.topic}, ${fact.term} is completely unrelated to ${fact.detail}.`,
+          question: isTrue ? `${fact.term}: ${fact.detail}.` : falseStmt,
           options: ['True', 'False'],
           correctIndex: isTrue ? 0 : 1,
-          explanation: `${isTrue ? 'True' : 'False'} — ${fact.term} refers to ${fact.detail}.`,
+          explanation: `${isTrue ? 'True' : 'False'} — ${fact.term} is characterized by: ${fact.detail}.`,
           difficulty: chosenDifficulty,
           type: 'TF',
           topic: fact.topic
@@ -1003,22 +969,20 @@ export default function QuizCenterView({
         const otherTerms = Array.from(
           new Set(facts.filter((_, idx) => idx !== i).map((f) => f.term))
         ).filter((t) => t.toLowerCase() !== fact.term.toLowerCase());
-        const candidates = [...otherTerms, ...distractorPool].filter(
-          (d) => d.toLowerCase() !== fact.term.toLowerCase()
-        );
-        const opts = [fact.term, ...candidates.slice(0, 3)];
-        while (opts.length < 4) {
-          opts.push(`Alternative ${primaryTopic} Principle ${opts.length}`);
+        if (otherTerms.length === 2) {
+          otherTerms.push(`Inverse condition of ${otherTerms[0]}`);
         }
-        const shift = i % 4;
+        if (otherTerms.length < 3) continue;
+        const opts = [fact.term, ...otherTerms.slice(0, 3)];
+        const shift = (i * 3 + 1) % 4;
         const rotated = opts.map((_, idx) => opts[(idx - shift + 4) % 4]);
         const cIdx = rotated.indexOf(fact.term);
         built.push({
           id: `local-quiz-${Date.now()}-${i}`,
-          question: `In the study of ${fact.topic}, which concept best corresponds to: "${fact.detail}"?`,
+          question: `Which concept accurately describes: ${fact.detail}?`,
           options: rotated,
           correctIndex: cIdx >= 0 ? cIdx : 0,
-          explanation: `${fact.term} directly represents this: ${fact.detail}.`,
+          explanation: `${fact.term} is defined as: ${fact.detail}.`,
           difficulty: chosenDifficulty,
           type: 'MCQ',
           topic: fact.topic
@@ -1051,7 +1015,7 @@ export default function QuizCenterView({
       webSources.filter((s) => selectedWebSourceIds.includes(s.id));
     const topicStr = (overrides?.topicOverride ?? webQuery).trim();
     const chosenType = overrides?.quizTypeOverride || quizType;
-    const chosenCount = Math.min(25, Math.max(1, overrides?.countOverride || questionCount || 5));
+    const chosenCount = Math.min(30, Math.max(1, overrides?.countOverride || questionCount || 5));
     const chosenDifficulty = overrides?.difficultyOverride || difficulty;
 
     if (mode === 'uploaded' && filesToUse.length === 0 && notesToUse.length === 0) {
@@ -1095,6 +1059,7 @@ export default function QuizCenterView({
         headers,
         body: JSON.stringify({
           workspaceId: targetWs?.id,
+          sourceType: mode,
           files: mode === 'uploaded' ? filesToUse.slice(0, 6).map(compactFilePayload) : [],
           notes: mode === 'uploaded' ? notesToUse.slice(0, 6) : [],
           internetTopic: mode === 'internet' ? topicStr : '',
@@ -1107,19 +1072,50 @@ export default function QuizCenterView({
       }).catch(() => null);
 
       const data = res ? await res.json().catch(() => null) : null;
-      const rawQuestions: any[] =
-        res && res.ok && Array.isArray(data?.questions) && data.questions.length > 0
-          ? data.questions
-          : buildClientFallbackQuizQuestions(
-              filesToUse,
-              notesToUse,
-              internetList,
-              topicStr,
-              chosenCount,
-              chosenDifficulty,
-              chosenType,
-              targetWs?.name
-            );
+
+      if (res && !res.ok) {
+        setStatusNotice(
+          String(
+            data?.error ||
+              data?.errorMessage ||
+              'Unable to generate quiz questions from the selected material. Please check the content and try again.'
+          )
+        );
+        return;
+      }
+
+      let rawQuestions: any[] = [];
+      let limitationNotice: string | undefined =
+        typeof data?.limitationNotice === 'string' && data.limitationNotice.trim()
+          ? data.limitationNotice.trim()
+          : undefined;
+
+      if (res && res.ok && Array.isArray(data?.questions) && data.questions.length > 0) {
+        rawQuestions = data.questions;
+      } else if (!res) {
+        // Genuine offline network fallback
+        rawQuestions = buildClientFallbackQuizQuestions(
+          filesToUse,
+          notesToUse,
+          internetList,
+          topicStr,
+          chosenCount,
+          chosenDifficulty,
+          chosenType
+        );
+        if (rawQuestions.length === 0) {
+          setStatusNotice(
+            'Could not reach the quiz service and no readable study concepts were found offline.'
+          );
+          return;
+        }
+        if (rawQuestions.length < chosenCount) {
+          limitationNotice = `Generated ${rawQuestions.length} verified offline questions supported by the available study concepts.`;
+        }
+      } else {
+        setStatusNotice('No verifiable questions could be generated from the selected material.');
+        return;
+      }
 
       const normalizedQuestions: QuizQuestionItem[] = rawQuestions.map((q: any, idx: number) => ({
         id: q.id || `quiz-${Date.now()}-${idx}`,
@@ -1134,7 +1130,7 @@ export default function QuizCenterView({
               right: String(p.right || '')
             }))
           : undefined,
-        explanation: String(q.explanation || 'Review this core concept in your study notes.'),
+        explanation: String(q.explanation || 'Review the core concept carefully.'),
         difficulty: (q.difficulty === 'Easy' || q.difficulty === 'Hard' ? q.difficulty : chosenDifficulty) as
           | 'Easy'
           | 'Medium'
@@ -1144,6 +1140,10 @@ export default function QuizCenterView({
           : chosenType) as QuizQuestionItem['type'],
         topic: typeof q.topic === 'string' ? q.topic : undefined
       }));
+
+      if (limitationNotice) {
+        setStatusNotice(limitationNotice);
+      }
 
       const sourceLabels =
         mode === 'internet'
@@ -1170,6 +1170,7 @@ export default function QuizCenterView({
         difficulty: chosenDifficulty,
         questionCount: normalizedQuestions.length,
         questions: normalizedQuestions,
+        limitationNotice,
         createdAt: new Date().toISOString()
       };
 
@@ -1319,6 +1320,7 @@ export default function QuizCenterView({
           sessionId={activeSession.id}
           title={activeSession.title}
           subtitle={`${getQuizTypeLabel(activeSession.quizType)} · ${activeSession.difficulty} · ${activeSession.questions.length} Questions`}
+          limitationNotice={activeSession.limitationNotice}
           questions={activeSession.questions}
           initialProgress={runnerProgress}
           onProgressChange={setRunnerProgress}
@@ -1880,12 +1882,12 @@ export default function QuizCenterView({
               <input
                 type="number"
                 min={1}
-                max={25}
+                max={30}
                 value={questionCount}
                 onChange={(e) => {
                   const val = parseInt(e.target.value, 10);
                   if (!Number.isNaN(val)) {
-                    setQuestionCount(Math.min(25, Math.max(1, val)));
+                    setQuestionCount(Math.min(30, Math.max(1, val)));
                   }
                 }}
                 aria-label="Custom question count"

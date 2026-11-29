@@ -12,6 +12,8 @@ interface MarkdownMathRendererProps {
   isStreaming?: boolean;
   /** 'default' adapts to light/dark app theme; 'dark' forces light-on-dark typography for dark overlays */
   tone?: 'default' | 'dark';
+  /** Compact inline layout for quiz questions, MCQ options, and flashcard faces */
+  inline?: boolean;
   className?: string;
 }
 
@@ -90,6 +92,7 @@ export default function MarkdownMathRenderer({
   content,
   isStreaming = false,
   tone = 'default',
+  inline = false,
   className = ''
 }: MarkdownMathRendererProps) {
   const processedContent = useMemo(
@@ -155,9 +158,12 @@ export default function MarkdownMathRenderer({
           {children}
         </h6>
       ),
-      p: ({ children }) => (
-        <p className="my-2 first:mt-0 last:mb-0 leading-relaxed">{children}</p>
-      ),
+      p: ({ children }) =>
+        inline ? (
+          <span className="leading-snug block [&:not(:first-child)]:mt-1.5">{children}</span>
+        ) : (
+          <p className="my-2 first:mt-0 last:mb-0 leading-relaxed">{children}</p>
+        ),
       strong: ({ children }) => (
         <strong className={`font-bold ${isDarkTone ? 'text-white' : 'text-slate-900 dark:text-white'}`}>
           {children}
@@ -268,12 +274,16 @@ export default function MarkdownMathRenderer({
         );
       }
     }),
-    [isDarkTone]
+    [isDarkTone, inline]
   );
 
+  const WrapperTag = inline ? 'span' : 'div';
+
   return (
-    <div
-      className={`studyweb-markdown text-sm sm:text-[15px] leading-relaxed min-w-0 max-w-full break-words ${
+    <WrapperTag
+      className={`studyweb-markdown ${
+        inline ? 'inline-block leading-snug' : 'text-sm sm:text-[15px] leading-relaxed'
+      } min-w-0 max-w-full break-words ${
         isDarkTone ? 'text-slate-200' : 'text-slate-800 dark:text-slate-200'
       } ${className}`}
     >
@@ -302,6 +312,6 @@ export default function MarkdownMathRenderer({
           aria-label="Streaming response"
         />
       )}
-    </div>
+    </WrapperTag>
   );
 }

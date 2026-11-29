@@ -42,6 +42,7 @@ export interface SavedQuizSession {
   attemptCount?: number;
   topicBreakdown?: QuizTopicResult[];
   attempts?: QuizAttemptRecord[];
+  limitationNotice?: string;
   createdAt: string;
 }
 

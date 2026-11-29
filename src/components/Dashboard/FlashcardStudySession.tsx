@@ -45,6 +45,7 @@ import {
   playCardAgainSound,
   playSessionCompleteSound
 } from '../../utils/soundEffects';
+import MarkdownMathRenderer from './MarkdownMathRenderer';
 
 export interface FlashcardStudySessionProps {
   workspaces?: Workspace[];
@@ -92,6 +93,7 @@ interface PendingDeckOverview {
   cards: FlashcardItem[];
   sourceMode: 'uploaded' | 'internet';
   targetWorkspaceId?: string;
+  limitationNotice?: string;
 }
 
 const INTERNET_DECKS_KEY_PREFIX = 'studyweb_internet_flashcard_decks_v1_';
@@ -770,14 +772,45 @@ export default function FlashcardStudySession({
     focusTopics: string[]
   ): FlashcardItem[] => {
     const facts: Array<{ front: string; back: string; topic: string }> = [];
-    const primaryTopic = (
+    const seenKeys = new Set<string>();
+
+    const cleanTopicLabel = (raw?: string) =>
+      String(raw || 'Concepts')
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[_-]+/g, ' ')
+        .replace(/\b(notes|guide|chapter\s*\d+|lecture|pdf|slides|handout|transcript|document)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim() || 'Concepts';
+
+    const stripSourceFraming = (raw: string) =>
+      String(raw || '')
+        .replace(/^(?:according to|based on|from|as (?:stated|mentioned|discussed|shown|explained|noted) in)\s+(?:your\s+)?(?:the\s+)?(?:uploaded\s+|provided\s+)?(?:study\s+master\s+guide|study\s+guide|reference\s+guide|notes?|pdf|document|article|chapter\s*\d+|textbook|video|source|workspace\s+resources?)[^,.:;]*[,.:;]?\s*/gi, '')
+        .replace(/^(?:your\s+(?:document|notes?|pdf|guide)\s+(?:explains?|states?|shows?|mentions?|describes?)\s+(?:that\s+)?)/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const pushFact = (front: string, back: string, topic: string) => {
+      const cleanFront = stripSourceFraming(front).trim();
+      const cleanBack = stripSourceFraming(back).trim();
+      if (!cleanFront || !cleanBack || cleanFront.length < 8 || cleanBack.length < 6) return;
+      const key = cleanFront.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (!key || seenKeys.has(key)) return;
+      seenKeys.add(key);
+      facts.push({
+        front: cleanFront,
+        back: cleanBack,
+        topic: cleanTopicLabel(topic).slice(0, 40)
+      });
+    };
+
+    const primaryTopic = cleanTopicLabel(
       queryStr ||
-      focusTopics[0] ||
-      filesToUse[0]?.name?.replace(/\.[^/.]+$/, '') ||
-      notesToUse[0]?.title ||
-      targetTopic ||
-      'Study Topic'
-    ).trim();
+        focusTopics[0] ||
+        filesToUse[0]?.tags?.[0] ||
+        notesToUse[0]?.title ||
+        targetTopic ||
+        'Concepts'
+    );
 
     const extractSentences = (rawText: string, topicLabel: string) => {
       const cleaned = String(rawText || '')
@@ -789,54 +822,46 @@ export default function FlashcardStudySession({
 
       const sentences = cleaned
         .split(/(?<=[.!?])\s+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 20 && s.length < 240);
+        .map((s) => stripSourceFraming(s.trim()))
+        .filter((s) => s.length > 20 && s.length < 250);
 
       for (const s of sentences) {
-        const colonMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,45}?)\s*[:—–-]\s*(.+)$/);
+        const colonMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()$\\^_]{2,45}?)\s*[:—–]\s+(.+)$/);
         if (colonMatch) {
-          facts.push({
-            front: `What is ${colonMatch[1].trim()} in ${topicLabel}?`,
-            back: colonMatch[2].trim(),
-            topic: topicLabel
-          });
+          const term = colonMatch[1].trim();
+          pushFact(`What is ${term}?`, colonMatch[2].trim(), topicLabel || term);
           continue;
         }
         const defMatch = s.match(
-          /^([A-Z][A-Za-z0-9\s\-()]{2,45}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that)\s+(.+)$/
+          /^([A-Z][A-Za-z0-9\s\-()$\\^_]{2,45}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that)\s+(.+)$/
         );
         if (defMatch) {
-          facts.push({
-            front: `Explain the concept of "${defMatch[1].trim()}" in ${topicLabel}.`,
-            back: s,
-            topic: topicLabel
-          });
+          const term = defMatch[1].trim();
+          pushFact(`What is ${term}?`, defMatch[2].replace(/[.]+$/, '').trim(), topicLabel || term);
           continue;
         }
         if (facts.length < count * 2) {
-          const words = s.split(/\s+/).slice(0, 5).join(' ').replace(/[^A-Za-z0-9\s-]/g, '').trim();
+          const words = s.split(/\s+/).slice(0, 4).join(' ').replace(/[^A-Za-z0-9\s-]/g, '').trim();
           if (words.length >= 4) {
-            facts.push({
-              front: `What key principle regarding "${words}" is covered in ${topicLabel}?`,
-              back: s,
-              topic: topicLabel
-            });
+            pushFact(`Explain the principle involving ${words}:`, s, topicLabel);
           }
         }
       }
     };
 
     filesToUse.forEach((f) => {
-      const label = (f.name || primaryTopic).replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      const label = cleanTopicLabel(f.tags?.[0] || primaryTopic);
       if (Array.isArray(f.formulas)) {
         f.formulas.forEach((eq) => {
           const cleanEq = String(eq || '').trim();
           if (cleanEq.length >= 3) {
-            facts.push({
-              front: `What is the significance and application of the formula "${cleanEq}" in ${label}?`,
-              back: `Core mathematical/scientific formula from ${label}: ${cleanEq}. Apply this relation using consistent SI units and boundary conditions.`,
-              topic: label
-            });
+            const latexEq = cleanEq.includes('$') ? cleanEq : `$$${cleanEq}$$`;
+            const lhs = cleanEq.split('=')[0]?.replace(/\$+/g, '').trim();
+            pushFact(
+              lhs && lhs.length <= 25 ? `What is the formula for $${lhs}$?` : `State the governing equation for ${label}:`,
+              latexEq,
+              label
+            );
           }
         });
       }
@@ -848,44 +873,17 @@ export default function FlashcardStudySession({
     });
 
     notesToUse.forEach((n) => {
-      extractSentences(n.content || '', n.title || primaryTopic);
+      extractSentences(n.content || '', cleanTopicLabel(n.title || primaryTopic));
     });
 
     internetList.forEach((s) => {
-      const label = s.name || primaryTopic;
+      const label = cleanTopicLabel(s.name || primaryTopic);
       if (Array.isArray(s.highlights)) {
         s.highlights.forEach((h) => extractSentences(String(h), label));
       }
       extractSentences(s.summary || '', label);
       extractSentences(s.transcription || '', label);
     });
-
-    const topicsPool = focusTopics.length > 0 ? focusTopics : [primaryTopic];
-    let idx = 0;
-    while (facts.length < count) {
-      const t = topicsPool[idx % topicsPool.length] || primaryTopic;
-      const templates = [
-        {
-          front: `What is the foundational definition and core scope of ${t}?`,
-          back: `${t} encompasses the fundamental definitions, governing principles, and analytical relationships studied in ${primaryTopic}.`
-        },
-        {
-          front: `How are the core principles of ${t} applied to solve problems?`,
-          back: `Identify the known variables, apply the primary governing relationship for ${t}, and verify that assumptions and units remain consistent.`
-        },
-        {
-          front: `What are the key distinguishing characteristics and variables of ${t}?`,
-          back: `The primary parameters in ${t} determine how the system responds under standard conditions and boundary constraints.`
-        },
-        {
-          front: `What common misconception or exam trap should be avoided when studying ${t}?`,
-          back: `Always distinguish cause-and-effect relationships in ${t} and verify prerequisites before applying simplified special-case rules.`
-        }
-      ];
-      const chosen = templates[idx % templates.length];
-      facts.push({ front: chosen.front, back: chosen.back, topic: t });
-      idx++;
-    }
 
     return facts.slice(0, count).map((item, i) => ({
       id: `local-fc-${Date.now()}-${i}`,
@@ -1046,24 +1044,27 @@ export default function FlashcardStudySession({
       });
 
       const data = await res.json().catch(() => null);
-      let cards: FlashcardItem[] = Array.isArray(data?.flashcards) ? data.flashcards : [];
-      if (!res.ok || cards.length === 0) {
-        cards = buildLocalFallbackFlashcards(
-          filesToUse,
-          notesToUse,
-          internetList,
-          queryStr,
-          targetWs?.name || 'Study Topic',
-          genCardCount,
-          genDifficulty,
-          activeFocus
+      if (!res.ok) {
+        setGenError(
+          String(
+            data?.error ||
+              data?.errorMessage ||
+              'Unable to generate flashcards from the selected materials. Please check your content and try again.'
+          )
         );
+        return;
+      }
+
+      const cards: FlashcardItem[] = Array.isArray(data?.flashcards) ? data.flashcards : [];
+      if (cards.length === 0) {
+        setGenError('No verifiable flashcards could be generated from the selected material.');
+        return;
       }
 
       const resolvedTopic = String(data?.topic || queryStr || targetWs?.name || 'Study Topic').trim();
       const coverageSummary =
         String(data?.coverageSummary || currentAnalysis?.summary || '').trim() ||
-        `These ${cards.length} active-recall flashcards break down key concepts, principles, and definitions for ${resolvedTopic}.`;
+        `Core concepts, governing principles, and analytical relationships for ${resolvedTopic}.`;
       const questionSummaries: string[] =
         Array.isArray(data?.questionSummaries) && data.questionSummaries.length > 0
           ? data.questionSummaries.map((q: any) => String(q))
@@ -1074,6 +1075,10 @@ export default function FlashcardStudySession({
           : (currentAnalysis?.detectedTopics && currentAnalysis.detectedTopics.length > 0)
           ? currentAnalysis.detectedTopics.slice(0, 6)
           : Array.from(new Set(cards.map((c) => c.topic))).slice(0, 6);
+      const limitationNotice =
+        typeof data?.limitationNotice === 'string' && data.limitationNotice.trim()
+          ? data.limitationNotice.trim()
+          : undefined;
 
       // Pause BEFORE showing cards — show Overview + Reading Tracker + "I have read it" button!
       setPendingOverview({
@@ -1084,7 +1089,8 @@ export default function FlashcardStudySession({
         questionSummaries,
         cards,
         sourceMode,
-        targetWorkspaceId: targetWs?.id
+        targetWorkspaceId: targetWs?.id,
+        limitationNotice
       });
       setIsBuilderOpen(false);
     } catch {
@@ -1098,10 +1104,18 @@ export default function FlashcardStudySession({
         genDifficulty,
         activeFocus
       );
-      const resolvedTopic = String(queryStr || targetWs?.name || 'Study Topic').trim();
+      if (cards.length === 0) {
+        setGenError('Unable to reach the flashcard service and no readable offline study concepts were found.');
+        return;
+      }
+      const resolvedTopic = String(queryStr || targetWs?.name || 'Concepts').trim();
       const coverageSummary =
         String(currentAnalysis?.summary || '').trim() ||
-        `These ${cards.length} active-recall flashcards break down key concepts, principles, and definitions for ${resolvedTopic}.`;
+        `Core concepts, principles, and definitions governing ${resolvedTopic}.`;
+      const limitationNotice =
+        cards.length < genCardCount && sourceMode === 'uploaded'
+          ? `Generated ${cards.length} verified flashcards supported by the offline study concepts without fabricating content.`
+          : undefined;
       setPendingOverview({
         title: resolvedTopic,
         topic: resolvedTopic,
@@ -1113,7 +1127,8 @@ export default function FlashcardStudySession({
         questionSummaries: cards.map((c) => `${c.topic}: ${c.front}`),
         cards,
         sourceMode,
-        targetWorkspaceId: targetWs?.id
+        targetWorkspaceId: targetWs?.id,
+        limitationNotice
       });
       setIsBuilderOpen(false);
     } finally {
@@ -1124,6 +1139,7 @@ export default function FlashcardStudySession({
   // Clicking "I have read it" -> Awards XP + Saves Deck + Reveals Interactive 3D Flashcards!
   const handleConfirmOverviewRead = () => {
     if (!pendingOverview) return;
+    const overviewNotice = pendingOverview.limitationNotice;
 
     playCardSuccessSound();
     awardXp(15, `Read Overview: ${pendingOverview.topic}`);
@@ -1187,6 +1203,10 @@ export default function FlashcardStudySession({
       iconType: 'note'
     });
     StudyTrackerService.recordStudyAction('flashcard', pendingOverview.topic);
+
+    if (overviewNotice) {
+      setStatusMessage(overviewNotice);
+    }
 
     setActiveBoxFilter('all');
     setCurrentIndex(0);
@@ -1875,10 +1895,17 @@ export default function FlashcardStudySession({
                 <Sparkles className="w-4 h-4 text-amber-500" />
                 <span>Foundational Curriculum Knowledge</span>
               </div>
-              <p className="text-sm sm:text-base leading-relaxed text-slate-800 dark:text-slate-100 font-normal whitespace-pre-line">
-                {pendingOverview.coverageSummary}
-              </p>
+              <div className="text-sm sm:text-base leading-relaxed text-slate-800 dark:text-slate-100 font-normal">
+                <MarkdownMathRenderer content={pendingOverview.coverageSummary} />
+              </div>
             </div>
+
+            {pendingOverview.limitationNotice && (
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-xs font-medium text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <span>{pendingOverview.limitationNotice}</span>
+              </div>
+            )}
 
             {/* Thematic Pillars Covered */}
             {pendingOverview.thematicPillars && pendingOverview.thematicPillars.length > 0 && (
@@ -2246,9 +2273,10 @@ export default function FlashcardStudySession({
 
                     {/* Prompt */}
                     <div className="flex-1 flex items-center justify-center text-center px-3 overflow-y-auto">
-                      <p className="text-base sm:text-xl font-bold text-slate-900 dark:text-white leading-relaxed">
-                        {currentCard.front}
-                      </p>
+                      <MarkdownMathRenderer
+                        content={currentCard.front}
+                        className="text-base sm:text-xl font-bold text-slate-900 dark:text-white leading-relaxed [&_p]:my-0.5"
+                      />
                     </div>
 
                     {/* Hint */}
@@ -2292,9 +2320,10 @@ export default function FlashcardStudySession({
                     </div>
 
                     <div className="flex-1 flex items-center justify-center text-center px-3 overflow-y-auto max-h-56">
-                      <p className="text-sm sm:text-base font-semibold text-slate-800 dark:text-slate-100 leading-relaxed">
-                        {currentCard.back}
-                      </p>
+                      <MarkdownMathRenderer
+                        content={currentCard.back}
+                        className="text-sm sm:text-base font-semibold text-slate-800 dark:text-slate-100 leading-relaxed [&_p]:my-1"
+                      />
                     </div>
 
                     <div className="flex items-center justify-center text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
@@ -2428,10 +2457,10 @@ export default function FlashcardStudySession({
                             className="text-left min-w-0 flex-1 cursor-pointer group"
                           >
                             <div className="text-xs font-bold text-slate-900 dark:text-white group-hover:text-indigo-600 line-clamp-2">
-                              {idx + 1}. {card.front}
+                              {idx + 1}. <MarkdownMathRenderer content={card.front} inline />
                             </div>
                             <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-1">
-                              {card.back}
+                              <MarkdownMathRenderer content={card.back} inline />
                             </div>
                           </button>
 
