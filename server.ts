@@ -8478,6 +8478,48 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     }
   });
 
+  // Helper: Fetch genuine encyclopedic sections from Wikipedia API when Gemini is unavailable/unconfigured for internet topics
+  async function fetchWikipediaMaterialForTopic(rawQuery: string): Promise<Array<{ name: string; summary: string; transcription: string }>> {
+    try {
+      const cleanedQuery = String(rawQuery || "")
+        .replace(/^(what\s+is|what\s+are|who\s+is|explain|define|tell\s+me\s+about|how\s+does|how\s+do|why\s+does)\s+/i, "")
+        .replace(/[?!.]+$/g, "")
+        .trim();
+      const queryToUse = cleanedQuery.length >= 2 ? cleanedQuery : rawQuery.trim();
+      if (!queryToUse) return [];
+
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(queryToUse)}&utf8=1&format=json&srlimit=3`;
+      const searchRes = await fetch(searchUrl, {
+        signal: AbortSignal.timeout(4500),
+        headers: { "User-Agent": "StudyWeb-Academic-Notebook/1.0" }
+      });
+      if (!searchRes.ok) return [];
+      const searchJson: any = await searchRes.json();
+      const hits: any[] = searchJson?.query?.search || [];
+      if (hits.length === 0) return [];
+
+      const titlesParam = hits.slice(0, 2).map((h: any) => h.title).join("|");
+      const extractUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=7500&format=json&titles=${encodeURIComponent(titlesParam)}`;
+      const extractRes = await fetch(extractUrl, {
+        signal: AbortSignal.timeout(4500),
+        headers: { "User-Agent": "StudyWeb-Academic-Notebook/1.0" }
+      });
+      if (!extractRes.ok) return [];
+      const extractJson: any = await extractRes.json();
+      const pages = extractJson?.query?.pages ? Object.values(extractJson.query.pages) : [];
+
+      return pages
+        .map((p: any) => ({
+          name: String(p?.title || queryToUse),
+          summary: String(p?.extract || "").split("\n\n")[0] || "",
+          transcription: String(p?.extract || "")
+        }))
+        .filter((item) => item.transcription.length > 40);
+    } catch {
+      return [];
+    }
+  }
+
   // Helper: Extract genuine material-grounded flashcards strictly from actual text/sources (never dummy Pomodoro/Active Recall trivia)
   function buildMaterialGroundedFallbackFlashcards(params: {
     notes: any[];
@@ -8515,24 +8557,57 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     const seenFronts = new Set<string>();
 
     for (const block of sourcesTextBlocks) {
-      const cleanBody = block.body.replace(/\s+/g, " ").trim();
-      const cleanLabel = block.title.replace(/\.[^/.]+$/, "").trim() || topic;
+      const cleanLabel = block.title.replace(/\.[^/.]+$/, "").replace(/— Wikipedia.*$/i, "").trim() || topic;
 
-      // 1. Pattern: "Term: definition" or "Term is/means/refers to definition"
-      const defRegex = /\b([A-Z][A-Za-z0-9\s-]{2,40}?)\s*(?::|—|\bis defined as\b|\bis called\b|\brefers to\b|\brepresents\b|\bmeans\b)\s+([^.!?]{15,220}[.!?]?)/g;
+      // 0. Check Wikipedia-style section headings (== Heading ==) + their core explanations
+      const sections = block.body.split(/\n==+\s*([^=\n]+?)\s*==+\n/);
+      if (sections.length >= 3) {
+        for (let sIdx = 1; sIdx < sections.length - 1 && extractedCards.length < count * 2; sIdx += 2) {
+          const secHeading = sections[sIdx].trim();
+          const secBody = sections[sIdx + 1].replace(/\s+/g, " ").trim();
+          if (
+            secHeading &&
+            !/^(see also|references|notes|external links|further reading|bibliography)$/i.test(secHeading) &&
+            secBody.length >= 40
+          ) {
+            const firstSentences = secBody.split(/(?<=[.!?])\s+/).slice(0, 2).join(" ").trim();
+            if (firstSentences.length >= 30) {
+              const front = `In ${cleanLabel}, what is the "${secHeading}"?`;
+              const key = front.toLowerCase();
+              if (!seenFronts.has(key)) {
+                seenFronts.add(key);
+                extractedCards.push({
+                  id: `fc-sec-${Date.now()}-${extractedCards.length}`,
+                  front,
+                  back: firstSentences.slice(0, 320),
+                  topic: secHeading.slice(0, 40),
+                  difficulty,
+                  box: 1,
+                  bookmarked: false
+                });
+              }
+            }
+          }
+        }
+      }
+
+      const cleanBody = block.body.replace(/\s+/g, " ").trim();
+
+      // 1. Pattern: "Term: definition" or "Term is/means/refers to/states definition"
+      const defRegex = /\b([A-Z][A-Za-z0-9'\s-]{2,45}?)\s*(?::|—|\bis defined as\b|\bis called\b|\brefers to\b|\brepresents\b|\bmeans\b|\bstates that\b)\s+([^.!?]{20,240}[.!?]?)/g;
       let match: RegExpExecArray | null;
       while ((match = defRegex.exec(cleanBody)) !== null && extractedCards.length < count * 2) {
         const term = match[1].trim();
         const def = match[2].trim();
-        if (term.split(/\s+/).length <= 6 && !/^the\s+$/i.test(term)) {
-          const front = `What is ${term}?`;
+        if (term.split(/\s+/).length <= 7 && !/^(the|this|that|it|however|therefore)$/i.test(term)) {
+          const front = `What does ${term} explain or state?`;
           const key = front.toLowerCase();
           if (!seenFronts.has(key)) {
             seenFronts.add(key);
             extractedCards.push({
               id: `fc-ext-${Date.now()}-${extractedCards.length}`,
               front,
-              back: def,
+              back: `${term}: ${def}`,
               topic: cleanLabel.slice(0, 40),
               difficulty,
               box: 1,
@@ -8542,15 +8617,18 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         }
       }
 
-      // 2. Sentence fallback strictly from actual material
+      // 2. Sentence extraction strictly from actual material
       if (extractedCards.length < count) {
         const sentences = cleanBody
           .split(/(?<=[.!?])\s+/)
           .map((s) => s.trim())
-          .filter((s) => s.length >= 30 && s.length <= 260);
+          .filter((s) => s.length >= 40 && s.length <= 280);
         for (let idx = 0; idx < sentences.length && extractedCards.length < count; idx++) {
           const sentence = sentences[idx];
-          const front = `Key concept from ${cleanLabel} (#${extractedCards.length + 1}): Explain this point.`;
+          const front =
+            idx === 0
+              ? `What is the main overview of ${cleanLabel}?`
+              : `Key principle #${extractedCards.length + 1} regarding ${cleanLabel}:`;
           const key = front.toLowerCase();
           if (!seenFronts.has(key)) {
             seenFronts.add(key);
@@ -8573,9 +8651,9 @@ Your output MUST be a JSON object matching the following TypeScript schema:
       cards,
       coverageSummary:
         cards.length > 0
-          ? `These ${cards.length} flashcards cover key definitions, concepts, and factual takeaways extracted directly from your selected ${topic} study materials.`
+          ? `These ${cards.length} flashcards cover the core principles, definitions, and factual takeaways for ${topic}, grounded directly in verified study content.`
           : "",
-      questionSummaries: cards.map((c: any) => c.front)
+      questionSummaries: cards.map((c: any) => `${c.topic}: ${c.front}`)
     };
   }
 
@@ -8709,10 +8787,14 @@ Your output MUST be a JSON object matching the following TypeScript schema:
 
       const keyCandidates = getServerGeminiApiKeyCandidates();
       if (keyCandidates.length === 0) {
+        let fallbackSources = Array.isArray(internetSources) ? [...internetSources] : [];
+        if (isInternetMode && fallbackSources.length === 0 && resolvedTopic) {
+          fallbackSources = await fetchWikipediaMaterialForTopic(resolvedTopic);
+        }
         const materialFallback = buildMaterialGroundedFallbackFlashcards({
           notes,
           files: enrichedFiles,
-          internetSources,
+          internetSources: fallbackSources,
           topic: resolvedTopic,
           count: cardCount,
           difficulty: diffLevel
@@ -8726,7 +8808,7 @@ Your output MUST be a JSON object matching the following TypeScript schema:
           });
         }
         return res.status(503).json({
-          error: "Live AI key is not configured on this server to answer open topics. Please check your GEMINI_API_KEY configuration.",
+          error: `Could not generate flashcards for "${resolvedTopic}" right now. Please try searching Web Sources or check your connection.`,
           retryable: true
         });
       }
@@ -8972,10 +9054,14 @@ Return ONLY valid JSON matching this schema.`;
       }
 
       console.warn("[Generate Flashcards] All AI attempts unavailable:", summarizeModelError(lastErr));
+      let fallbackSources = Array.isArray(internetSources) ? [...internetSources] : [];
+      if (isInternetMode && fallbackSources.length === 0 && resolvedTopic) {
+        fallbackSources = await fetchWikipediaMaterialForTopic(resolvedTopic);
+      }
       const materialFallback = buildMaterialGroundedFallbackFlashcards({
         notes,
         files: enrichedFiles,
-        internetSources,
+        internetSources: fallbackSources,
         topic: resolvedTopic,
         count: cardCount,
         difficulty: diffLevel
