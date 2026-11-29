@@ -269,6 +269,99 @@ export class WorkspaceSyncService {
   }
 
   /**
+   * Renames a specific workspace file in Supabase and synchronizes the change.
+   * Enforces user_id ownership and updates parent workspaces.files JSONB.
+   */
+  public static async renameWorkspaceFile(workspaceId: string, fileId: string, newName: string): Promise<boolean> {
+    if (!supabase) return false;
+
+    const trimmedName = String(newName || '').trim();
+    if (!trimmedName) return false;
+
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const userId = session?.user?.id || (await this.getUserId());
+      const accessToken = session?.access_token || '';
+      if (userId) this.clearCache(userId);
+
+      const validFileId = toValidUuid(fileId);
+      const validWsId = workspaceId ? toValidUuid(workspaceId) : undefined;
+
+      // 1. Authoritative backend endpoint
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          ...(userId ? { 'x-studyweb-user-id': userId } : {}),
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+        };
+        fetch('/api/workspaces/files/rename', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ workspaceId: validWsId, fileId: validFileId, newName: trimmedName })
+        }).catch(() => {});
+      } catch {}
+
+      // 2. Direct Supabase update on workspace_files table
+      let query = supabase
+        .from('workspace_files')
+        .update({ name: trimmedName, updated_at: new Date().toISOString() })
+        .eq('id', validFileId);
+
+      if (userId) {
+        query = query.eq('user_id', userId);
+      }
+
+      const { error } = await query;
+      if (error) {
+        reportSupabaseError('renameWorkspaceFile', error, true);
+        return false;
+      }
+
+      // 3. Update parent workspaces.files JSONB if present
+      if (validWsId) {
+        try {
+          const { data: wsRow } = await supabase
+            .from('workspaces')
+            .select('files, nodes')
+            .eq('id', validWsId)
+            .maybeSingle();
+
+          if (wsRow && Array.isArray(wsRow.files)) {
+            const updated = wsRow.files.map((f: any) =>
+              f.id === fileId ? { ...f, name: trimmedName } : f
+            );
+            const updatedNodes = Array.isArray(wsRow.nodes)
+              ? wsRow.nodes.map((n: any) =>
+                  n?.id === `n-${fileId}`
+                    ? { ...n, label: trimmedName.slice(0, 20) + (trimmedName.length > 20 ? '...' : '') }
+                    : n
+                )
+              : undefined;
+
+            const updatePayload: Record<string, any> = {
+              files: updated,
+              updated_at: new Date().toISOString()
+            };
+            if (updatedNodes) {
+              updatePayload.nodes = updatedNodes;
+            }
+
+            await supabase
+              .from('workspaces')
+              .update(updatePayload)
+              .eq('id', validWsId);
+          }
+        } catch {}
+      }
+
+      return true;
+    } catch (err: any) {
+      reportSupabaseError('renameWorkspaceFile', err, true);
+      return false;
+    }
+  }
+
+  /**
    * Deletes a file from Supabase 'workspace_files', child RAG tables, and parent 'workspaces.files' JSONB strictly owned by the current user.
    */
   public static async deleteWorkspaceFile(

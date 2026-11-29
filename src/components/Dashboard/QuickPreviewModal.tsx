@@ -11,7 +11,9 @@ import {
   ShieldCheck, 
   Brain,
   Loader2, 
-  RefreshCw 
+  RefreshCw,
+  Edit3,
+  Check
 } from 'lucide-react';
 import { WorkspaceFile } from './WorkspaceTypes';
 import { getNotebookLMDisplayTitle } from '../../utils/notebookTitle';
@@ -28,9 +30,47 @@ interface QuickPreviewModalProps {
   onExplore?: () => void;
   onUpdateTags?: (fileId: string, tags: string[]) => void;
   onUpdateSummary?: (fileId: string, summary: string) => void;
+  onUpdateFileName?: (fileId: string, newName: string) => void;
 }
 
-export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSummary }: QuickPreviewModalProps) {
+export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSummary, onUpdateFileName }: QuickPreviewModalProps) {
+  const [currentFileName, setCurrentFileName] = useState<string>(file.name);
+  const [isEditingName, setIsEditingName] = useState<boolean>(false);
+  const [editNameValue, setEditNameValue] = useState<string>(file.name);
+
+  const handleSaveName = async () => {
+    const trimmed = editNameValue.trim();
+    if (!trimmed || trimmed === currentFileName) {
+      setIsEditingName(false);
+      return;
+    }
+    setCurrentFileName(trimmed);
+    setIsEditingName(false);
+    onUpdateFileName?.(file.id, trimmed);
+
+    try {
+      fetch('/api/workspaces/files/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileId: file.id, newName: trimmed })
+      }).catch(() => {});
+    } catch {}
+
+    window.dispatchEvent(
+      new CustomEvent('studyweb-file-renamed', {
+        detail: { id: file.id, newName: trimmed }
+      })
+    );
+
+    window.dispatchEvent(
+      new CustomEvent('studyweb-toast', {
+        detail: {
+          message: `Renamed material to "${trimmed}"`,
+          type: 'success'
+        }
+      })
+    );
+  };
   const isScannedNote =
     file.type === 'image' ||
     (file.tags || []).some((t) => /scan|ocr|lens/i.test(t)) ||
@@ -169,9 +209,58 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
                 {file.type}
               </span>
               <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-lg font-black text-slate-850 dark:text-slate-100 leading-snug break-words">
-                  {getNotebookLMDisplayTitle(file)}
-                </h2>
+                {isEditingName ? (
+                  <div className="flex items-center gap-2 w-full max-w-md">
+                    <input
+                      type="text"
+                      value={editNameValue}
+                      onChange={(e) => setEditNameValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveName();
+                        } else if (e.key === 'Escape') {
+                          setIsEditingName(false);
+                        }
+                      }}
+                      autoFocus
+                      className="px-2.5 py-1 rounded-lg border border-indigo-400 bg-white dark:bg-slate-800 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30 flex-1"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveName}
+                      className="p-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
+                      title="Save name"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingName(false)}
+                      className="p-1 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
+                      title="Cancel"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <h2 className="text-lg font-black text-slate-850 dark:text-slate-100 leading-snug break-words">
+                      {currentFileName || getNotebookLMDisplayTitle(file)}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditNameValue(currentFileName || file.name);
+                        setIsEditingName(true);
+                      }}
+                      className="p-1 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-slate-200/50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+                      title="Rename material"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
                 <div className="flex items-center gap-1 bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-100 dark:border-emerald-800">
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span className="text-[9px] font-bold uppercase tracking-wide">Indexed & Verified Source</span>

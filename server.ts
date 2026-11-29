@@ -1056,6 +1056,68 @@ export async function createExpressApp(): Promise<express.Express> {
     }
   });
 
+  // API Route: Authoritative Workspace File Rename (/api/workspaces/files/rename)
+  app.post("/api/workspaces/files/rename", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { workspaceId, fileId, newName } = req.body || {};
+      const trimmedName = String(newName || "").trim();
+      if (!fileId || !trimmedName) {
+        return res.status(400).json({ success: false, error: "fileId and a valid newName are required" });
+      }
+
+      workspaceFilesResponseCache.clear();
+      const supabase = getSupabaseServerClient(req.headers.authorization);
+      if (supabase) {
+        const validFileId = toValidUuid(fileId);
+        await supabase
+          .from("workspace_files")
+          .update({ name: trimmedName, updated_at: new Date().toISOString() })
+          .eq("id", validFileId);
+
+        if (workspaceId) {
+          const validWsId = toValidUuid(workspaceId);
+          try {
+            const { data: wsRow } = await supabase
+              .from("workspaces")
+              .select("id, files, nodes")
+              .eq("id", validWsId)
+              .maybeSingle();
+
+            if (wsRow) {
+              const updatedFiles = Array.isArray(wsRow.files)
+                ? wsRow.files.map((f: any) =>
+                    f?.id === fileId ? { ...f, name: trimmedName } : f
+                  )
+                : [];
+
+              const updatedNodes = Array.isArray(wsRow.nodes)
+                ? wsRow.nodes.map((n: any) =>
+                    n?.id === `n-${fileId}`
+                      ? { ...n, label: trimmedName.slice(0, 20) + (trimmedName.length > 20 ? "..." : "") }
+                      : n
+                  )
+                : [];
+
+              await supabase
+                .from("workspaces")
+                .update({
+                  files: updatedFiles,
+                  nodes: updatedNodes,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq("id", validWsId);
+            }
+          } catch {}
+        }
+      }
+
+      return res.json({ success: true, newName: trimmedName });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message });
+    }
+  });
+
   // API Route: Video Transcript & Caption Downloader via TranscriptProcessor
   app.all("/api/video-transcript", async (req, res) => {
     res.setHeader("Content-Type", "application/json");
@@ -1520,6 +1582,12 @@ export async function createExpressApp(): Promise<express.Express> {
       lower.includes('high-quality study resource covering critical academic theories') ||
       lower.includes('welcome to the studyweb audio summary series')
     );
+  }
+
+  function isPlaceholderScanSummary(summary?: string | null): boolean {
+    const s = String(summary || '').trim();
+    if (!s || s.length < 18) return true;
+    return /ask any question about your scanned|scanned image loaded in lens|scanned study note ready|switch to text & translate|tap listen to hear|uploading and analyzing|configure a valid gemini_api_key|enable live lens ai|ready for review and q&a|i inspected your scanned note|something went wrong|there is a server error|temporarily unavailable|temporarily busy|authentication failed|could not process|could not complete|unable to (analyze|extract|read|complete)/i.test(s);
   }
 
   function cleanMultilineText(raw?: string): string {
@@ -6838,24 +6906,49 @@ CRITICAL INSTRUCTION: Even if only ONE uploaded file or study note was selected 
         });
       }
 
-      if (lastMinuteChecklist.length === 0) {
-        lastMinuteChecklist.push(`Review core definitions and key formulas for ${workspaceName}`);
-        lastMinuteChecklist.push(`Practice 5 mixed problems without looking at notes`);
+      const hasFormulas = keyFormulas.length > 0;
+      const hasDefinitions = coreDefinitions.length > 0;
+      const isPureConcepts = !hasFormulas && !hasDefinitions;
+
+      const keyConcepts: Array<{ title: string; breakdown: string }> = [];
+      const keyDiagrams: Array<{ title: string; breakdown: string; visualFlow?: string[] }> = [];
+
+      keyDiagramsAndConcepts.forEach((item) => {
+        if (!isPureConcepts && /diagram|flowchart|cycle|process|model|architecture|mechanism|steps/i.test(item.title + ' ' + item.breakdown)) {
+          const sentences = item.breakdown.split(/(?:[.\n➔]|->)\s*/).map(s => s.trim()).filter(s => s.length > 3 && s.length < 60);
+          keyDiagrams.push({
+            title: item.title,
+            breakdown: item.breakdown,
+            visualFlow: sentences.length >= 2 ? sentences.slice(0, 5) : undefined
+          });
+        } else {
+          keyConcepts.push({ title: item.title, breakdown: item.breakdown });
+        }
+      });
+
+      if (keyConcepts.length === 0 && keyDiagramsAndConcepts.length > 0) {
+        keyConcepts.push(...keyDiagramsAndConcepts);
+      } else if (keyConcepts.length === 0) {
+        keyConcepts.push({
+          title: workspaceName,
+          breakdown: `Core conceptual takeaways and foundational principles for ${subject || workspaceName}.`
+        });
       }
 
       return {
         title: `${workspaceName} — 1-Page Cheat Sheet`,
         subject,
-        subtitle: "High-Yield Problem-Solving Toolkit, Formulas, Concepts & Exam Traps",
-        problemSolvingSteps,
+        subtitle: isPureConcepts
+          ? "Core Conceptual Mastery & High-Yield Principles"
+          : "High-Yield Problem-Solving Toolkit, Formulas, Concepts & Exam Traps",
+        problemSolvingSteps: isPureConcepts ? [] : problemSolvingSteps,
         keyFormulas: keyFormulas.slice(0, 8),
         coreDefinitions: coreDefinitions.slice(0, 6),
+        keyConcepts: keyConcepts.slice(0, 8),
+        keyDiagrams: isPureConcepts ? [] : keyDiagrams.slice(0, 4),
         keyDiagramsAndConcepts: keyDiagramsAndConcepts.slice(0, 6),
-        examTraps: examTraps.length > 0 ? examTraps : [
-          { trap: "Formula Variable Confusion", howToAvoid: "Verify every variable symbol and unit before substituting numbers into the equation." },
-          { trap: "Skipping Step-by-Step Algebraic Simplification", howToAvoid: "Rearrange the formula to isolate the target quantity before entering numerical values." }
-        ],
-        lastMinuteChecklist: Array.from(new Set(lastMinuteChecklist)).slice(0, 5)
+        examTraps: isPureConcepts ? [] : (examTraps.length > 0 ? examTraps : []),
+        lastMinuteChecklist: isPureConcepts ? [] : Array.from(new Set(lastMinuteChecklist)).slice(0, 5)
       };
     };
 
@@ -6914,16 +7007,17 @@ CRITICAL INSTRUCTION: Even if only ONE uploaded file or study note was selected 
         .map((c: any) => `- ${c.front}: ${c.back}`)
         .join("\n");
 
-      const systemInstruction = `You are a world-class academic revision sheet designer and problem-solving mentor.
-Your #1 objective is to CAREFULLY READ AND DEEPLY ANALYZE ALL workspace study materials provided below to create a truly valuable, high-utility 1-Page Cheat Sheet & Problem-Solving Toolkit for the student.
+      const systemInstruction = `You are a world-class academic revision sheet designer and conceptual mentor.
+Your #1 objective is to CAREFULLY READ AND DEEPLY ANALYZE ALL workspace study materials provided below to create a high-utility Cheat Sheet for the student.
 
-Requirements:
-1. "problemSolvingSteps": Provide 3 to 4 sequential, practical problem-solving steps or worked algorithm to solve standard exam problems / numericals on this subject.
-2. "keyFormulas": Extract the ACTUAL formulas and equations found in the materials. For each formula, clearly specify the formula and explain all variables and standard units in "note".
-3. "coreDefinitions": Extract high-yield, exact definitions and laws present in the materials.
-4. "keyDiagramsAndConcepts": Deeply break down the key diagrams, mental models, flowchart steps, or mechanisms from the text.
-5. "examTraps": If specific tricky misconceptions or exam traps are noted or implied in this topic, highlight them. If no explicit traps exist, provide high-yield problem-solving shortcuts or critical pro-tips.
-6. "lastMinuteChecklist": 4 to 5 concise, actionable revision checkpoints.
+CRITICAL INSTRUCTIONS ON SECTIONS:
+1. "keyConcepts": (REQUIRED) Extract 3 to 8 high-yield core concepts, principles, theories, and takeaways from the text.
+2. "keyDiagrams": If the material discusses any processes, mechanisms, cycles, architectures, or workflows, extract 1 to 3 visual diagrams with a title, breakdown, and an optional sequential step-by-step "visualFlow" array (e.g. ["Step A", "Step B", "Step C"]). If none, return [].
+3. "keyFormulas": ONLY extract formulas if the material contains actual equations, scientific formulas, or mathematical expressions. IF THERE ARE NO FORMULAS IN THE SOURCE MATERIAL, YOU MUST RETURN AN EMPTY ARRAY []. NEVER invent fake mathematical formulas for non-math subjects.
+4. "coreDefinitions": ONLY extract formal definitions if explicit definitions/terminology are taught in the material. IF THERE ARE NO FORMAL DEFINITIONS, RETURN [].
+5. "problemSolvingSteps": If the subject involves numericals, calculations, or algorithmic problem-solving, provide 3 to 4 steps. If it is purely conceptual or descriptive, return [].
+6. "examTraps": If tricky misconceptions or traps apply to this topic, extract them. If none, return [].
+7. "lastMinuteChecklist": 3 to 5 concise, actionable revision checkpoints. If purely conceptual, return [].
 
 Keep every entry dense, clear, and high-yield. Return ONLY valid JSON strictly matching the schema.`;
 
@@ -6939,7 +7033,7 @@ Keep every entry dense, clear, and high-yield. Return ONLY valid JSON strictly m
       const promptParts: any[] = [{
         text: contextPayload
           ? `Build a 1-Page Cheat Sheet for workspace "${workspaceName}" (Subject: ${subject}) from:\n\n${contextPayload}`
-          : `Build a high-yield 1-Page Cheat Sheet for "${workspaceName}" (Subject: ${subject}) including key formulas, core definitions, concept breakdowns, exam traps, and a revision checklist.`
+          : `Build a high-yield 1-Page Cheat Sheet for "${workspaceName}" (Subject: ${subject}) including key concepts, diagram breakdowns, and formulas/definitions if applicable.`
       }];
 
       for (const f of enrichedFiles.slice(0, 3)) {
@@ -7006,6 +7100,32 @@ Keep every entry dense, clear, and high-yield. Return ONLY valid JSON strictly m
                   required: ["term", "definition"]
                 }
               },
+              keyConcepts: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    breakdown: { type: Type.STRING }
+                  },
+                  required: ["title", "breakdown"]
+                }
+              },
+              keyDiagrams: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    breakdown: { type: Type.STRING },
+                    visualFlow: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING }
+                    }
+                  },
+                  required: ["title", "breakdown"]
+                }
+              },
               keyDiagramsAndConcepts: {
                 type: Type.ARRAY,
                 items: {
@@ -7033,7 +7153,7 @@ Keep every entry dense, clear, and high-yield. Return ONLY valid JSON strictly m
                 items: { type: Type.STRING }
               }
             },
-            required: ["title", "keyFormulas", "coreDefinitions", "keyDiagramsAndConcepts", "examTraps", "lastMinuteChecklist"]
+            required: ["title", "keyConcepts"]
           }
         },
         timeoutMs: 32000,
@@ -7048,6 +7168,31 @@ Keep every entry dense, clear, and high-yield. Return ONLY valid JSON strictly m
         }
         const jsonMatch = text.match(/\{[\s\S]*\}/);
         const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
+
+        // Normalize arrays and enforce pure-concepts display rules
+        parsed.keyFormulas = Array.isArray(parsed.keyFormulas) ? parsed.keyFormulas : [];
+        parsed.coreDefinitions = Array.isArray(parsed.coreDefinitions) ? parsed.coreDefinitions : [];
+        parsed.keyConcepts = Array.isArray(parsed.keyConcepts) ? parsed.keyConcepts : [];
+        parsed.keyDiagrams = Array.isArray(parsed.keyDiagrams) ? parsed.keyDiagrams : [];
+        parsed.examTraps = Array.isArray(parsed.examTraps) ? parsed.examTraps : [];
+        parsed.lastMinuteChecklist = Array.isArray(parsed.lastMinuteChecklist) ? parsed.lastMinuteChecklist : [];
+        parsed.problemSolvingSteps = Array.isArray(parsed.problemSolvingSteps) ? parsed.problemSolvingSteps : [];
+
+        if (parsed.keyConcepts.length === 0 && Array.isArray(parsed.keyDiagramsAndConcepts)) {
+          parsed.keyConcepts = parsed.keyDiagramsAndConcepts;
+        }
+
+        const hasFormulas = parsed.keyFormulas.length > 0;
+        const hasDefinitions = parsed.coreDefinitions.length > 0;
+        if (!hasFormulas && !hasDefinitions) {
+          // Pure concepts mode: suppress exam traps, checklist, diagrams, and problem-solving steps
+          parsed.examTraps = [];
+          parsed.lastMinuteChecklist = [];
+          parsed.problemSolvingSteps = [];
+          parsed.keyDiagrams = [];
+          parsed.subtitle = parsed.subtitle || "Core Conceptual Mastery & High-Yield Principles";
+        }
+
         return res.json({ cheatSheet: parsed });
       }
 

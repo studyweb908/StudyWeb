@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Layout, Grid, ChevronLeft, ChevronRight, Sparkles, Brain, Bot, CheckSquare, Check, Circle, BookOpen, FileText, Image as ImageIcon, ArrowRight, Video, Music, Globe, AlertCircle, Trash2, HardDrive, AlertTriangle, Database, Layers } from 'lucide-react';
+import { Layout, Grid, ChevronLeft, ChevronRight, Sparkles, Brain, Bot, CheckSquare, Check, Circle, BookOpen, FileText, Image as ImageIcon, ArrowRight, Video, Music, Globe, AlertCircle, Trash2, HardDrive, AlertTriangle, Database, Layers, Edit3 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { supabase } from '../../lib/supabase';
 import QuickPreviewModal from './QuickPreviewModal';
@@ -337,8 +337,66 @@ export function RecentStudyMaterials({
   const [error, setError] = React.useState<string | null>(null);
   const [fileToDelete, setFileToDelete] = React.useState<any>(null);
   const [isDeleting, setIsDeleting] = React.useState(false);
+  const [fileToRename, setFileToRename] = React.useState<any>(null);
+  const [renameValue, setRenameValue] = React.useState('');
+  const [isRenaming, setIsRenaming] = React.useState(false);
   const [filter, setFilter] = React.useState<'All' | 'Documents' | 'Images' | 'Links'>('All');
   const [viewMode, setViewMode] = React.useState<'list' | 'grid'>('list');
+
+  const handleRenameFile = async () => {
+    if (!fileToRename) return;
+    const trimmed = renameValue.trim();
+    if (!trimmed || trimmed === fileToRename.name) {
+      setFileToRename(null);
+      return;
+    }
+
+    setIsRenaming(true);
+    try {
+      if (supabase) {
+        await supabase
+          .from('workspace_files')
+          .update({ name: trimmed, updated_at: new Date().toISOString() })
+          .eq('id', fileToRename.id);
+      }
+
+      try {
+        fetch('/api/workspaces/files/rename', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspaceId: fileToRename.workspaceId,
+            fileId: fileToRename.id,
+            newName: trimmed
+          })
+        }).catch(() => {});
+      } catch {}
+
+      setDbFiles((prev) =>
+        prev.map((f) => (f.id === fileToRename.id ? { ...f, name: trimmed } : f))
+      );
+
+      window.dispatchEvent(
+        new CustomEvent('studyweb-file-renamed', {
+          detail: { id: fileToRename.id, workspaceId: fileToRename.workspaceId, newName: trimmed }
+        })
+      );
+
+      window.dispatchEvent(
+        new CustomEvent('studyweb-toast', {
+          detail: {
+            message: `Renamed material to "${trimmed}"`,
+            type: 'success'
+          }
+        })
+      );
+    } catch (err) {
+      console.error('Failed to rename file:', err);
+    } finally {
+      setIsRenaming(false);
+      setFileToRename(null);
+    }
+  };
 
   const handleDeleteFile = async () => {
     if (!fileToDelete) return;
@@ -626,6 +684,18 @@ export function RecentStudyMaterials({
                       {new Date(file.uploadDate).toLocaleDateString()}
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFileToRename(file);
+                      setRenameValue(file.name);
+                    }}
+                    className="absolute top-2 right-2 p-1.5 rounded-lg bg-white/90 dark:bg-slate-700/90 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors opacity-0 group-hover/item:opacity-100 shadow-2xs cursor-pointer"
+                    title="Rename material"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               );
             }
@@ -649,6 +719,18 @@ export function RecentStudyMaterials({
                 </div>
                 
                 <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFileToRename(file);
+                      setRenameValue(file.name);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-[#EFEDFF] dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                    title="Rename material"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                  </button>
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -685,11 +767,85 @@ export function RecentStudyMaterials({
               prev && prev.id === fileId ? { ...prev, summary: newSummary } : prev
             );
           }}
+          onUpdateFileName={(fileId, newName) => {
+            setDbFiles((prev) =>
+              prev.map((f) => (f.id === fileId ? { ...f, name: newName } : f))
+            );
+            setPreviewFile((prev: any) =>
+              prev && prev.id === fileId ? { ...prev, name: newName } : prev
+            );
+          }}
         />
       )}
       
-      {/* Delete Confirmation Modal */}
+      {/* Rename Confirmation Modal */}
       <AnimatePresence>
+        {fileToRename && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm"
+              onClick={() => !isRenaming && setFileToRename(null)}
+            />
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="bg-white dark:bg-[#151D3B] rounded-3xl p-6 sm:p-8 w-full max-w-sm relative shadow-2xl border border-[#E8ECF6] dark:border-[#222E54] z-10"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-12 h-12 bg-indigo-50 dark:bg-indigo-950/40 rounded-2xl flex items-center justify-center mb-4 text-[#5145F5]">
+                <Edit3 className="w-6 h-6" />
+              </div>
+              <h3 className="text-xl font-bold text-[#151D3B] dark:text-slate-100 mb-1">Rename Material</h3>
+              <p className="text-xs text-[#69779C] mb-4">
+                Update the display title for this uploaded material.
+              </p>
+
+              <div className="space-y-4">
+                <input
+                  type="text"
+                  value={renameValue}
+                  onChange={(e) => setRenameValue(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleRenameFile();
+                    } else if (e.key === 'Escape') {
+                      setFileToRename(null);
+                    }
+                  }}
+                  autoFocus
+                  placeholder="Enter material title..."
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#E8ECF6] dark:border-slate-700 bg-[#F6F8FD] dark:bg-slate-800 text-[#151D3B] dark:text-white text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[#5145F5]/20 focus:border-[#5145F5]"
+                />
+
+                <div className="flex gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setFileToRename(null)}
+                    disabled={isRenaming}
+                    className="flex-1 px-4 py-2.5 rounded-xl text-sm font-bold text-[#69779C] bg-[#F6F8FD] hover:bg-[#E8ECF6] dark:bg-slate-800 dark:hover:bg-slate-700 transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRenameFile}
+                    disabled={isRenaming || !renameValue.trim()}
+                    className="flex-1 px-4 py-2.5 rounded-xl text-sm font-bold text-white bg-[#5145F5] hover:bg-[#4338CA] transition-colors flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                  >
+                    {isRenaming ? 'Saving...' : 'Save Title'}
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+
+        {/* Delete Confirmation Modal */}
         {fileToDelete && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
             <motion.div

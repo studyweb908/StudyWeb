@@ -213,6 +213,31 @@ export default function WorkspaceContainer({ workspace, workspaces = [], onSwitc
   }, [workspace.id]);
 
   useEffect(() => {
+    const handleFileRenamed = (e: CustomEvent) => {
+      const { id, workspaceId, newName } = e.detail || {};
+      if (id && newName && (!workspaceId || workspaceId === workspace.id)) {
+        const fileExists = (workspace.files || []).some(f => f.id === id);
+        if (fileExists) {
+          const updatedFiles = (workspace.files || []).map(f =>
+            f.id === id ? { ...f, name: newName } : f
+          );
+          const updatedNodes = (workspace.nodes || []).map(n =>
+            n.id === `n-${id}`
+              ? { ...n, label: newName.slice(0, 20) + (newName.length > 20 ? '...' : '') }
+              : n
+          );
+          updateWorkspaceState({ files: updatedFiles, nodes: updatedNodes });
+        }
+      }
+    };
+
+    window.addEventListener('studyweb-file-renamed', handleFileRenamed as EventListener);
+    return () => {
+      window.removeEventListener('studyweb-file-renamed', handleFileRenamed as EventListener);
+    };
+  }, [workspace.id, workspace.files, workspace.nodes]);
+
+  useEffect(() => {
     let dragCounter = 0;
     const handleGlobalDragEnter = (e: DragEvent) => {
       e.preventDefault();

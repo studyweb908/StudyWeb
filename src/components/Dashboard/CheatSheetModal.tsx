@@ -28,11 +28,13 @@ export interface CheatSheetData {
   subject?: string;
   subtitle?: string;
   problemSolvingSteps?: Array<{ step: string; action: string; tip?: string }>;
-  keyFormulas: Array<{ name: string; formula: string; note?: string }>;
-  coreDefinitions: Array<{ term: string; definition: string }>;
-  keyDiagramsAndConcepts: Array<{ title: string; breakdown: string }>;
-  examTraps: Array<{ trap: string; howToAvoid: string }>;
-  lastMinuteChecklist: string[];
+  keyFormulas?: Array<{ name: string; formula: string; note?: string }>;
+  coreDefinitions?: Array<{ term: string; definition: string }>;
+  keyConcepts?: Array<{ title: string; breakdown: string }>;
+  keyDiagrams?: Array<{ title: string; breakdown: string; visualFlow?: string[] }>;
+  keyDiagramsAndConcepts?: Array<{ title: string; breakdown: string }>;
+  examTraps?: Array<{ trap: string; howToAvoid: string }>;
+  lastMinuteChecklist?: string[];
 }
 
 interface CheatSheetModalProps {
@@ -150,31 +152,48 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
     if (keyDiagramsAndConcepts.length === 0 && coreDefinitions.length === 0) {
       keyDiagramsAndConcepts.push({
         title: workspace.name,
-        breakdown: `Key principles, laws, and worked concepts for ${workspace.subject || workspace.name}.`
+        breakdown: `Key conceptual principles, takeaways, and foundational knowledge for ${workspace.subject || workspace.name}.`
       });
     }
 
-    if (lastMinuteChecklist.length === 0) {
-      lastMinuteChecklist.push(`Review core concepts & formulas in ${workspace.name}`);
-      lastMinuteChecklist.push('Test yourself on practice questions without peeking at notes');
+    const hasRealFormulas = keyFormulas.length > 0;
+    const hasRealDefinitions = coreDefinitions.length > 0;
+    const isPureConcepts = !hasRealFormulas && !hasRealDefinitions;
+
+    const keyConcepts: Array<{ title: string; breakdown: string }> = [];
+    const keyDiagrams: Array<{ title: string; breakdown: string; visualFlow?: string[] }> = [];
+
+    keyDiagramsAndConcepts.forEach((item) => {
+      if (!isPureConcepts && /diagram|flowchart|cycle|process|model|architecture|mechanism|pipeline/i.test(item.title + ' ' + item.breakdown)) {
+        const sentences = item.breakdown.split(/(?:[.\n➔]|->)\s*/).map(s => s.trim()).filter(s => s.length > 3 && s.length < 60);
+        keyDiagrams.push({
+          title: item.title,
+          breakdown: item.breakdown,
+          visualFlow: sentences.length >= 2 ? sentences.slice(0, 5) : undefined
+        });
+      } else {
+        keyConcepts.push({ title: item.title, breakdown: item.breakdown });
+      }
+    });
+
+    if (keyConcepts.length === 0 && keyDiagramsAndConcepts.length > 0) {
+      keyConcepts.push(...keyDiagramsAndConcepts);
     }
 
     return {
       title: `${workspace.name} — 1-Page Cheat Sheet`,
       subject: workspace.subject || 'General',
-      subtitle: 'High-Yield Problem-Solving Toolkit, Formulas, Concepts & Exam Traps',
-      problemSolvingSteps,
+      subtitle: isPureConcepts
+        ? 'Core Conceptual Mastery & High-Yield Principles'
+        : 'High-Yield Problem-Solving Toolkit, Formulas, Concepts & Exam Traps',
+      problemSolvingSteps: isPureConcepts ? [] : problemSolvingSteps,
       keyFormulas: keyFormulas.slice(0, 8),
       coreDefinitions: coreDefinitions.slice(0, 6),
+      keyConcepts: keyConcepts.slice(0, 8),
+      keyDiagrams: isPureConcepts ? [] : keyDiagrams.slice(0, 4),
       keyDiagramsAndConcepts: keyDiagramsAndConcepts.slice(0, 6),
-      examTraps:
-        examTraps.length > 0
-          ? examTraps
-          : [
-              { trap: 'Formula Variable Confusion', howToAvoid: 'Verify every variable symbol and unit before substituting numbers.' },
-              { trap: 'Skipping Step-by-Step Algebraic Simplification', howToAvoid: 'Rearrange formula to isolate the target quantity before entering numbers.' }
-            ],
-      lastMinuteChecklist: Array.from(new Set(lastMinuteChecklist)).slice(0, 5)
+      examTraps: isPureConcepts ? [] : examTraps,
+      lastMinuteChecklist: isPureConcepts ? [] : Array.from(new Set(lastMinuteChecklist)).slice(0, 5)
     };
   };
 
@@ -283,6 +302,51 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
     }
   }, [isOpen, workspace.id]);
 
+  const keyFormulas = cheatSheet?.keyFormulas || [];
+  const coreDefinitions = cheatSheet?.coreDefinitions || [];
+
+  let conceptsList: Array<{ title: string; breakdown: string }> = Array.isArray(cheatSheet?.keyConcepts) && cheatSheet.keyConcepts.length > 0
+    ? [...cheatSheet.keyConcepts]
+    : [];
+
+  let diagramsList: Array<{ title: string; breakdown: string; visualFlow?: string[] }> = Array.isArray(cheatSheet?.keyDiagrams) && cheatSheet.keyDiagrams.length > 0
+    ? [...cheatSheet.keyDiagrams]
+    : [];
+
+  if (conceptsList.length === 0 && Array.isArray(cheatSheet?.keyDiagramsAndConcepts)) {
+    cheatSheet.keyDiagramsAndConcepts.forEach((item) => {
+      if (/diagram|flowchart|cycle|process|model|architecture|mechanism|pipeline|hierarchy/i.test(item.title + ' ' + item.breakdown)) {
+        const steps = item.breakdown.split(/(?:[.\n➔]|->)\s*/).map(s => s.trim()).filter(s => s.length > 3 && s.length < 60);
+        diagramsList.push({
+          title: item.title,
+          breakdown: item.breakdown,
+          visualFlow: steps.length >= 2 ? steps.slice(0, 5) : undefined
+        });
+      } else {
+        conceptsList.push({ title: item.title, breakdown: item.breakdown });
+      }
+    });
+    if (conceptsList.length === 0 && diagramsList.length > 0) {
+      conceptsList = [...diagramsList];
+      diagramsList = [];
+    }
+  }
+
+  const hasFormulas = keyFormulas.length > 0;
+  const hasDefinitions = coreDefinitions.length > 0;
+  const isPureConceptsMode = !hasFormulas && !hasDefinitions;
+
+  // In pure concepts mode: ONLY concepts show on full screen; hide other sections
+  const effectiveDiagrams = isPureConceptsMode ? [] : diagramsList;
+  const effectiveTraps = isPureConceptsMode ? [] : (cheatSheet?.examTraps || []);
+  const effectiveChecklist = isPureConceptsMode ? [] : (cheatSheet?.lastMinuteChecklist || []);
+  const effectiveSteps = isPureConceptsMode ? [] : (cheatSheet?.problemSolvingSteps || []);
+
+  const formulaCount = hasFormulas ? keyFormulas.length : 0;
+  const defCount = hasDefinitions ? coreDefinitions.length : 0;
+  const conceptCount = conceptsList.length;
+  const diagramCount = effectiveDiagrams.length;
+
   const handleDownloadPdf = () => {
     if (!cheatSheet) return;
     const doc = new jsPDF({ unit: 'pt', format: 'a4' });
@@ -316,57 +380,77 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
     doc.line(margin, y, pageWidth - margin, y);
     y += 12;
 
-    if (cheatSheet.problemSolvingSteps?.length) {
-      addWrapped('PROBLEM-SOLVING METHOD & STEPS', 10, true, [67, 56, 202]);
-      y += 2;
-      cheatSheet.problemSolvingSteps.forEach((s) => {
-        addWrapped(`• ${s.step}: ${s.action}${s.tip ? ` (Tip: ${s.tip})` : ''}`, 8.5, false, [30, 41, 59], 6);
-      });
-      y += 6;
-    }
+    if (isPureConceptsMode) {
+      if (conceptsList.length) {
+        addWrapped('CORE CONCEPTS & KEY PRINCIPLES', 10, true, [37, 99, 235]);
+        y += 2;
+        conceptsList.forEach((c) => {
+          addWrapped(`• ${c.title}: ${c.breakdown}`, 8.5, false, [30, 41, 59], 6);
+        });
+      }
+    } else {
+      if (effectiveSteps.length) {
+        addWrapped('PROBLEM-SOLVING METHOD & STEPS', 10, true, [67, 56, 202]);
+        y += 2;
+        effectiveSteps.forEach((s) => {
+          addWrapped(`• ${s.step}: ${s.action}${s.tip ? ` (Tip: ${s.tip})` : ''}`, 8.5, false, [30, 41, 59], 6);
+        });
+        y += 6;
+      }
 
-    if (cheatSheet.keyFormulas?.length) {
-      addWrapped('KEY FORMULAS & EQUATIONS', 10, true, [14, 116, 144]);
-      y += 2;
-      cheatSheet.keyFormulas.forEach((f) => {
-        addWrapped(`• ${f.name}: ${f.formula}${f.note ? ` (${f.note})` : ''}`, 8.5, false, [15, 23, 42], 6);
-      });
-      y += 6;
-    }
+      if (hasFormulas) {
+        addWrapped('KEY FORMULAS & EQUATIONS', 10, true, [14, 116, 144]);
+        y += 2;
+        keyFormulas.forEach((f) => {
+          addWrapped(`• ${f.name}: ${f.formula}${f.note ? ` (${f.note})` : ''}`, 8.5, false, [15, 23, 42], 6);
+        });
+        y += 6;
+      }
 
-    if (cheatSheet.coreDefinitions?.length) {
-      addWrapped('CORE DEFINITIONS & LAWS', 10, true, [13, 148, 136]);
-      y += 2;
-      cheatSheet.coreDefinitions.forEach((d) => {
-        addWrapped(`• ${d.term}: ${d.definition}`, 8.5, false, [30, 41, 59], 6);
-      });
-      y += 6;
-    }
+      if (hasDefinitions) {
+        addWrapped('CORE DEFINITIONS & LAWS', 10, true, [13, 148, 136]);
+        y += 2;
+        coreDefinitions.forEach((d) => {
+          addWrapped(`• ${d.term}: ${d.definition}`, 8.5, false, [30, 41, 59], 6);
+        });
+        y += 6;
+      }
 
-    if (cheatSheet.keyDiagramsAndConcepts?.length) {
-      addWrapped('KEY CONCEPTS & DIAGRAM NOTES', 10, true, [37, 99, 235]);
-      y += 2;
-      cheatSheet.keyDiagramsAndConcepts.forEach((c) => {
-        addWrapped(`• ${c.title}: ${c.breakdown}`, 8.5, false, [30, 41, 59], 6);
-      });
-      y += 6;
-    }
+      if (conceptsList.length) {
+        addWrapped('CORE CONCEPTS & PRINCIPLES', 10, true, [37, 99, 235]);
+        y += 2;
+        conceptsList.forEach((c) => {
+          addWrapped(`• ${c.title}: ${c.breakdown}`, 8.5, false, [30, 41, 59], 6);
+        });
+        y += 6;
+      }
 
-    if (cheatSheet.examTraps?.length) {
-      addWrapped('COMMON EXAM TRAPS & PRO-TIPS', 10, true, [225, 29, 72]);
-      y += 2;
-      cheatSheet.examTraps.forEach((t) => {
-        addWrapped(`• Trap: ${t.trap} -> Fix: ${t.howToAvoid}`, 8.5, false, [30, 41, 59], 6);
-      });
-      y += 6;
-    }
+      if (effectiveDiagrams.length) {
+        addWrapped('VISUAL DIAGRAM & MENTAL MODEL (FULL-WIDTH)', 10, true, [79, 70, 229]);
+        y += 2;
+        effectiveDiagrams.forEach((d) => {
+          const flow = d.visualFlow?.length ? ` [Flow: ${d.visualFlow.join(' -> ')}]` : '';
+          addWrapped(`• ${d.title}${flow}: ${d.breakdown}`, 8.5, false, [30, 41, 59], 6);
+        });
+        y += 6;
+      }
 
-    if (cheatSheet.lastMinuteChecklist?.length) {
-      addWrapped('LAST-MINUTE REVISION CHECKLIST', 10, true, [217, 119, 6]);
-      y += 2;
-      cheatSheet.lastMinuteChecklist.forEach((item) => {
-        addWrapped(`[ ] ${item}`, 8.5, false, [30, 41, 59], 6);
-      });
+      if (effectiveTraps.length) {
+        addWrapped('COMMON EXAM TRAPS & PRO-TIPS', 10, true, [225, 29, 72]);
+        y += 2;
+        effectiveTraps.forEach((t) => {
+          addWrapped(`• Trap: ${t.trap} -> Fix: ${t.howToAvoid}`, 8.5, false, [30, 41, 59], 6);
+        });
+        y += 6;
+      }
+
+      if (effectiveChecklist.length) {
+        addWrapped('LAST-MINUTE REVISION CHECKLIST', 10, true, [217, 119, 6]);
+        y += 2;
+        effectiveChecklist.forEach((item) => {
+          addWrapped(`[ ] ${item}`, 8.5, false, [30, 41, 59], 6);
+        });
+      }
     }
 
     const safeName = (workspace.name || 'StudyWeb').replace(/[^a-z0-9-_]+/gi, '_');
@@ -378,39 +462,64 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
     const lines: string[] = [
       `*${cheatSheet.title}*`,
       cheatSheet.subtitle ? `_${cheatSheet.subtitle}_` : '',
-      '',
-      cheatSheet.problemSolvingSteps?.length ? '*Problem-Solving Toolkit:*' : '',
-      ...(cheatSheet.problemSolvingSteps || []).map((s) => `• *${s.step}*: ${s.action}${s.tip ? ` _(Tip: ${s.tip})_` : ''}`),
-      '',
-      cheatSheet.keyFormulas?.length ? '*Key Formulas:*' : '',
-      ...(cheatSheet.keyFormulas || []).map((f) => `• ${f.name}: \`${f.formula}\`${f.note ? ` — ${f.note}` : ''}`),
-      '',
-      cheatSheet.coreDefinitions?.length ? '*Core Definitions:*' : '',
-      ...(cheatSheet.coreDefinitions || []).map((d) => `• *${d.term}*: ${d.definition}`),
-      '',
-      cheatSheet.keyDiagramsAndConcepts?.length ? '*Key Concepts & Diagrams:*' : '',
-      ...(cheatSheet.keyDiagramsAndConcepts || []).map((c) => `• *${c.title}*: ${c.breakdown}`),
-      '',
-      cheatSheet.examTraps?.length ? '*Exam Traps & Fixes:*' : '',
-      ...(cheatSheet.examTraps || []).map((t) => `• ${t.trap} → ${t.howToAvoid}`),
-      '',
-      cheatSheet.lastMinuteChecklist?.length ? '*Revision Checklist:*' : '',
-      ...(cheatSheet.lastMinuteChecklist || []).map((item) => `[ ] ${item}`),
-      '',
-      'Generated with StudyWeb'
-    ].filter((l) => l !== undefined);
+      ''
+    ];
+
+    if (isPureConceptsMode) {
+      if (conceptsList.length) {
+        lines.push('*Core Concepts & Key Principles:*');
+        conceptsList.forEach((c) => lines.push(`• *${c.title}*: ${c.breakdown}`));
+        lines.push('');
+      }
+    } else {
+      if (effectiveSteps.length) {
+        lines.push('*Problem-Solving Toolkit:*');
+        effectiveSteps.forEach((s) => lines.push(`• *${s.step}*: ${s.action}${s.tip ? ` _(Tip: ${s.tip})_` : ''}`));
+        lines.push('');
+      }
+      if (hasFormulas) {
+        lines.push('*Key Formulas:*');
+        keyFormulas.forEach((f) => lines.push(`• ${f.name}: \`${f.formula}\`${f.note ? ` — ${f.note}` : ''}`));
+        lines.push('');
+      }
+      if (hasDefinitions) {
+        lines.push('*Core Definitions:*');
+        coreDefinitions.forEach((d) => lines.push(`• *${d.term}*: ${d.definition}`));
+        lines.push('');
+      }
+      if (conceptsList.length) {
+        lines.push('*Core Concepts:*');
+        conceptsList.forEach((c) => lines.push(`• *${c.title}*: ${c.breakdown}`));
+        lines.push('');
+      }
+      if (effectiveDiagrams.length) {
+        lines.push('*Visual Diagram & Mental Models:*');
+        effectiveDiagrams.forEach((d) => {
+          const flow = d.visualFlow?.length ? ` [Flow: ${d.visualFlow.join(' ➔ ')}]` : '';
+          lines.push(`• *${d.title}*${flow}: ${d.breakdown}`);
+        });
+        lines.push('');
+      }
+      if (effectiveTraps.length) {
+        lines.push('*Exam Traps & Fixes:*');
+        effectiveTraps.forEach((t) => lines.push(`• ${t.trap} → ${t.howToAvoid}`));
+        lines.push('');
+      }
+      if (effectiveChecklist.length) {
+        lines.push('*Revision Checklist:*');
+        effectiveChecklist.forEach((item) => lines.push(`[ ] ${item}`));
+        lines.push('');
+      }
+    }
+
+    lines.push('Generated with StudyWeb');
 
     try {
-      await navigator.clipboard.writeText(lines.join('\n').trim());
+      await navigator.clipboard.writeText(lines.filter(Boolean).join('\n').trim());
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {}
   };
-
-  const formulaCount = cheatSheet?.keyFormulas?.length || 0;
-  const defCount = cheatSheet?.coreDefinitions?.length || 0;
-  const conceptCount = cheatSheet?.keyDiagramsAndConcepts?.length || 0;
-  const stepsCount = cheatSheet?.problemSolvingSteps?.length || 0;
 
   return (
     <AnimatePresence>
@@ -507,47 +616,73 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
             {cheatSheet && !isLoading && (
               <div className="px-4 sm:px-6 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0 print:hidden">
                 <div className="flex items-center gap-1 sm:gap-2">
-                  {[
-                    { id: 'all', label: '1-Page Master View', icon: Layers },
-                    { id: 'toolkit', label: 'Formulas & Toolkit', icon: Calculator },
-                    { id: 'concepts', label: 'Concepts & Diagrams', icon: BookOpen },
-                    { id: 'traps', label: 'Exam Traps & Checklist', icon: AlertTriangle }
-                  ].map((tab) => {
-                    const Icon = tab.icon;
-                    const active = activeTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setActiveTab(tab.id as any)}
-                        className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/60'
-                            : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        <Icon className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">{tab.label}</span>
-                      </button>
-                    );
-                  })}
+                  {isPureConceptsMode ? (
+                    <div className="px-3 py-1.5 rounded-lg text-xs font-extrabold bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/60 inline-flex items-center gap-1.5">
+                      <BookOpen className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                      <span>Core Concepts (Full-Screen View)</span>
+                    </div>
+                  ) : (
+                    [
+                      { id: 'all', label: '1-Page Master View', icon: Layers },
+                      ...(hasFormulas ? [{ id: 'toolkit', label: 'Formulas & Toolkit', icon: Calculator }] : []),
+                      { id: 'concepts', label: 'Concepts & Diagrams', icon: BookOpen },
+                      ...(effectiveTraps.length > 0 || effectiveChecklist.length > 0
+                        ? [{ id: 'traps', label: 'Exam Traps & Checklist', icon: AlertTriangle }]
+                        : [])
+                    ].map((tab) => {
+                      const Icon = tab.icon;
+                      const active = activeTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setActiveTab(tab.id as any)}
+                          className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/60'
+                              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">{tab.label}</span>
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                  <span className="inline-flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-indigo-500" />
-                    <span>{formulaCount} Formulas</span>
-                  </span>
-                  <span>•</span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                    <span>{defCount} Definitions</span>
-                  </span>
-                  <span>•</span>
+                  {hasFormulas && (
+                    <>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-indigo-500" />
+                        <span>{formulaCount} Formulas</span>
+                      </span>
+                      <span>•</span>
+                    </>
+                  )}
+                  {hasDefinitions && (
+                    <>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                        <span>{defCount} Definitions</span>
+                      </span>
+                      <span>•</span>
+                    </>
+                  )}
                   <span className="inline-flex items-center gap-1">
                     <span className="w-2 h-2 rounded-full bg-sky-500" />
                     <span>{conceptCount} Concepts</span>
                   </span>
+                  {diagramCount > 0 && (
+                    <>
+                      <span>•</span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-indigo-400" />
+                        <span>{diagramCount} Diagrams</span>
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             )}
@@ -563,7 +698,7 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                     Deeply Analyzing Workspace Materials...
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md">
-                    Carefully reading all uploaded notes, documents, and equations in <strong className="text-slate-700 dark:text-slate-300">{workspace.name}</strong> to synthesize your 1-page problem-solving cheat sheet.
+                    Carefully reading all uploaded notes, documents, and concepts in <strong className="text-slate-700 dark:text-slate-300">{workspace.name}</strong> to synthesize your 1-page cheat sheet.
                   </p>
                 </div>
               ) : error ? (
@@ -584,34 +719,92 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                   </button>
                 </div>
               ) : cheatSheet ? (
-                <div className="space-y-4 max-w-4xl mx-auto">
-                  {/* Clean Title Card */}
-                  <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
-                          {cheatSheet.subject || workspace.subject || 'Academic Summary'}
-                        </span>
-                        <span className="text-xs text-slate-400">•</span>
-                        <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                          Verified from {workspace.files?.length || 1} file(s) &amp; {workspace.notes?.length || 0} note(s)
+                isPureConceptsMode ? (
+                  /* ================= PURE CONCEPTS ONLY (FULL SCREEN) ================= */
+                  <div className="space-y-4 max-w-4xl mx-auto w-full">
+                    {/* Clean Title Card */}
+                    <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                            {cheatSheet.subject || workspace.subject || 'Core Concepts'}
+                          </span>
+                          <span className="text-xs text-slate-400">•</span>
+                          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                            Verified from {workspace.files?.length || 1} file(s) &amp; {workspace.notes?.length || 0} note(s)
+                          </span>
+                        </div>
+                        <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+                          {cheatSheet.title}
+                        </h2>
+                        {cheatSheet.subtitle && (
+                          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
+                            {cheatSheet.subtitle}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Full Screen Concepts Cards */}
+                    <div className="w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-6 shadow-xs space-y-4">
+                      <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+                        <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                          <BookOpen className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                          <span>Core Concepts &amp; Key Principles (Full-Screen View)</span>
+                        </h3>
+                        <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 rounded-lg">
+                          {conceptsList.length} Concepts
                         </span>
                       </div>
-                      <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                        {cheatSheet.title}
-                      </h2>
-                      {cheatSheet.subtitle && (
-                        <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                          {cheatSheet.subtitle}
-                        </p>
-                      )}
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                        {conceptsList.map((c, idx) => (
+                          <div
+                            key={idx}
+                            className="p-4 rounded-xl bg-slate-50/70 dark:bg-slate-800/40 border border-slate-200/70 dark:border-slate-700/60 text-xs leading-relaxed space-y-1.5"
+                          >
+                            <div className="font-extrabold text-slate-900 dark:text-white flex items-center gap-2 text-sm">
+                              <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+                                {idx + 1}
+                              </span>
+                              <span>{c.title}</span>
+                            </div>
+                            <div className="text-slate-700 dark:text-slate-300 whitespace-pre-line font-medium pl-8 leading-relaxed">
+                              {c.breakdown}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   </div>
+                ) : (
+                  /* ================= COMPREHENSIVE VIEW (WITH DEFINITIONS/FORMULAS/DIAGRAMS) ================= */
+                  <div className="space-y-4 max-w-4xl mx-auto w-full">
+                    {/* Clean Title Card */}
+                    <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                            {cheatSheet.subject || workspace.subject || 'Academic Summary'}
+                          </span>
+                          <span className="text-xs text-slate-400">•</span>
+                          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                            Verified from {workspace.files?.length || 1} file(s) &amp; {workspace.notes?.length || 0} note(s)
+                          </span>
+                        </div>
+                        <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+                          {cheatSheet.title}
+                        </h2>
+                        {cheatSheet.subtitle && (
+                          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
+                            {cheatSheet.subtitle}
+                          </p>
+                        )}
+                      </div>
+                    </div>
 
-                  {/* SECTION 1: Problem-Solving Steps & Toolkit */}
-                  {(activeTab === 'all' || activeTab === 'toolkit') &&
-                    cheatSheet.problemSolvingSteps &&
-                    cheatSheet.problemSolvingSteps.length > 0 && (
+                    {/* SECTION: Problem-Solving Steps & Toolkit (if present) */}
+                    {(activeTab === 'all' || activeTab === 'toolkit') && effectiveSteps.length > 0 && (
                       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200/70 dark:border-indigo-900/40 p-4 sm:p-5 shadow-xs space-y-3">
                         <div className="flex items-center justify-between">
                           <h4 className="text-xs font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-300 flex items-center gap-2">
@@ -623,7 +816,7 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                           </span>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                          {cheatSheet.problemSolvingSteps.map((stepItem, idx) => (
+                          {effectiveSteps.map((stepItem, idx) => (
                             <div
                               key={idx}
                               className="p-3 rounded-xl bg-indigo-50/40 dark:bg-indigo-950/20 border border-indigo-100 dark:border-indigo-900/30 flex items-start gap-2.5"
@@ -650,143 +843,199 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                       </div>
                     )}
 
-                  {/* 2-COLUMN BALANCED REVISION GRID */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {/* KEY FORMULAS & EQUATIONS */}
-                    {(activeTab === 'all' || activeTab === 'toolkit') &&
-                      cheatSheet.keyFormulas?.length > 0 && (
-                        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
-                          <div className="flex items-center justify-between">
-                            <h4 className="text-xs font-black uppercase tracking-wider text-cyan-700 dark:text-cyan-400 flex items-center gap-1.5">
-                              <Calculator className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
-                              <span>Key Formulas &amp; Equations</span>
-                            </h4>
-                            <span className="text-[10px] font-bold text-slate-400 tabular-nums">
-                              {cheatSheet.keyFormulas.length} formulas
-                            </span>
+                    {/* FORMULAS & DEFINITIONS (Shown when present) */}
+                    {(hasFormulas || hasDefinitions) && (activeTab === 'all' || activeTab === 'toolkit' || activeTab === 'concepts') && (
+                      <div className={`grid ${hasFormulas && hasDefinitions ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'} gap-4`}>
+                        {/* KEY FORMULAS */}
+                        {hasFormulas && (activeTab === 'all' || activeTab === 'toolkit') && (
+                          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
+                            <div className="flex items-center justify-between">
+                              <h4 className="text-xs font-black uppercase tracking-wider text-cyan-700 dark:text-cyan-400 flex items-center gap-1.5">
+                                <Calculator className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                                <span>Key Formulas &amp; Equations</span>
+                              </h4>
+                              <span className="text-[10px] font-bold text-slate-400 tabular-nums">
+                                {keyFormulas.length} formulas
+                              </span>
+                            </div>
+                            <div className="space-y-2">
+                              {keyFormulas.map((f, idx) => (
+                                <div
+                                  key={idx}
+                                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/60 space-y-1"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                                      {f.name}
+                                    </span>
+                                  </div>
+                                  <code className="block px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono font-bold text-xs text-indigo-600 dark:text-indigo-300 break-words">
+                                    {f.formula}
+                                  </code>
+                                  {f.note && (
+                                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-tight">
+                                      {f.note}
+                                    </p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
                           </div>
-                          <div className="space-y-2">
-                            {cheatSheet.keyFormulas.map((f, idx) => (
-                              <div
-                                key={idx}
-                                className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/60 space-y-1"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                                    {f.name}
+                        )}
+
+                        {/* CORE DEFINITIONS */}
+                        {hasDefinitions && (activeTab === 'all' || activeTab === 'concepts') && (
+                          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
+                            <div className="flex items-center justify-between">
+                              <h4 className="text-xs font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                                <BookOpen className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                                <span>Core Definitions &amp; Laws</span>
+                              </h4>
+                              <span className="text-[10px] font-bold text-slate-400 tabular-nums">
+                                {coreDefinitions.length} terms
+                              </span>
+                            </div>
+                            <div className="space-y-2">
+                              {coreDefinitions.map((d, idx) => (
+                                <div
+                                  key={idx}
+                                  className="p-3 rounded-xl bg-emerald-50/30 dark:bg-emerald-950/20 border border-emerald-100 dark:border-emerald-900/30 text-xs leading-relaxed"
+                                >
+                                  <strong className="font-bold text-slate-900 dark:text-white">
+                                    {d.term}:{' '}
+                                  </strong>
+                                  <span className="text-slate-650 dark:text-slate-300">{d.definition}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* CONCEPTS SECTION (Shown first) */}
+                    {(activeTab === 'all' || activeTab === 'concepts') && conceptsList.length > 0 && (
+                      <div className="w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-black uppercase tracking-wider text-sky-700 dark:text-sky-400 flex items-center gap-1.5">
+                            <Sparkles className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                            <span>Core Concepts &amp; Principles</span>
+                          </h4>
+                          <span className="text-[10px] font-bold text-slate-400 tabular-nums">
+                            {conceptsList.length} concepts
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {conceptsList.map((c, idx) => (
+                            <div
+                              key={idx}
+                              className="p-3.5 rounded-xl bg-sky-50/30 dark:bg-sky-950/20 border border-sky-100 dark:border-sky-900/30 text-xs leading-relaxed space-y-1"
+                            >
+                              <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                                <span className="w-5 h-5 rounded-full bg-sky-100 dark:bg-sky-900/60 text-sky-700 dark:text-sky-300 font-extrabold text-[10px] flex items-center justify-center shrink-0">
+                                  {idx + 1}
+                                </span>
+                                <span>{c.title}</span>
+                              </div>
+                              <div className="text-slate-650 dark:text-slate-300 whitespace-pre-line font-medium pl-7">
+                                {c.breakdown}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* AND ONCE CONCEPTS END -> DIAGRAM COMES ON FULL SCREEN */}
+                    {(activeTab === 'all' || activeTab === 'concepts') && effectiveDiagrams.length > 0 && (
+                      <div className="w-full bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/50 p-4 sm:p-6 shadow-xs space-y-4">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-300 flex items-center gap-2">
+                            <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                            <span>Visual Diagram &amp; Mental Model (Full-Screen View)</span>
+                          </h4>
+                          <span className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 rounded-md">
+                            Process &amp; Architecture Map
+                          </span>
+                        </div>
+
+                        <div className="space-y-4">
+                          {effectiveDiagrams.map((d, dIdx) => (
+                            <div
+                              key={dIdx}
+                              className="p-4 sm:p-5 rounded-2xl bg-indigo-50/40 dark:bg-indigo-950/25 border border-indigo-100/90 dark:border-indigo-900/40 space-y-3"
+                            >
+                              <div className="flex items-center justify-between">
+                                <h5 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                                  <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white text-xs font-black flex items-center justify-center">
+                                    D{dIdx + 1}
                                   </span>
-                                </div>
-                                <code className="block px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono font-bold text-xs text-indigo-600 dark:text-indigo-300 break-words">
-                                  {f.formula}
-                                </code>
-                                {f.note && (
-                                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-tight">
-                                    {f.note}
-                                  </p>
-                                )}
+                                  <span>{d.title}</span>
+                                </h5>
                               </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
 
-                    {/* CORE DEFINITIONS */}
-                    {(activeTab === 'all' || activeTab === 'concepts') &&
-                      cheatSheet.coreDefinitions?.length > 0 && (
-                        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
-                          <div className="flex items-center justify-between">
-                            <h4 className="text-xs font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
-                              <BookOpen className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                              <span>Core Definitions &amp; Laws</span>
-                            </h4>
-                            <span className="text-[10px] font-bold text-slate-400 tabular-nums">
-                              {cheatSheet.coreDefinitions.length} terms
-                            </span>
-                          </div>
-                          <div className="space-y-2">
-                            {cheatSheet.coreDefinitions.map((d, idx) => (
-                              <div
-                                key={idx}
-                                className="p-3 rounded-xl bg-emerald-50/30 dark:bg-emerald-950/20 border border-emerald-100 dark:border-emerald-900/30 text-xs leading-relaxed"
-                              >
-                                <strong className="font-bold text-slate-900 dark:text-white">
-                                  {d.term}:{' '}
-                                </strong>
-                                <span className="text-slate-650 dark:text-slate-300">{d.definition}</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
+                              {/* Visual Flow Nodes Banner */}
+                              {d.visualFlow && d.visualFlow.length >= 2 && (
+                                <div className="w-full p-3 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900/50 overflow-x-auto">
+                                  <div className="flex items-center gap-2 min-w-max">
+                                    {d.visualFlow.map((step, sIdx) => (
+                                      <React.Fragment key={sIdx}>
+                                        <div className="px-3 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200/80 dark:border-indigo-800 text-xs font-bold text-indigo-800 dark:text-indigo-200 shadow-2xs">
+                                          <span className="text-[10px] font-black text-indigo-400 mr-1.5">#{sIdx + 1}</span>
+                                          {step}
+                                        </div>
+                                        {sIdx < d.visualFlow!.length - 1 && (
+                                          <span className="text-indigo-400 dark:text-indigo-500 font-black text-xs">➔</span>
+                                        )}
+                                      </React.Fragment>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
 
-                    {/* KEY DIAGRAMS & CONCEPTS */}
-                    {(activeTab === 'all' || activeTab === 'concepts') &&
-                      cheatSheet.keyDiagramsAndConcepts?.length > 0 && (
-                        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
-                          <div className="flex items-center justify-between">
-                            <h4 className="text-xs font-black uppercase tracking-wider text-sky-700 dark:text-sky-400 flex items-center gap-1.5">
-                              <Sparkles className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                              <span>Key Concepts &amp; Diagram Notes</span>
-                            </h4>
-                            <span className="text-[10px] font-bold text-slate-400 tabular-nums">
-                              {cheatSheet.keyDiagramsAndConcepts.length} concepts
-                            </span>
-                          </div>
-                          <div className="space-y-2">
-                            {cheatSheet.keyDiagramsAndConcepts.map((c, idx) => (
-                              <div
-                                key={idx}
-                                className="p-3 rounded-xl bg-sky-50/30 dark:bg-sky-950/20 border border-sky-100 dark:border-sky-900/30 text-xs leading-relaxed"
-                              >
-                                <div className="font-bold text-slate-900 dark:text-white mb-0.5">
-                                  {c.title}
-                                </div>
-                                <div className="text-slate-650 dark:text-slate-300 whitespace-pre-line font-medium">
-                                  {c.breakdown}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
+                              <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed font-medium">
+                                {d.breakdown}
+                              </p>
+                            </div>
+                          ))}
                         </div>
-                      )}
+                      </div>
+                    )}
 
                     {/* COMMON EXAM TRAPS & PRO TIPS */}
-                    {(activeTab === 'all' || activeTab === 'traps') &&
-                      cheatSheet.examTraps?.length > 0 && (
-                        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
-                          <div className="flex items-center justify-between">
-                            <h4 className="text-xs font-black uppercase tracking-wider text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
-                              <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-                              <span>Common Exam Traps &amp; How to Avoid</span>
-                            </h4>
-                            <span className="text-[10px] font-bold text-slate-400 tabular-nums">
-                              {cheatSheet.examTraps.length} pitfalls
-                            </span>
-                          </div>
-                          <div className="space-y-2">
-                            {cheatSheet.examTraps.map((t, idx) => (
-                              <div
-                                key={idx}
-                                className="p-3 rounded-xl bg-rose-50/30 dark:bg-rose-950/20 border border-rose-100 dark:border-rose-900/30 text-xs space-y-1"
-                              >
-                                <p className="font-bold text-rose-800 dark:text-rose-300 flex items-start gap-1.5">
-                                  <span>⚠️</span>
-                                  <span>Trap: {t.trap}</span>
-                                </p>
-                                <p className="text-slate-650 dark:text-slate-300 pl-5 leading-snug">
-                                  <strong className="text-emerald-700 dark:text-emerald-400">Fix: </strong>
-                                  {t.howToAvoid}
-                                </p>
-                              </div>
-                            ))}
-                          </div>
+                    {(activeTab === 'all' || activeTab === 'traps') && effectiveTraps.length > 0 && (
+                      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-black uppercase tracking-wider text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
+                            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                            <span>Common Exam Traps &amp; How to Avoid</span>
+                          </h4>
+                          <span className="text-[10px] font-bold text-slate-400 tabular-nums">
+                            {effectiveTraps.length} pitfalls
+                          </span>
                         </div>
-                      )}
-                  </div>
+                        <div className="space-y-2">
+                          {effectiveTraps.map((t, idx) => (
+                            <div
+                              key={idx}
+                              className="p-3 rounded-xl bg-rose-50/30 dark:bg-rose-950/20 border border-rose-100 dark:border-rose-900/30 text-xs space-y-1"
+                            >
+                              <p className="font-bold text-rose-800 dark:text-rose-300 flex items-start gap-1.5">
+                                <span>⚠️</span>
+                                <span>Trap: {t.trap}</span>
+                              </p>
+                              <p className="text-slate-650 dark:text-slate-300 pl-5 leading-snug">
+                                <strong className="text-emerald-700 dark:text-emerald-400">Fix: </strong>
+                                {t.howToAvoid}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
-                  {/* LAST-MINUTE REVISION CHECKLIST */}
-                  {(activeTab === 'all' || activeTab === 'traps') &&
-                    cheatSheet.lastMinuteChecklist?.length > 0 && (
+                    {/* LAST-MINUTE REVISION CHECKLIST */}
+                    {(activeTab === 'all' || activeTab === 'traps') && effectiveChecklist.length > 0 && (
                       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs space-y-3">
                         <div className="flex items-center justify-between">
                           <h4 className="text-xs font-black uppercase tracking-wider text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
@@ -798,7 +1047,7 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                           </span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          {cheatSheet.lastMinuteChecklist.map((item, idx) => {
+                          {effectiveChecklist.map((item, idx) => {
                             const isDone = Boolean(checkedItems[idx]);
                             return (
                               <button
@@ -827,7 +1076,8 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                         </div>
                       </div>
                     )}
-                </div>
+                  </div>
+                )
               ) : null}
             </div>
           </motion.div>
