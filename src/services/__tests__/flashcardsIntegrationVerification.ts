@@ -39,7 +39,8 @@ async function runTests() {
   deck[1] = { box: 3 as const } as any;
   assert.strictEqual(calculateWeightedMasteryPct(deck), 38, 'One Box 2 + one Box 3 out of 4 should be 38%');
 
-  // Promote cards 3 and 4 to Box 3
+  // Promote cards 1, 3, and 4 to Box 3
+  deck[0] = { box: 3 as const } as any;
   deck[2] = { box: 3 as const } as any;
   deck[3] = { box: 3 as const } as any;
   assert.strictEqual(calculateWeightedMasteryPct(deck), 100, 'All Box 3 should be 100% mastered');
@@ -82,6 +83,8 @@ async function runTests() {
       `Expected flashcards relevant to Newton's Laws, got: ${serializedNewton.slice(0, 300)}`
     );
     console.log(`✅ Verified "What is Newton's Law?" generated ${newtonData.flashcards.length} authentic cards (with coverageSummary & zero dummy data).`);
+    console.log('   Coverage Summary:', newtonData.coverageSummary);
+    console.log('   Sample Card #1:', JSON.stringify(newtonData.flashcards[0]));
 
     // 2B. Test Uploaded Materials (single uploaded file)
     const uploadRes = await fetch(`http://127.0.0.1:${port}/api/generate-flashcards`, {
