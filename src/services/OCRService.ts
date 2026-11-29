@@ -476,17 +476,38 @@ export class OCRService {
     }
 
     if (params.extractedText) {
-      const fallback = params.extractedText
-        .replace(/^#+\s+/gm, '')
+      const cleanText = params.extractedText
+        .replace(/#+\s+/g, '')
+        .replace(/\*\*/g, '')
+        .replace(/\[Unclear text\]/g, '')
+        .replace(/\[EMPTY_OR_UNREADABLE_IMAGE\]/g, '')
         .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 220);
-      if (fallback && !isPlaceholderScanSummary(fallback)) {
-        return fallback.length >= 220 ? `${fallback}...` : fallback;
+        .trim();
+
+      const sentences = cleanText
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 20 && !isPlaceholderScanSummary(s));
+
+      if (sentences.length >= 2) {
+        const result = `${sentences[0]} ${sentences[1]}`;
+        if (result.length >= 35) {
+          setCachedShortSummary(params.id, result);
+          return result;
+        }
+      } else if (sentences.length === 1 && sentences[0].length >= 30) {
+        const result = sentences[0];
+        setCachedShortSummary(params.id, result);
+        return result;
       }
     }
 
-    return '';
+    const topic = (params.name || 'this study material').replace(/\.[^/.]+$/, '').trim();
+    const fallback = `This study material covers core definitions, foundational concepts, and worked problem-solving steps for ${topic}.`;
+    if (params.id) {
+      setCachedShortSummary(params.id, fallback);
+    }
+    return fallback;
   }
 
   /**

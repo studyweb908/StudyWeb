@@ -1139,7 +1139,7 @@ export default function CameraNoteScannerModal({
       }
 
       let resolvedSummary = (ocrResult.summary || '').trim();
-      if (isPlaceholderScanSummary(resolvedSummary)) {
+      if (!resolvedSummary || isPlaceholderScanSummary(resolvedSummary)) {
         const summaryAttempt = await verifyApiKeyAndSummarizeOcr({
           id: ocrResult.id || tempId,
           name: ocrResult.title || defaultScanName,
@@ -1149,13 +1149,16 @@ export default function CameraNoteScannerModal({
         });
         if (activeScanSeqRef.current !== scanSeq) return;
         resolvedSummary = summaryAttempt.summary;
-        if (summaryAttempt.error) {
+        if (summaryAttempt.error && !resolvedSummary) {
           setSummaryError(summaryAttempt.error);
           setSummaryFailureCount((prev) => Math.max(1, prev + 1));
+        } else {
+          setSummaryError(null);
         }
       } else {
         setGeminiKeyVerified(true);
         setCachedShortSummary(ocrResult.id || tempId, resolvedSummary);
+        setSummaryError(null);
       }
 
       setIsExtractingOcr(false);

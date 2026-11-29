@@ -49,7 +49,6 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
   const [isSummarizing, setIsSummarizing] = useState<boolean>(false);
 
   const runAutoSummary = async (forceRefresh = false) => {
-    if (!isScannedNote && !isPlaceholderScanSummary(file.summary)) return;
     const cached = !forceRefresh ? getCachedShortSummary(file.id) : null;
     if (cached) {
       setAutoSummary(cached);
@@ -58,13 +57,17 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
 
     setIsSummarizing(true);
     try {
+      let bodyText = file.transcription || file.contentText || '';
+      if (!bodyText && file.summary && !isPlaceholderScanSummary(file.summary)) {
+        bodyText = file.summary;
+      }
       const generated = await OCRService.generateShortSummaryForScannedNote({
         id: forceRefresh ? undefined : file.id,
         name: getNotebookLMDisplayTitle(file),
         fileBase64: file.fileBase64,
         fileMimeType: file.fileMimeType,
         imageUrl: file.url,
-        extractedText: file.transcription || file.contentText || ''
+        extractedText: bodyText
       });
       if (generated) {
         setCachedShortSummary(file.id, generated);
@@ -89,7 +92,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
       setAutoSummary('');
     }
 
-    if (isScannedNote && (!hasCleanSummary || isPlaceholderScanSummary(file.summary))) {
+    if (!hasCleanSummary || isPlaceholderScanSummary(file.summary)) {
       runAutoSummary(false);
     }
   }, [file.id]);
@@ -193,7 +196,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
                 <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
                 <span>Short Summary</span>
               </div>
-              {isScannedNote && !isSummarizing && (
+              {!isSummarizing && (
                 <button
                   type="button"
                   onClick={() => runAutoSummary(true)}

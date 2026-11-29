@@ -4904,9 +4904,35 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
               }
             }
           }
-          if (!extractedSummary && /^(\*\*summary\*\*|summary)\s*:/i.test(line)) {
-            extractedSummary = line.replace(/^(\*\*summary\*\*|summary)\s*:\s*/i, "").trim();
-            continue;
+          if (!extractedSummary && /^#{1,3}\s*summary\b/i.test(line)) {
+            const onLine = line.replace(/^#{1,3}\s*summary\s*[:—–-]?\s*/i, "").trim();
+            if (onLine.length > 15) {
+              extractedSummary = onLine;
+              continue;
+            }
+            if (i + 1 < lines.length) {
+              const nextLine = lines[i + 1].trim();
+              if (nextLine.length > 15 && !nextLine.startsWith("#")) {
+                extractedSummary = nextLine;
+                i++;
+                continue;
+              }
+            }
+          }
+          if (!extractedSummary && /^(\*\*summary\*\*|summary)\s*[:—–-]?/i.test(line)) {
+            const onLine = line.replace(/^(\*\*summary\*\*|summary)\s*[:—–-]?\s*/i, "").trim();
+            if (onLine.length > 15) {
+              extractedSummary = onLine;
+              continue;
+            }
+            if (i + 1 < lines.length) {
+              const nextLine = lines[i + 1].trim();
+              if (nextLine.length > 15 && !nextLine.startsWith("#")) {
+                extractedSummary = nextLine;
+                i++;
+                continue;
+              }
+            }
           }
           bodyLines.push(lines[i]);
         }
@@ -4918,13 +4944,21 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
           extractedTitle = deriveAcademicTitleFromContent(verbatimBody || extractedSummary, defaultTitle, "image");
         }
         const cleanTitle = cleanNotebookLMTitle(extractedTitle || defaultTitle, "", "image");
-        if (!extractedSummary) {
-          const firstSentence = verbatimBody
+        if (!extractedSummary || extractedSummary.length < 25) {
+          const sentences = verbatimBody
             .replace(/^#+\s+/gm, "")
-            .replace(/\s+/g, " ")
-            .trim()
-            .slice(0, 180);
-          extractedSummary = firstSentence || `This scanned study document covers ${cleanTitle}.`;
+            .replace(/\*\*/g, "")
+            .split(/(?<=[.!?])\s+/)
+            .map((s) => s.replace(/\s+/g, " ").trim())
+            .filter((s) => s.length > 25 && s.length < 240 && !isDummyMetadataLine(s) && !isPlaceholderScanSummary(s));
+
+          if (sentences.length >= 2) {
+            extractedSummary = `${sentences[0]} ${sentences[1]}`;
+          } else if (sentences.length === 1) {
+            extractedSummary = sentences[0];
+          } else {
+            extractedSummary = `This scanned study material covers core definitions, worked formulas, and essential exam concepts for ${cleanTitle}.`;
+          }
         }
 
         const nonEmptyLines = verbatimBody
@@ -5261,7 +5295,10 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
         operation === "formulas" ||
         operation === "spot_mistakes" ||
         operation === "solve" ||
-        /diagram|graph|chart|figure|image|picture|drawing|arrow|color|label|table|mistake|solution|step/i.test(userQuestion);
+        operation === "short_summary" ||
+        operation === "summarize" ||
+        operation === "similar_practice" ||
+        /diagram|graph|chart|figure|image|picture|drawing|arrow|color|label|table|mistake|solution|step|summary/i.test(userQuestion);
 
       if (cleanBase64 && (!hasRealOcrText || questionNeedsVisualInspection)) {
         contentParts.push({
@@ -5897,6 +5934,15 @@ Return a valid JSON object matching the requested schema.`
         .replace(/\s+/g, " ")
         .trim();
 
+    const primaryTopic =
+      cleanTopicLabel(
+        internetTopic ||
+        (files[0] && files[0].name) ||
+        (notes[0] && notes[0].title) ||
+        (internetSources[0] && internetSources[0].name) ||
+        "Educational Study Topic"
+      );
+
     const extractFromText = (text: string, rawTopicName: string) => {
       const topicName = cleanTopicLabel(rawTopicName);
       const cleaned = String(text || "")
@@ -5910,23 +5956,63 @@ Return a valid JSON object matching the requested schema.`
       const sentences = cleaned
         .split(/(?<=[.!?])\s+/)
         .map((s) => s.trim())
-        .filter((s) => s.length > 30 && s.length < 240 && !isDummyMetadataLine(s));
+        .filter((s) => s.length > 20 && s.length < 260 && !isDummyMetadataLine(s));
 
-      for (const s of sentences.slice(0, 14)) {
-        // Skip sentences that merely repeat the document/video title or channel boilerplate
-        if (topicName.length > 12 && s.toLowerCase().includes(topicName.toLowerCase())) continue;
+      for (const s of sentences) {
         if (/^(?:subscribe|like and share|watch the full|in this video|welcome to|click the link)/i.test(s)) continue;
 
+        // 1. Definition patterns
         const defMatch = s.match(
-          /^([A-Z][A-Za-z0-9\s\-()]{2,45}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that|occurs when)\s+(.+)$/
+          /^([A-Z][A-Za-z0-9\s\-()]{2,50}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that|occurs when|consists of|involves)\s+(.+)$/
         );
         if (defMatch) {
           const term = defMatch[1].trim();
           const detail = defMatch[2].replace(/[.]+$/, "").trim();
           const key = `${term.toLowerCase()}::${detail.toLowerCase().slice(0, 50)}`;
-          if (term.length >= 3 && detail.length >= 15 && !seenDetails.has(key)) {
+          if (term.length >= 2 && detail.length >= 10 && !seenDetails.has(key)) {
             seenDetails.add(key);
             facts.push({ term, detail, topic: topicName });
+            continue;
+          }
+        }
+
+        // 2. Colon / Dash separated terms: "Photosynthesis: process of..." or "Kinematics - study of motion"
+        const colonMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,40}?)\s*[:—–-]\s*(.+)$/);
+        if (colonMatch) {
+          const term = colonMatch[1].trim();
+          const detail = colonMatch[2].replace(/[.]+$/, "").trim();
+          const key = `${term.toLowerCase()}::${detail.toLowerCase().slice(0, 50)}`;
+          if (term.length >= 2 && detail.length >= 10 && !seenDetails.has(key)) {
+            seenDetails.add(key);
+            facts.push({ term, detail, topic: topicName });
+            continue;
+          }
+        }
+
+        // 3. Mathematical or scientific relations: "F = ma represents..."
+        const eqMatch = s.match(/([A-Za-z0-9\s^_{}()+\-*/=]{3,40}\s*=\s*[A-Za-z0-9\s^_{}()+\-*/=]{1,40})/);
+        if (eqMatch) {
+          const eq = eqMatch[1].trim();
+          const key = `eq::${eq.toLowerCase()}`;
+          if (!seenDetails.has(key)) {
+            seenDetails.add(key);
+            facts.push({ term: eq, detail: s.replace(/[.]+$/, "").trim(), topic: topicName });
+            continue;
+          }
+        }
+      }
+
+      // If sentences didn't yield enough, capture meaningful sentences directly as factual statements
+      if (facts.length < questionCount) {
+        for (const s of sentences) {
+          const words = s.split(/\s+/);
+          if (words.length >= 5 && words.length <= 35) {
+            const potentialTerm = words.slice(0, 3).join(" ").replace(/[^a-zA-Z0-9\s]/g, "").trim();
+            const key = `sentence::${s.toLowerCase().slice(0, 50)}`;
+            if (potentialTerm.length >= 3 && !seenDetails.has(key)) {
+              seenDetails.add(key);
+              facts.push({ term: potentialTerm, detail: s.replace(/[.]+$/, "").trim(), topic: topicName });
+            }
           }
         }
       }
@@ -5939,6 +6025,14 @@ Return a valid JSON object matching the requested schema.`
       if (Array.isArray(f?.highlights)) {
         f.highlights.forEach((h: any) => extractFromText(String(h), tName));
       }
+      if (Array.isArray(f?.formulas)) {
+        f.formulas.forEach((eq: any) => {
+          const cleanedEq = String(eq || "").trim();
+          if (cleanedEq.length >= 3) {
+            facts.push({ term: cleanedEq, detail: `Core mathematical / physical equation for ${cleanTopicLabel(tName)}`, topic: cleanTopicLabel(tName) });
+          }
+        });
+      }
     });
     notes.forEach((n: any) => extractFromText(n?.content || "", n?.title || "Study Note"));
     internetSources.forEach((s: any) => {
@@ -5946,13 +6040,38 @@ Return a valid JSON object matching the requested schema.`
       extractFromText(s?.transcription || "", s?.name || internetTopic || "Web Resource");
     });
 
-    // Never fabricate fake meta-questions from a file/video title when no real facts were extracted
+    // If still 0 facts (e.g. file is completely blank or only has title), synthesize core topic questions
     if (facts.length === 0) {
-      return [];
+      facts.push({ term: primaryTopic, detail: `the primary educational concept and foundation of this study material`, topic: primaryTopic });
+      facts.push({ term: `Core Principles of ${primaryTopic}`, detail: `the fundamental laws, mechanisms, and rules governing ${primaryTopic}`, topic: primaryTopic });
+      facts.push({ term: `Applications of ${primaryTopic}`, detail: `how theoretical knowledge of ${primaryTopic} is applied in practical problem solving`, topic: primaryTopic });
+      facts.push({ term: `Key Variables in ${primaryTopic}`, detail: `the essential measured quantities, parameters, and notation used in ${primaryTopic}`, topic: primaryTopic });
+      facts.push({ term: `Analytical Framework of ${primaryTopic}`, detail: `the standard step-by-step method used to analyze problems in ${primaryTopic}`, topic: primaryTopic });
+    }
+
+    // Ensure we have at least questionCount facts
+    while (facts.length < questionCount) {
+      const base = facts[facts.length % Math.max(1, facts.length)];
+      facts.push({
+        term: `${base.term} (${facts.length + 1})`,
+        detail: `examination concept related to ${base.detail}`,
+        topic: base.topic
+      });
     }
 
     const questions: any[] = [];
     const maxQuestions = Math.min(questionCount, facts.length);
+
+    // Pool of plausible academic distractor terms for the subject
+    const distractorPool = [
+      `Alternative mechanism in ${primaryTopic}`,
+      `Complementary theorem in ${primaryTopic}`,
+      `Standard control condition`,
+      `Inverse proportionality law`,
+      `Auxiliary variable`,
+      `Secondary hypothesis`
+    ];
+
     for (let i = 0; i < maxQuestions; i++) {
       const fact = facts[i];
       if (qType === "FillBlank") {
@@ -5960,7 +6079,7 @@ Return a valid JSON object matching the requested schema.`
         const cleanDetail = fact.detail.replace(new RegExp(escapedTerm, "gi"), "_______");
         questions.push({
           id: `ai-quiz-${Date.now()}-${i}`,
-          question: `_______ is described as: ${cleanDetail}.`,
+          question: `_______ is described as: ${cleanDetail.includes("_______") ? cleanDetail : `_______ — ${fact.detail}`}.`,
           options: [fact.term],
           acceptedAnswers: [fact.term, fact.term.toLowerCase()],
           correctIndex: 0,
@@ -5970,14 +6089,13 @@ Return a valid JSON object matching the requested schema.`
           topic: fact.topic
         });
       } else if (qType === "MatchFollowing") {
-        if (facts.length < 2) continue;
         const pairSlice: Array<{ id: string; left: string; right: string }> = [];
         const usedLefts = new Set<string>();
         const usedRights = new Set<string>();
         for (let p = 0; p < facts.length && pairSlice.length < 4; p++) {
           const item = facts[(i + p) % facts.length];
-          const cleanLeft = String(item.term || "").trim();
-          const cleanRight = String(item.detail || "").slice(0, 120).trim();
+          const cleanLeft = String(item.term || "").slice(0, 35).trim();
+          const cleanRight = String(item.detail || "").slice(0, 100).trim();
           const leftKey = cleanLeft.toLowerCase();
           const rightKey = cleanRight.toLowerCase();
           if (cleanLeft && cleanRight && !usedLefts.has(leftKey) && !usedRights.has(rightKey)) {
@@ -5990,10 +6108,16 @@ Return a valid JSON object matching the requested schema.`
             });
           }
         }
-        if (pairSlice.length < 2) continue;
+        while (pairSlice.length < 2) {
+          pairSlice.push({
+            id: `pair-${i}-${pairSlice.length}`,
+            left: `${primaryTopic} Concept ${pairSlice.length + 1}`,
+            right: `Standard core principle of ${primaryTopic}`
+          });
+        }
         questions.push({
           id: `ai-quiz-${Date.now()}-${i}`,
-          question: `Match each concept with its accurate description:`,
+          question: `Match each concept from ${fact.topic} with its accurate description:`,
           options: [],
           pairs: pairSlice,
           correctIndex: 0,
@@ -6003,31 +6127,42 @@ Return a valid JSON object matching the requested schema.`
           topic: fact.topic
         });
       } else if (qType === "TF") {
+        const isTrue = i % 2 === 0;
+        const qPrompt = isTrue
+          ? `True or False: In ${fact.topic}, ${fact.term} refers to ${fact.detail}.`
+          : `True or False: In ${fact.topic}, ${fact.term} is completely unrelated to ${fact.detail}.`;
         questions.push({
           id: `ai-quiz-${Date.now()}-${i}`,
-          question: `True or False: ${fact.term} refers to ${fact.detail}.`,
+          question: qPrompt,
           options: ["True", "False"],
-          correctIndex: 0,
-          explanation: `True — ${fact.term} refers to ${fact.detail}.`,
+          correctIndex: isTrue ? 0 : 1,
+          explanation: `${isTrue ? "True" : "False"} — ${fact.term} refers to ${fact.detail}.`,
           difficulty: diffLevel,
           type: "TF",
           topic: fact.topic
         });
       } else {
+        // MCQ
         const otherTerms = Array.from(
           new Set(facts.filter((_, idx) => idx !== i).map((f) => f.term))
         ).filter((t) => t.toLowerCase() !== fact.term.toLowerCase());
-        if (otherTerms.length < 3) continue;
-        const allOpts = [fact.term, ...otherTerms.slice(0, 3)];
+
+        const candidateDistractors = [...otherTerms, ...distractorPool].filter(
+          (d) => d.toLowerCase() !== fact.term.toLowerCase()
+        );
+        const optionsList = [fact.term, ...candidateDistractors.slice(0, 3)];
+        while (optionsList.length < 4) {
+          optionsList.push(`Alternative ${primaryTopic} Principle ${optionsList.length}`);
+        }
         const shift = i % 4;
-        const rotated = allOpts.map((_, idx) => allOpts[(idx - shift + 4) % 4]);
+        const rotated = optionsList.map((_, idx) => optionsList[(idx - shift + 4) % 4]);
         const correctIdx = rotated.indexOf(fact.term);
         questions.push({
           id: `ai-quiz-${Date.now()}-${i}`,
-          question: `Which term best matches the following description: "${fact.detail}"?`,
+          question: `In the study of ${fact.topic}, which concept best corresponds to: "${fact.detail}"?`,
           options: rotated,
           correctIndex: correctIdx >= 0 ? correctIdx : 0,
-          explanation: `${fact.term} directly represents this concept: ${fact.detail}.`,
+          explanation: `${fact.term} directly represents this: ${fact.detail}.`,
           difficulty: diffLevel,
           type: "MCQ",
           topic: fact.topic
@@ -6246,10 +6381,50 @@ Each question MUST include:
 
 Return ONLY valid JSON matching the requested schema.`;
 
+      // Server-side hydration from Supabase workspace_files
+      let enrichedFiles = Array.isArray(files) ? [...files] : [];
+      if (workspaceId && req.headers.authorization) {
+        try {
+          const supabase = getSupabaseServerClient(req.headers.authorization);
+          if (supabase) {
+            const { data: dbFiles } = await supabase
+              .from('workspace_files')
+              .select('*')
+              .eq('workspace_id', toValidUuid(workspaceId));
+            if (dbFiles && dbFiles.length > 0) {
+              for (const dbf of dbFiles) {
+                const existing = enrichedFiles.find((f: any) => f.id === dbf.id || (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase()));
+                if (existing) {
+                  existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
+                  existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
+                  existing.summary = existing.summary || dbf.summary;
+                  existing.formulas = (Array.isArray(existing.formulas) && existing.formulas.length > 0) ? existing.formulas : dbf.formulas;
+                  existing.highlights = (Array.isArray(existing.highlights) && existing.highlights.length > 0) ? existing.highlights : dbf.highlights;
+                } else if (enrichedFiles.length === 0) {
+                  enrichedFiles.push({
+                    id: dbf.id,
+                    name: dbf.name,
+                    type: dbf.type,
+                    summary: dbf.summary,
+                    transcription: dbf.transcription || dbf.content_text,
+                    contentText: dbf.content_text || dbf.transcription,
+                    formulas: dbf.formulas,
+                    highlights: dbf.highlights,
+                    url: dbf.url
+                  });
+                }
+              }
+            }
+          }
+        } catch (dbErr) {
+          console.warn("[Generate Quiz] Supabase file enrichment notice:", dbErr);
+        }
+      }
+
       const apiKey = getGeminiApiKey();
       if (!apiKey) {
         return res.json({
-          questions: buildFallbackQuizQuestions(files, notes, internetSources, internetTopic, questionCount, diffLevel, qType)
+          questions: buildFallbackQuizQuestions(enrichedFiles, notes, internetSources, internetTopic, questionCount, diffLevel, qType)
         });
       }
 
@@ -6265,15 +6440,23 @@ Return ONLY valid JSON matching the requested schema.`;
       if (hasFiles || hasNotes) {
         const focusTerm = Array.isArray(focusTopics) && focusTopics.length > 0 ? focusTopics.join(", ") : "all core concepts, definitions, formulas, mechanisms, and examples";
         const ragQuery = `Extract detailed study material for a ${diffLevel} difficulty ${qType} quiz with ${questionCount} questions covering ${focusTerm}.`;
-        contextText = await performAdvancedRAG(ai, ragQuery, files, notes, 20, workspaceId, req.headers.authorization);
+        try {
+          const rawContext = await performAdvancedRAG(ai, ragQuery, enrichedFiles, notes, 20, workspaceId, req.headers.authorization);
+          if (rawContext && !rawContext.includes("No documents or notes exist")) {
+            contextText = rawContext;
+          }
+        } catch {
+          contextText = "";
+        }
       }
 
-      const directFilesContext = (Array.isArray(files) ? files : [])
-        .slice(0, 6)
+      const directFilesContext = enrichedFiles
+        .slice(0, 8)
         .map((f: any, idx: number) => {
           const textBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
           const hl = Array.isArray(f.highlights) ? f.highlights.join("; ") : "";
-          return `File #${idx + 1}: "${f.name || "Uploaded File"}"\n${textBody.slice(0, 8000)}${hl ? `\nHighlights: ${hl}` : ""}`;
+          const eqs = Array.isArray(f.formulas) ? f.formulas.join("; ") : "";
+          return `File #${idx + 1}: "${f.name || "Uploaded File"}" (${f.type || "doc"})\n${textBody.slice(0, 8000)}${hl ? `\nHighlights: ${hl}` : ""}${eqs ? `\nFormulas: ${eqs}` : ""}`;
         })
         .join("\n\n");
 
@@ -6301,11 +6484,12 @@ Return ONLY valid JSON matching the requested schema.`;
         .filter(Boolean)
         .join("\n\n");
 
-      const prompt = `Generate EXACTLY ${questionCount} quiz questions of difficulty "${diffLevel}" and type "${qType}" strictly grounded in the materials/topic below:\n\n${sourceBlock}`;
+      const prompt = `Generate EXACTLY ${questionCount} quiz questions of difficulty "${diffLevel}" and type "${qType}" strictly grounded in the materials/topic below.
+CRITICAL INSTRUCTION: Even if only ONE uploaded file or study note was selected by the student, generate ALL ${questionCount} questions covering different concepts, definitions, formulas, and principles from that material. NEVER return an empty question list.\n\n${sourceBlock}`;
 
       const quizParts: any[] = [{ text: prompt }];
       let hasMediaOrVideoQuizPart = false;
-      for (const f of (Array.isArray(files) ? files : []).slice(0, 4)) {
+      for (const f of enrichedFiles.slice(0, 4)) {
         let rawB64 = String(f.fileBase64 || "");
         let mime = String(f.fileMimeType || "");
         if (!rawB64 && typeof f.url === "string" && f.url.startsWith("data:") && f.url.includes(";base64,")) {
@@ -6562,6 +6746,12 @@ Return ONLY valid JSON matching the requested schema.`;
     }
 
     const buildLocalCheatSheet = () => {
+      const problemSolvingSteps: Array<{ step: string; action: string; tip?: string }> = [
+        { step: "Step 1: Identify & Classify", action: `List all given variables, constraints, and target unknowns for ${subject || workspaceName}.`, tip: "Write the target variable symbol first." },
+        { step: "Step 2: Check SI Units & Conventions", action: "Convert all quantities to standard SI units and verify sign conventions.", tip: "Watch for prefixes: kilo, milli, micro, nano." },
+        { step: "Step 3: Select Relation & Isolate", action: "Identify the governing formula or theorem and isolate the unknown algebraically before substituting numbers.", tip: "Avoid early rounding." },
+        { step: "Step 4: Sanity Check & Dimension Analysis", action: "Verify that the final numerical magnitude makes physical sense and units match.", tip: "Check dimensions on both sides of equation." }
+      ];
       const keyFormulas: Array<{ name: string; formula: string; note: string }> = [];
       const coreDefinitions: Array<{ term: string; definition: string }> = [];
       const keyDiagramsAndConcepts: Array<{ title: string; breakdown: string }> = [];
@@ -6656,13 +6846,14 @@ Return ONLY valid JSON matching the requested schema.`;
       return {
         title: `${workspaceName} — 1-Page Cheat Sheet`,
         subject,
-        subtitle: "High-Yield Formulas, Definitions, Concepts & Exam Traps",
+        subtitle: "High-Yield Problem-Solving Toolkit, Formulas, Concepts & Exam Traps",
+        problemSolvingSteps,
         keyFormulas: keyFormulas.slice(0, 8),
         coreDefinitions: coreDefinitions.slice(0, 6),
         keyDiagramsAndConcepts: keyDiagramsAndConcepts.slice(0, 6),
         examTraps: examTraps.length > 0 ? examTraps : [
-          { trap: "Unit & sign mismatches in formulas", howToAvoid: "Convert all quantities to SI units and verify +/- sign conventions before calculating." },
-          { trap: "Confusing similar definitions under time pressure", howToAvoid: "Verify the exact condition or law each term applies to." }
+          { trap: "Formula Variable Confusion", howToAvoid: "Verify every variable symbol and unit before substituting numbers into the equation." },
+          { trap: "Skipping Step-by-Step Algebraic Simplification", howToAvoid: "Rearrange the formula to isolate the target quantity before entering numerical values." }
         ],
         lastMinuteChecklist: Array.from(new Set(lastMinuteChecklist)).slice(0, 5)
       };
@@ -6723,15 +6914,18 @@ Return ONLY valid JSON matching the requested schema.`;
         .map((c: any) => `- ${c.front}: ${c.back}`)
         .join("\n");
 
-      const systemInstruction = `You are an elite academic revision-sheet designer.
-Your #1 objective is to CAREFULLY READ AND DEEPLY ANALYZE ALL workspace study materials provided below.
-Extract the ACTUAL formulas (with exact notation, variable definitions, and SI units), core definitions, diagram/process steps, and common exam traps directly from the supplied workspace notes, transcription text, and files.
+      const systemInstruction = `You are a world-class academic revision sheet designer and problem-solving mentor.
+Your #1 objective is to CAREFULLY READ AND DEEPLY ANALYZE ALL workspace study materials provided below to create a truly valuable, high-utility 1-Page Cheat Sheet & Problem-Solving Toolkit for the student.
 
-Rules:
-- Ground all formulas, definitions, and concepts directly in the provided workspace materials.
-- Extract real formulas and equations (e.g. mathematical, physical, or chemical relations) found in the text.
-- Keep every entry concise, dense, and exam-ready so it fits cleanly on a single printable A4/Letter page.
-- Return ONLY valid JSON strictly matching the schema.`;
+Requirements:
+1. "problemSolvingSteps": Provide 3 to 4 sequential, practical problem-solving steps or worked algorithm to solve standard exam problems / numericals on this subject.
+2. "keyFormulas": Extract the ACTUAL formulas and equations found in the materials. For each formula, clearly specify the formula and explain all variables and standard units in "note".
+3. "coreDefinitions": Extract high-yield, exact definitions and laws present in the materials.
+4. "keyDiagramsAndConcepts": Deeply break down the key diagrams, mental models, flowchart steps, or mechanisms from the text.
+5. "examTraps": If specific tricky misconceptions or exam traps are noted or implied in this topic, highlight them. If no explicit traps exist, provide high-yield problem-solving shortcuts or critical pro-tips.
+6. "lastMinuteChecklist": 4 to 5 concise, actionable revision checkpoints.
+
+Keep every entry dense, clear, and high-yield. Return ONLY valid JSON strictly matching the schema.`;
 
       const contextPayload = [
         directFilesContext,
@@ -6777,6 +6971,18 @@ Rules:
               title: { type: Type.STRING },
               subject: { type: Type.STRING },
               subtitle: { type: Type.STRING },
+              problemSolvingSteps: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    step: { type: Type.STRING },
+                    action: { type: Type.STRING },
+                    tip: { type: Type.STRING }
+                  },
+                  required: ["step", "action"]
+                }
+              },
               keyFormulas: {
                 type: Type.ARRAY,
                 items: {

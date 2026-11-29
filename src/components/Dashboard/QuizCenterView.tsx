@@ -594,11 +594,11 @@ export default function QuizCenterView({
       setStatusNotice('Select at least one uploaded file or note to analyze.');
       return null;
     }
-    if (mode === 'internet' && internetList.length === 0) {
+    if (mode === 'internet' && internetList.length < 2) {
       setStatusNotice(
-        webSources.length > 0
-          ? 'Please select at least 1 web source from the list to analyze.'
-          : 'Search for a topic and select at least 1 web source to analyze.'
+        webSources.length >= 2
+          ? 'Please select at least 2 internet sources from the list to analyze (minimum 2 required).'
+          : 'Search for a topic and select at least 2 internet sources to analyze.'
       );
       return null;
     }
@@ -735,11 +735,11 @@ export default function QuizCenterView({
       setStatusNotice('Select at least one uploaded file or note before generating a quiz.');
       return;
     }
-    if (mode === 'internet' && internetList.length === 0) {
+    if (mode === 'internet' && internetList.length < 2) {
       setStatusNotice(
-        webSources.length > 0
-          ? 'Please select at least 1 web source before generating a quiz.'
-          : 'Search for a topic and select at least 1 web source before generating a quiz.'
+        webSources.length >= 2
+          ? 'Please select at least 2 internet sources before generating a quiz (minimum 2 required).'
+          : 'Search for a topic and select at least 2 internet sources before generating a quiz.'
       );
       return;
     }
@@ -1316,7 +1316,7 @@ export default function QuizCenterView({
                     </div>
                     <button
                       type="button"
-                      disabled={isAnalyzing || selectedWebSourceIds.length === 0}
+                      disabled={isAnalyzing || selectedWebSourceIds.length < 2}
                       onClick={() => runMaterialAnalysis()}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-[#5145F5] dark:text-indigo-300 font-bold hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
@@ -1328,9 +1328,11 @@ export default function QuizCenterView({
                       <span>{isAnalyzing ? 'Analyzing...' : 'Analyze Selected Sources'}</span>
                     </button>
                   </div>
-                  {selectedWebSourceIds.length === 0 && (
+                  {selectedWebSourceIds.length < 2 && (
                     <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
-                      Select at least 1 web source below to analyze and generate a quiz.
+                      {selectedWebSourceIds.length === 0
+                        ? 'Select at least 2 web sources below to analyze and generate questions (minimum 2 required).'
+                        : 'Select at least 1 more web source (minimum 2 required for internet resources).'}
                     </p>
                   )}
 
@@ -1589,7 +1591,7 @@ export default function QuizCenterView({
               isGenerating ||
               (sourceMode === 'uploaded'
                 ? selectedUploadedCount === 0
-                : selectedWebSourceIds.length === 0)
+                : selectedWebSourceIds.length < 2)
             }
             onClick={() => handleGenerateQuiz()}
             className="w-full py-3.5 px-4 rounded-xl bg-[#5145F5] hover:bg-indigo-700 text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed min-h-[48px]"
