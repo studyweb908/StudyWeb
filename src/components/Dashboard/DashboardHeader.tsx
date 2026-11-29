@@ -23,20 +23,21 @@ import {
   Calendar,
   Check,
   AlertCircle,
-  Share2
+  Share2,
+  Zap
 } from 'lucide-react';
 import { useThemeMode } from '../../hooks/useThemeMode';
 import { readSyncProfileSnapshot, fetchAndReconcileSupabaseProfile } from '../../utils/profileStorage';
 import { ProductTourService } from '../../services/ProductTourService';
 import { StudyTrackerService, getLocalDateString, getPreviousDateString } from '../../services/StudyTrackerService';
 import { triggerNativeDeviceShare } from './ShareContentModal';
+import { useXpStats } from '../../utils/xpStorage';
 
 const tabLabels: Record<string, string> = {
   'dashboard': 'Home',
   'workspaces': 'Study Workspaces',
   'ai-tutor': 'Your AI Tutor',
   'pdf-chat': 'PDF Chat',
-  'study-session': 'Study Session',
   'study-planner': 'Study Planner',
   'subjects': 'Subjects',
   'notes': 'Your AI Study Notes',
@@ -63,6 +64,7 @@ export default function DashboardHeader({ onMenuToggle, activeTab, setActiveTab,
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [isMobileSearchExpanded, setIsMobileSearchExpanded] = useState(false);
   const { themeMode, toggleTheme } = useThemeMode();
+  const xpStats = useXpStats();
   const [profilePic, setProfilePic] = useState<string | null>(() => readSyncProfileSnapshot().avatarUrl);
 
   useEffect(() => {
@@ -372,7 +374,7 @@ export default function DashboardHeader({ onMenuToggle, activeTab, setActiveTab,
       detail: { duration: sessionDuration, goal: sessionGoal.trim() }
     }));
 
-    setActiveTab('study-session');
+    setActiveTab('flashcards');
     setSessionGoal('');
     setModalType(null);
   };
@@ -531,6 +533,23 @@ export default function DashboardHeader({ onMenuToggle, activeTab, setActiveTab,
             </span>
             <span className="hidden xl:inline text-[10px] font-bold uppercase tracking-wider opacity-80">
               {streakStats.currentStreak === 1 ? 'Day' : 'Days'}
+            </span>
+          </button>
+
+          {/* Live XP Badge */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('flashcards')}
+            className="flex items-center justify-center gap-1 h-8 sm:h-9 px-2 sm:px-2.5 rounded-xl border border-emerald-200/80 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/60 transition-all cursor-pointer whitespace-nowrap shrink-0"
+            aria-label="Total Study XP"
+            title={`Level ${xpStats.level} · ${xpStats.totalXp} Total XP (+${xpStats.todayXp} today)`}
+          >
+            <Zap className="w-3.5 h-3.5 text-amber-500 fill-amber-500 shrink-0" />
+            <span className="text-xs font-mono font-extrabold tabular-nums tracking-tight">
+              {xpStats.totalXp}
+            </span>
+            <span className="hidden sm:inline text-[10px] font-bold uppercase tracking-wider opacity-80">
+              XP
             </span>
           </button>
 

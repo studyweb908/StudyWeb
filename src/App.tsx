@@ -52,7 +52,6 @@ const FinalCTA = lazyWithRetry(() => import('./components/FinalCTA'));
 const LegalModals = lazyWithRetry(() => import('./components/LegalModals'));
 const ResetPasswordModal = lazyWithRetry(() => import('./components/ResetPasswordModal'));
 const PDFWorkspaceView = lazyWithRetry(() => import('./components/Dashboard/PDFWorkspaceView'));
-const StudySessionView = lazyWithRetry(() => import('./components/Dashboard/StudySessionView'));
 const QuickNoteModal = lazyWithRetry(() => import('./components/Dashboard/QuickNoteModal'));
 import OnboardingModal, { isOnboardingDataComplete } from './components/OnboardingModal';
 const WelcomeBackModal = lazyWithRetry(() => import('./components/Dashboard/WelcomeBackModal'));
@@ -96,6 +95,7 @@ import WorkspaceSelector from './components/Dashboard/WorkspaceSelector';
 import WorkspaceContainer from './components/Dashboard/WorkspaceContainer';
 import WorkspaceChat from './components/Dashboard/WorkspaceChat';
 import QuizCenterView from './components/Dashboard/QuizCenterView';
+import FlashcardStudySession from './components/Dashboard/FlashcardStudySession';
 import CameraNoteScannerModal from './components/Dashboard/CameraNoteScannerModal';
 import ToastContainer from './components/ToastContainer';
 import { PendingQuizIntent, hydrateQuizHistoryFromCloud } from './utils/quizHistoryStorage';
@@ -178,6 +178,7 @@ export default function App() {
   const [isLoadingWorkspaces, setIsLoadingWorkspaces] = useState<boolean>(true);
   const [hasVisitedAITutor, setHasVisitedAITutor] = useState<boolean>(() => activeTab === 'ai-tutor');
   const [hasVisitedQuizzes, setHasVisitedQuizzes] = useState<boolean>(() => activeTab === 'quiz-center');
+  const [hasVisitedFlashcards, setHasVisitedFlashcards] = useState<boolean>(() => activeTab === 'flashcards');
   const [pendingQuizIntent, setPendingQuizIntent] = useState<PendingQuizIntent | null>(null);
 
   useEffect(() => {
@@ -185,6 +186,8 @@ export default function App() {
       setHasVisitedAITutor(true);
     } else if (activeTab === 'quiz-center') {
       setHasVisitedQuizzes(true);
+    } else if (activeTab === 'flashcards') {
+      setHasVisitedFlashcards(true);
     }
   }, [activeTab]);
 
@@ -744,7 +747,7 @@ export default function App() {
   // Helper to render active workspace tabs
   const renderDashboardContent = () => {
     const isAITutorTab = activeTab === 'ai-tutor';
-    const isOtherWorkspaceTab = ['workspaces', 'notes', 'flashcards'].includes(activeTab);
+    const isOtherWorkspaceTab = ['workspaces', 'notes'].includes(activeTab);
     const fallbackGeneralWorkspace: Workspace = {
       id: 'general-study',
       name: 'General Study',
@@ -875,8 +878,7 @@ export default function App() {
               <ProfileSettingsHub />
             </motion.div>
           )}
-          {(activeTab === 'study-session' ||
-            activeTab === 'study-planner' ||
+          {(activeTab === 'study-planner' ||
             activeTab === 'subjects' ||
             activeTab === 'resources' ||
             activeTab === 'analytics' ||
@@ -892,14 +894,6 @@ export default function App() {
               className="w-full min-w-0"
             >
               <Suspense fallback={null}>
-                {activeTab === 'study-session' && (
-                  <StudySessionView 
-                    workspaces={workspaces}
-                    activeWorkspace={activeWorkspace}
-                    onSelectWorkspace={handleSelectWorkspace}
-                    onUpdateWorkspace={handleUpdateWorkspace}
-                  />
-                )}
                 {activeTab === 'study-planner' && <StudyPlannerView />}
                 {activeTab === 'subjects' && <SubjectsView />}
                 {activeTab === 'resources' && <ResourcesView workspaces={workspaces} isLoading={isLoadingWorkspaces} />}
@@ -931,6 +925,22 @@ export default function App() {
               onUpdateWorkspace={handleUpdateWorkspace}
               pendingQuizIntent={pendingQuizIntent}
               onClearPendingQuizIntent={() => setPendingQuizIntent(null)}
+            />
+          </motion.div>
+        )}
+
+        {(activeTab === 'flashcards' || hasVisitedFlashcards) && (
+          <motion.div
+            initial={false}
+            animate={activeTab === 'flashcards' ? { opacity: 1, y: 0 } : { opacity: 0, y: 8 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className={activeTab === 'flashcards' ? 'w-full min-w-0' : 'hidden'}
+          >
+            <FlashcardStudySession
+              workspaces={workspaces}
+              activeWorkspace={activeWorkspace}
+              onSelectWorkspace={handleSelectWorkspace}
+              onUpdateWorkspace={handleUpdateWorkspace}
             />
           </motion.div>
         )}

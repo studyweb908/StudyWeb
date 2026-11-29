@@ -12,17 +12,19 @@ interface WorkspaceFlashcardsProps {
 
 export default function WorkspaceFlashcards({
   workspace,
-  onAddFlashcard,
-  onToggleBookmark,
-  onBoxChange,
   onUpdateWorkspace
 }: WorkspaceFlashcardsProps) {
   return (
-    <div className="w-full">
+    <div className="w-full p-2 sm:p-4">
       <FlashcardStudySession
         activeWorkspace={workspace}
         workspaces={[workspace]}
-        onUpdateWorkspace={onUpdateWorkspace}
+        scopedToWorkspace={true}
+        onUpdateWorkspace={(fullUpdatedWs) => {
+          if (onUpdateWorkspace) {
+            onUpdateWorkspace({ flashcards: fullUpdatedWs.flashcards });
+          }
+        }}
       />
     </div>
   );
