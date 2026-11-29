@@ -691,7 +691,7 @@ export function RecentStudyMaterials({
                       setFileToRename(file);
                       setRenameValue(file.name);
                     }}
-                    className="absolute top-2 right-2 p-1.5 rounded-lg bg-white/90 dark:bg-slate-700/90 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors opacity-0 group-hover/item:opacity-100 shadow-2xs cursor-pointer"
+                    className="absolute top-2 right-2 p-1.5 rounded-lg bg-white/90 dark:bg-slate-700/90 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors opacity-100 sm:opacity-0 sm:group-hover/item:opacity-100 shadow-2xs cursor-pointer"
                     title="Rename material"
                   >
                     <Edit3 className="w-3.5 h-3.5" />
@@ -793,7 +793,7 @@ export function RecentStudyMaterials({
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-white dark:bg-[#151D3B] rounded-3xl p-6 sm:p-8 w-full max-w-sm relative shadow-2xl border border-[#E8ECF6] dark:border-[#222E54] z-10"
+              className="bg-white dark:bg-[#151D3B] rounded-2xl sm:rounded-3xl p-5 sm:p-8 w-full max-w-sm relative shadow-2xl border border-[#E8ECF6] dark:border-[#222E54] z-10"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="w-12 h-12 bg-indigo-50 dark:bg-indigo-950/40 rounded-2xl flex items-center justify-center mb-4 text-[#5145F5]">
@@ -859,7 +859,7 @@ export function RecentStudyMaterials({
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-white dark:bg-[#151D3B] rounded-3xl p-6 sm:p-8 w-full max-w-sm relative shadow-2xl border border-[#E8ECF6] dark:border-[#222E54]"
+              className="bg-white dark:bg-[#151D3B] rounded-2xl sm:rounded-3xl p-5 sm:p-8 w-full max-w-sm relative shadow-2xl border border-[#E8ECF6] dark:border-[#222E54]"
             >
               <div className="w-12 h-12 bg-rose-100 dark:bg-rose-900/40 rounded-full flex items-center justify-center mb-4 text-rose-500">
                 <AlertCircle className="w-6 h-6" />

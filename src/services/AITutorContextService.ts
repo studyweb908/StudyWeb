@@ -1262,7 +1262,8 @@ C. Security:
 - Remove unnecessary repetition while maintaining 100% factual accuracy. Do not introduce unsupported information.`,
 
     short_summary: `OPERATION: Short Automatic Summary
-- Write a crisp, factual 2 to 3 sentence summary (under 80 words) stating the main topic, core definitions/formulas, and key takeaway from this scan. Do not introduce unsupported information.`,
+- Write a clear, factual, and complete 2 to 3 sentence summary stating the main topic, core definitions/formulas, and key takeaway from this material.
+- Output complete, grammatically whole sentences. Never cut off midway or end with ellipses (...) or incomplete thoughts. Do not introduce unsupported information.`,
 
     explain: `OPERATION: 4. Explain Notes
 - Explain the scanned material in simple, student-friendly language.

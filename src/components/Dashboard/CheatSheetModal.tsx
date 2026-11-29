@@ -556,7 +556,7 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                       {workspace.name}
                     </span>
                   </div>
-                  <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate mt-0.5">
+                  <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate max-w-[170px] xs:max-w-xs sm:max-w-md mt-0.5">
                     {cheatSheet?.title || `${workspace.name} — Last-Minute Revision Sheet`}
                   </h3>
                 </div>
@@ -585,10 +585,11 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                     <button
                       type="button"
                       onClick={handleDownloadPdf}
-                      className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-sm shadow-indigo-600/30"
+                      className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-sm shadow-indigo-600/30 shrink-0"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>PDF Sheet</span>
+                      <span className="hidden xs:inline">PDF Sheet</span>
+                      <span className="xs:hidden">PDF</span>
                     </button>
                     <button
                       type="button"
@@ -615,7 +616,7 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
             {/* Quick Metrics Bar & Tab Switcher */}
             {cheatSheet && !isLoading && (
               <div className="px-4 sm:px-6 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0 print:hidden">
-                <div className="flex items-center gap-1 sm:gap-2">
+                <div className="flex items-center gap-1 sm:gap-2 overflow-x-auto pb-0.5 scrollbar-none max-w-full">
                   {isPureConceptsMode ? (
                     <div className="px-3 py-1.5 rounded-lg text-xs font-extrabold bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/60 inline-flex items-center gap-1.5">
                       <BookOpen className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />

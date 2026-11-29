@@ -136,7 +136,10 @@ export function getCachedShortSummary(fileId?: string): string | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     const val = parsed?.[fileId];
-    return typeof val === 'string' && !isPlaceholderScanSummary(val) ? val : null;
+    if (typeof val !== 'string' || isPlaceholderScanSummary(val)) return null;
+    const clean = val.trim();
+    if (clean.endsWith('...') || clean.endsWith('…')) return null;
+    return clean;
   } catch {
     return null;
   }
@@ -144,11 +147,13 @@ export function getCachedShortSummary(fileId?: string): string | null {
 
 export function setCachedShortSummary(fileId: string | undefined, summary: string): void {
   if (!fileId || !summary || isPlaceholderScanSummary(summary)) return;
+  const clean = summary.replace(/\s*\.{3,}$/, '').trim();
+  if (!clean || clean.endsWith('...') || clean.endsWith('…')) return;
   try {
     const raw = localStorage.getItem(SHORT_SUMMARY_CACHE_KEY);
     const parsed = raw ? JSON.parse(raw) : {};
     const next = typeof parsed === 'object' && parsed !== null ? parsed : {};
-    next[fileId] = summary;
+    next[fileId] = clean;
     // Keep cache bounded to most recent 60 entries
     const keys = Object.keys(next);
     if (keys.length > 60) {
@@ -465,9 +470,10 @@ export class OCRService {
       const cleaned = answer
         .replace(/^#{1,6}\s+[^\n]*\n+/g, '')
         .replace(/^\*{0,2}(?:short\s+)?summary\*{0,2}\s*:\s*/i, '')
+        .replace(/\s*\.{3,}$/, '')
         .trim();
 
-      if (cleaned && !isPlaceholderScanSummary(cleaned)) {
+      if (cleaned && !isPlaceholderScanSummary(cleaned) && !cleaned.endsWith('...') && !cleaned.endsWith('…')) {
         setCachedShortSummary(params.id, cleaned);
         return cleaned;
       }
@@ -487,14 +493,16 @@ export class OCRService {
       const sentences = cleanText
         .split(/(?<=[.!?])\s+/)
         .map((s) => s.trim())
-        .filter((s) => s.length > 20 && !isPlaceholderScanSummary(s));
+        .filter((s) => s.length > 20 && !isPlaceholderScanSummary(s) && !s.endsWith('...') && !s.endsWith('…'));
 
-      if (sentences.length >= 2) {
+      if (sentences.length >= 3) {
+        const result = `${sentences[0]} ${sentences[1]} ${sentences[2]}`;
+        setCachedShortSummary(params.id, result);
+        return result;
+      } else if (sentences.length === 2) {
         const result = `${sentences[0]} ${sentences[1]}`;
-        if (result.length >= 35) {
-          setCachedShortSummary(params.id, result);
-          return result;
-        }
+        setCachedShortSummary(params.id, result);
+        return result;
       } else if (sentences.length === 1 && sentences[0].length >= 30) {
         const result = sentences[0];
         setCachedShortSummary(params.id, result);

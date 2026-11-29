@@ -2046,6 +2046,19 @@ export default function WorkspaceLibrary({
                 WorkspaceSyncService.saveWorkspaceFile(workspace.id, targetFile).catch(() => {});
               }
             }}
+            onUpdateFileName={(fileId, newName) => {
+              const updatedFiles = (workspace.files || []).map((f) =>
+                f.id === fileId ? { ...f, name: newName } : f
+              );
+              const targetFile = updatedFiles.find((f) => f.id === fileId);
+              if (onUpdateWorkspace) {
+                onUpdateWorkspace({ ...workspace, files: updatedFiles });
+              }
+              setPreviewFile((prev) => (prev && prev.id === fileId ? { ...prev, name: newName } : prev));
+              if (targetFile) {
+                WorkspaceSyncService.saveWorkspaceFile(workspace.id, targetFile).catch(() => {});
+              }
+            }}
           />
         )}
         

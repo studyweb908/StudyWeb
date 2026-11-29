@@ -4710,7 +4710,7 @@ ${researchGuideline}`;
         firstLines[0] && firstLines[0].length >= 4 && firstLines[0].length <= 68
           ? cleanNotebookLMTitle(firstLines[0], "", "image")
           : cleanTitle;
-      const summarySentences = firstLines.slice(0, 2).join(". ").slice(0, 200);
+      const summarySentences = firstLines.slice(0, 3).join(". ").trim();
       const summaryLine =
         summarySentences.length >= 20
           ? `This scanned note covers ${summarySentences.replace(/\.+$/, "")}.`
@@ -5132,10 +5132,10 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
 
     if (op === "short_summary") {
       const concise =
-        sentences.slice(0, 2).join(" ") ||
-        plainParagraph.slice(0, 210) ||
-        `This scanned note covers core principles, definitions, and study takeaways for ${headingLine}.`;
-      return concise.length > 220 ? `${concise.slice(0, 217)}...` : concise;
+        sentences.slice(0, 3).join(" ") ||
+        plainParagraph ||
+        `This study note covers core principles, definitions, and study takeaways for ${headingLine}.`;
+      return concise.replace(/\s*\.{3,}$/, "").trim();
     }
 
     if (op === "extract_text") {

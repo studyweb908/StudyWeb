@@ -8,7 +8,6 @@ import {
   FileText, 
   ExternalLink,
   Sparkles, 
-  ShieldCheck, 
   Brain,
   Loader2, 
   RefreshCw,
@@ -77,12 +76,15 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
     /scan/i.test(file.name || '');
 
   const getInitialSummary = (): string => {
-    const cached = getCachedShortSummary(file.id);
-    if (cached) return cached;
     if (file.summary && !isPlaceholderScanSummary(file.summary)) {
-      return file.summary;
+      const clean = file.summary.trim();
+      if (!clean.endsWith('...') && !clean.endsWith('…')) {
+        return file.summary;
+      }
     }
-    return '';
+    const cached = getCachedShortSummary(file.id);
+    if (cached && !cached.trim().endsWith('...') && !cached.trim().endsWith('…')) return cached;
+    return file.summary || '';
   };
 
   const [autoSummary, setAutoSummary] = useState<string>(getInitialSummary);
@@ -90,7 +92,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
 
   const runAutoSummary = async (forceRefresh = false) => {
     const cached = !forceRefresh ? getCachedShortSummary(file.id) : null;
-    if (cached) {
+    if (cached && !cached.trim().endsWith('...') && !cached.trim().endsWith('…')) {
       setAutoSummary(cached);
       return;
     }
@@ -110,9 +112,10 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
         extractedText: bodyText
       });
       if (generated) {
-        setCachedShortSummary(file.id, generated);
-        setAutoSummary(generated);
-        onUpdateSummary?.(file.id, generated);
+        const cleanGen = generated.replace(/\s*\.{3,}$/, '').trim();
+        setCachedShortSummary(file.id, cleanGen);
+        setAutoSummary(cleanGen);
+        onUpdateSummary?.(file.id, cleanGen);
       }
     } finally {
       setIsSummarizing(false);
@@ -120,22 +123,22 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
   };
 
   useEffect(() => {
-    const cached = getCachedShortSummary(file.id);
-    const hasCleanSummary = Boolean(
-      cached || (file.summary && !isPlaceholderScanSummary(file.summary) && file.summary.length <= 420)
-    );
-    if (cached) {
-      setAutoSummary(cached);
-    } else if (file.summary && !isPlaceholderScanSummary(file.summary)) {
-      setAutoSummary(file.summary);
-    } else {
-      setAutoSummary('');
+    if (file.summary && !isPlaceholderScanSummary(file.summary)) {
+      const clean = file.summary.trim();
+      if (!clean.endsWith('...') && !clean.endsWith('…')) {
+        setAutoSummary(file.summary);
+        return;
+      }
     }
 
-    if (!hasCleanSummary || isPlaceholderScanSummary(file.summary)) {
-      runAutoSummary(false);
+    const cached = getCachedShortSummary(file.id);
+    if (cached && !cached.trim().endsWith('...') && !cached.trim().endsWith('…')) {
+      setAutoSummary(cached);
+      return;
     }
-  }, [file.id]);
+
+    runAutoSummary(false);
+  }, [file.id, file.summary]);
 
   const isVideo = file.type === 'video' || Boolean(file.url && (file.url.includes('youtube.com') || file.url.includes('youtu.be') || file.url.includes('vimeo.com') || file.url.endsWith('.mp4')));
 
@@ -180,7 +183,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-4"
       onClick={onClose}
     >
       <motion.div
@@ -188,23 +191,23 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
         animate={{ scale: 1, opacity: 1, y: 0 }}
         exit={{ scale: 0.95, opacity: 0, y: 20 }}
         transition={{ type: 'spring', damping: 25, stiffness: 250 }}
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800/80 rounded-3xl w-full max-w-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh] text-left"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800/80 rounded-2xl sm:rounded-3xl w-full max-w-2xl overflow-hidden shadow-2xl flex flex-col max-h-[92vh] sm:max-h-[90vh] text-left"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className={`p-6 border-b border-slate-100 dark:border-slate-800/80 bg-gradient-to-br ${getGradientColor()} relative`}>
+        <div className={`p-4 sm:p-6 border-b border-slate-100 dark:border-slate-800/80 bg-gradient-to-br ${getGradientColor()} relative`}>
           <button 
             onClick={onClose}
-            className="absolute top-4 right-4 p-2 rounded-full hover:bg-slate-200/50 dark:hover:bg-slate-800/50 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
+            className="absolute top-3 right-3 sm:top-4 sm:right-4 p-2 rounded-full hover:bg-slate-200/50 dark:hover:bg-slate-800/50 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
 
-          <div className="flex items-start gap-4">
-            <div className="w-12 h-12 rounded-2xl bg-white dark:bg-slate-950 shadow-md border border-slate-100 dark:border-slate-800/60 flex items-center justify-center shrink-0">
+          <div className="flex items-start gap-3 sm:gap-4">
+            <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl sm:rounded-2xl bg-white dark:bg-slate-950 shadow-md border border-slate-100 dark:border-slate-800/60 flex items-center justify-center shrink-0">
               {getFileIcon()}
             </div>
-            <div className="space-y-1 min-w-0 pr-6">
+            <div className="space-y-1 min-w-0 pr-6 flex-1">
               <span className="text-[10px] font-black uppercase tracking-wider text-indigo-500 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/50 px-2.5 py-0.5 rounded-md">
                 {file.type}
               </span>
@@ -224,12 +227,12 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
                         }
                       }}
                       autoFocus
-                      className="px-2.5 py-1 rounded-lg border border-indigo-400 bg-white dark:bg-slate-800 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30 flex-1"
+                      className="px-2.5 py-1 rounded-lg border border-indigo-400 bg-white dark:bg-slate-800 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30 flex-1 min-w-0"
                     />
                     <button
                       type="button"
                       onClick={handleSaveName}
-                      className="p-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
+                      className="p-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer shrink-0"
                       title="Save name"
                     >
                       <Check className="w-3.5 h-3.5" />
@@ -237,7 +240,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
                     <button
                       type="button"
                       onClick={() => setIsEditingName(false)}
-                      className="p-1 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
+                      className="p-1 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
                       title="Cancel"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -245,7 +248,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
                   </div>
                 ) : (
                   <>
-                    <h2 className="text-lg font-black text-slate-850 dark:text-slate-100 leading-snug break-words">
+                    <h2 className="text-base sm:text-lg font-black text-slate-850 dark:text-slate-100 leading-snug break-words">
                       {currentFileName || getNotebookLMDisplayTitle(file)}
                     </h2>
                     <button
@@ -254,17 +257,13 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
                         setEditNameValue(currentFileName || file.name);
                         setIsEditingName(true);
                       }}
-                      className="p-1 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-slate-200/50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+                      className="p-1 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-slate-200/50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer shrink-0"
                       title="Rename material"
                     >
                       <Edit3 className="w-3.5 h-3.5" />
                     </button>
                   </>
                 )}
-                <div className="flex items-center gap-1 bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-100 dark:border-emerald-800">
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span className="text-[9px] font-bold uppercase tracking-wide">Indexed & Verified Source</span>
-                </div>
               </div>
               <div className="flex items-center gap-2 text-xs text-slate-400 font-medium">
                 <span>{file.size}</span>
@@ -276,10 +275,10 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
         </div>
 
         {/* Scrollable Content: Shows ONLY what the user uploaded and a short summary */}
-        <div className="p-6 space-y-5 overflow-y-auto max-h-[calc(90vh-210px)] scrollbar-thin scrollbar-thumb-slate-200 dark:scrollbar-thumb-slate-800">
+        <div className="p-4 sm:p-6 space-y-4 sm:space-y-5 overflow-y-auto max-h-[calc(92vh-170px)] sm:max-h-[calc(90vh-210px)] scrollbar-thin scrollbar-thumb-slate-200 dark:scrollbar-thumb-slate-800">
           
           {/* Prominent Short Summary */}
-          <div className="space-y-2 bg-indigo-50/70 dark:bg-indigo-950/25 border border-indigo-200/80 dark:border-indigo-800/40 rounded-2xl p-4">
+          <div className="space-y-2 bg-indigo-50/70 dark:bg-indigo-950/25 border border-indigo-200/80 dark:border-indigo-800/40 rounded-2xl p-3.5 sm:p-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
                 <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
@@ -303,7 +302,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
                 <span>Creating a short summary of your uploaded material...</span>
               </div>
             ) : (
-              <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed font-medium">
+              <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed font-medium break-words whitespace-pre-line">
                 {autoSummary || file.summary || 'Summary ready for review in workspace.'}
               </p>
             )}
@@ -367,10 +366,10 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
         </div>
 
         {/* Footer */}
-        <div className="p-4 bg-slate-50 dark:bg-slate-950/40 border-t border-slate-100 dark:border-slate-850 flex items-center justify-end gap-3">
+        <div className="p-3.5 sm:p-4 bg-slate-50 dark:bg-slate-950/40 border-t border-slate-100 dark:border-slate-850 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 sm:gap-3">
           <button 
             onClick={onClose}
-            className="px-4 py-2 text-xs font-bold text-slate-500 hover:text-slate-800 dark:hover:text-white rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800/40 cursor-pointer transition-colors"
+            className="w-full sm:w-auto px-4 py-2 text-xs font-bold text-slate-500 hover:text-slate-800 dark:hover:text-white rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800/40 cursor-pointer transition-colors text-center"
           >
             Close Preview
           </button>
@@ -380,7 +379,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
                 onClose();
                 onExplore();
               }}
-              className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl shadow-md cursor-pointer hover:shadow-indigo-500/20 transition-all flex items-center gap-1.5"
+              className="w-full sm:w-auto px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl shadow-md cursor-pointer hover:shadow-indigo-500/20 transition-all flex items-center justify-center gap-1.5"
             >
               <Brain className="w-3.5 h-3.5" />
               <span>Open Study Resource</span>
