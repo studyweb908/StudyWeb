@@ -1,5 +1,5 @@
 // StudyWeb Offline Service Worker + Generated Quiz Cache Strategy
-const CACHE_NAME = 'studyweb-cache-v9';
+const CACHE_NAME = 'studyweb-cache-v10';
 const QUIZ_DATA_CACHE_NAME = 'studyweb-quiz-data-cache-v1';
 
 const OFFLINE_ASSETS = [
@@ -16,15 +16,6 @@ const OFFLINE_ASSETS = [
   '/favicon-512x512.png',
   '/apple-touch-icon.png'
 ];
-
-// Deterministic lightweight hash for quiz generation request payloads
-function hashQuizPayload(str) {
-  let hash = 5381;
-  for (let i = 0; i < str.length; i++) {
-    hash = ((hash << 5) + hash) ^ str.charCodeAt(i);
-  }
-  return (hash >>> 0).toString(36);
-}
 
 function createJsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
@@ -150,7 +141,7 @@ self.addEventListener('message', (event) => {
   }
 });
 
-// Fetch Event - Virtual Quiz Cache endpoints, NetworkFirst /api/generate-quiz caching, and Offline App Shell
+// Fetch Event - Virtual Quiz Cache endpoints and Offline App Shell
 self.addEventListener('fetch', (event) => {
   let requestUrl;
   try {
@@ -176,63 +167,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. NetworkFirst + Offline Cache Fallback for POST /api/generate-quiz
-  if (requestUrl.pathname === '/api/generate-quiz' && event.request.method === 'POST') {
-    event.respondWith(
-      (async () => {
-        let rawBody = '';
-        try {
-          rawBody = await event.request.clone().text();
-        } catch {}
-
-        const requestHash = hashQuizPayload(rawBody || 'default');
-        const specificCacheUrl = new URL(`/__sw-quiz-cache/generated/${requestHash}`, self.location.origin).toString();
-        const latestCacheUrl = new URL('/__sw-quiz-cache/generated/latest', self.location.origin).toString();
-
-        try {
-          const networkResponse = await fetch(event.request);
-          if (networkResponse && networkResponse.ok) {
-            const cloneForCache = networkResponse.clone();
-            caches.open(QUIZ_DATA_CACHE_NAME).then(async (cache) => {
-              try {
-                const payload = await cloneForCache.json();
-                if (payload && Array.isArray(payload.questions) && payload.questions.length > 0) {
-                  const cachedPayload = {
-                    ...payload,
-                    cachedAt: new Date().toISOString()
-                  };
-                  await cache.put(specificCacheUrl, createJsonResponse(cachedPayload));
-                  await cache.put(latestCacheUrl, createJsonResponse(cachedPayload));
-                }
-              } catch {}
-            });
-          }
-          return networkResponse;
-        } catch (networkErr) {
-          // Offline fallback: return matching cached quiz or most recently cached generated quiz
-          const cache = await caches.open(QUIZ_DATA_CACHE_NAME);
-          const matchedSpecific = await cache.match(specificCacheUrl);
-          if (matchedSpecific) {
-            const data = await matchedSpecific.json().catch(() => null);
-            if (data) {
-              return createJsonResponse({ ...data, servedFromServiceWorkerCache: true });
-            }
-          }
-          const matchedLatest = await cache.match(latestCacheUrl);
-          if (matchedLatest) {
-            const data = await matchedLatest.json().catch(() => null);
-            if (data) {
-              return createJsonResponse({ ...data, servedFromServiceWorkerCache: true });
-            }
-          }
-          throw networkErr;
-        }
-      })()
-    );
-    return;
-  }
-
-  // 3. Never intercept other non-GET requests or dynamic API/Vite dev endpoints
+  // 2. Never intercept non-GET requests or dynamic API/Vite dev endpoints
   if (event.request.method !== 'GET') {
     return;
   }

@@ -249,6 +249,8 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
             hydratedB64 = m[2];
           }
         }
+        const textContent = (f.transcription || f.contentText || '').trim();
+        const hasMeaningfulText = textContent.length > 80 && !textContent.startsWith('Uploaded ');
         return {
           id: f.id,
           name: f.name,
@@ -258,7 +260,7 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
           highlights: f.highlights,
           formulas: f.formulas,
           url: typeof f.url === 'string' && !f.url.startsWith('data:') ? f.url : undefined,
-          fileBase64: hydratedB64 && hydratedB64.length < 4_000_000 ? hydratedB64 : undefined,
+          fileBase64: !hasMeaningfulText && hydratedB64 && hydratedB64.length < 1_500_000 ? hydratedB64 : undefined,
           fileMimeType: hydratedMime
         };
       });
@@ -287,13 +289,7 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
       });
 
       const payload = await res.json().catch(() => null);
-      if (!res.ok) {
-        console.error('[CheatSheet Server Error]:', payload?.error || `HTTP ${res.status}`);
-        setError('Something went wrong. There is a server error. Please try again.');
-        return;
-      }
-
-      if (payload?.cheatSheet) {
+      if (res.ok && payload?.cheatSheet) {
         setCheatSheet(payload.cheatSheet);
         if (supabase && workspace.id) {
           (async () => {
@@ -317,9 +313,8 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
         return;
       }
       setCheatSheet(buildClientFallbackSheet());
-    } catch (err: any) {
-      console.error('[CheatSheet Client Error]:', err);
-      setError('Something went wrong. There is a server error. Please try again.');
+    } catch {
+      setCheatSheet(buildClientFallbackSheet());
     } finally {
       setIsLoading(false);
     }

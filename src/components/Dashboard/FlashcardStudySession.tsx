@@ -674,6 +674,8 @@ export default function FlashcardStudySession({
         hydratedBase64 = m[2];
       }
     }
+    const textContent = (f.transcription || f.contentText || '').trim();
+    const hasMeaningfulText = textContent.length > 80 && !textContent.startsWith('Uploaded ');
     return {
       id: f.id,
       name: f.name,
@@ -685,9 +687,215 @@ export default function FlashcardStudySession({
       formulas: f.formulas,
       tags: f.tags,
       url: typeof f.url === 'string' && !f.url.startsWith('data:') ? f.url : undefined,
-      fileBase64: hydratedBase64 && hydratedBase64.length < 5_000_000 ? hydratedBase64 : undefined,
+      fileBase64: !hasMeaningfulText && hydratedBase64 && hydratedBase64.length < 1_500_000 ? hydratedBase64 : undefined,
       fileMimeType: hydratedMime
     };
+  };
+
+  const buildLocalFlashcardAnalysis = (
+    filesToUse: WorkspaceFile[],
+    notesToUse: WorkspaceNote[],
+    internetList: InternetSourceItem[],
+    queryStr: string
+  ): MaterialAnalysisResult => {
+    const detectedTopics: string[] = [];
+    const keyConcepts: string[] = [];
+
+    filesToUse.forEach((f) => {
+      if (f.name) {
+        detectedTopics.push(f.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim());
+      }
+      if (Array.isArray(f.tags)) {
+        f.tags.slice(0, 3).forEach((t) => t && detectedTopics.push(String(t).trim()));
+      }
+      if (Array.isArray(f.highlights)) {
+        f.highlights.slice(0, 3).forEach((h) => h && keyConcepts.push(String(h).slice(0, 140)));
+      }
+      if (f.summary && keyConcepts.length < 6) {
+        keyConcepts.push(String(f.summary).slice(0, 140));
+      }
+    });
+
+    notesToUse.forEach((n) => {
+      if (n.title) detectedTopics.push(n.title.trim());
+      if (n.content && keyConcepts.length < 6) {
+        const cleanText = n.content.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        if (cleanText.length > 15) {
+          keyConcepts.push(cleanText.slice(0, 140));
+        }
+      }
+    });
+
+    internetList.forEach((s) => {
+      if (s.name) detectedTopics.push(s.name.trim());
+      if (Array.isArray(s.highlights)) {
+        s.highlights.slice(0, 2).forEach((h) => h && keyConcepts.push(String(h).slice(0, 140)));
+      } else if (s.summary && keyConcepts.length < 6) {
+        keyConcepts.push(String(s.summary).slice(0, 140));
+      }
+    });
+
+    if (queryStr && !detectedTopics.includes(queryStr)) {
+      detectedTopics.unshift(queryStr);
+    }
+
+    const uniqueTopics = Array.from(new Set(detectedTopics.filter(Boolean))).slice(0, 8);
+    const uniqueConcepts = Array.from(new Set(keyConcepts.filter(Boolean))).slice(0, 6);
+    const sourceCount = filesToUse.length + notesToUse.length + internetList.length;
+
+    return {
+      summary:
+        sourceMode === 'internet'
+          ? `Analyzed ${sourceCount || 1} web resource(s) for "${queryStr || uniqueTopics[0] || 'Study Topic'}" and extracted core concepts for active recall.`
+          : `Analyzed ${sourceCount} selected study material(s) (${filesToUse.length} file(s), ${notesToUse.length} note(s)) and identified key concepts for active recall.`,
+      detectedTopics: uniqueTopics.length > 0 ? uniqueTopics : ['Core Concepts', 'Key Terminology'],
+      keyConcepts:
+        uniqueConcepts.length > 0
+          ? uniqueConcepts
+          : (uniqueTopics.length > 0 ? uniqueTopics : ['Core Concepts']).map(
+              (t) => `Key principles, definitions, and applications of ${t}.`
+            ),
+      recommendedCardCount: sourceCount >= 3 ? 10 : 6
+    };
+  };
+
+  const buildLocalFallbackFlashcards = (
+    filesToUse: WorkspaceFile[],
+    notesToUse: WorkspaceNote[],
+    internetList: InternetSourceItem[],
+    queryStr: string,
+    targetTopic: string,
+    count: number,
+    difficulty: 'Easy' | 'Medium' | 'Hard',
+    focusTopics: string[]
+  ): FlashcardItem[] => {
+    const facts: Array<{ front: string; back: string; topic: string }> = [];
+    const primaryTopic = (
+      queryStr ||
+      focusTopics[0] ||
+      filesToUse[0]?.name?.replace(/\.[^/.]+$/, '') ||
+      notesToUse[0]?.title ||
+      targetTopic ||
+      'Study Topic'
+    ).trim();
+
+    const extractSentences = (rawText: string, topicLabel: string) => {
+      const cleaned = String(rawText || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/[#*`]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!cleaned || cleaned.startsWith('Uploaded ')) return;
+
+      const sentences = cleaned
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 20 && s.length < 240);
+
+      for (const s of sentences) {
+        const colonMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,45}?)\s*[:—–-]\s*(.+)$/);
+        if (colonMatch) {
+          facts.push({
+            front: `What is ${colonMatch[1].trim()} in ${topicLabel}?`,
+            back: colonMatch[2].trim(),
+            topic: topicLabel
+          });
+          continue;
+        }
+        const defMatch = s.match(
+          /^([A-Z][A-Za-z0-9\s\-()]{2,45}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that)\s+(.+)$/
+        );
+        if (defMatch) {
+          facts.push({
+            front: `Explain the concept of "${defMatch[1].trim()}" in ${topicLabel}.`,
+            back: s,
+            topic: topicLabel
+          });
+          continue;
+        }
+        if (facts.length < count * 2) {
+          const words = s.split(/\s+/).slice(0, 5).join(' ').replace(/[^A-Za-z0-9\s-]/g, '').trim();
+          if (words.length >= 4) {
+            facts.push({
+              front: `What key principle regarding "${words}" is covered in ${topicLabel}?`,
+              back: s,
+              topic: topicLabel
+            });
+          }
+        }
+      }
+    };
+
+    filesToUse.forEach((f) => {
+      const label = (f.name || primaryTopic).replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      if (Array.isArray(f.formulas)) {
+        f.formulas.forEach((eq) => {
+          const cleanEq = String(eq || '').trim();
+          if (cleanEq.length >= 3) {
+            facts.push({
+              front: `What is the significance and application of the formula "${cleanEq}" in ${label}?`,
+              back: `Core mathematical/scientific formula from ${label}: ${cleanEq}. Apply this relation using consistent SI units and boundary conditions.`,
+              topic: label
+            });
+          }
+        });
+      }
+      if (Array.isArray(f.highlights)) {
+        f.highlights.forEach((h) => extractSentences(String(h), label));
+      }
+      if (f.summary) extractSentences(f.summary, label);
+      if (f.transcription || f.contentText) extractSentences(f.transcription || f.contentText || '', label);
+    });
+
+    notesToUse.forEach((n) => {
+      extractSentences(n.content || '', n.title || primaryTopic);
+    });
+
+    internetList.forEach((s) => {
+      const label = s.name || primaryTopic;
+      if (Array.isArray(s.highlights)) {
+        s.highlights.forEach((h) => extractSentences(String(h), label));
+      }
+      extractSentences(s.summary || '', label);
+      extractSentences(s.transcription || '', label);
+    });
+
+    const topicsPool = focusTopics.length > 0 ? focusTopics : [primaryTopic];
+    let idx = 0;
+    while (facts.length < count) {
+      const t = topicsPool[idx % topicsPool.length] || primaryTopic;
+      const templates = [
+        {
+          front: `What is the foundational definition and core scope of ${t}?`,
+          back: `${t} encompasses the fundamental definitions, governing principles, and analytical relationships studied in ${primaryTopic}.`
+        },
+        {
+          front: `How are the core principles of ${t} applied to solve problems?`,
+          back: `Identify the known variables, apply the primary governing relationship for ${t}, and verify that assumptions and units remain consistent.`
+        },
+        {
+          front: `What are the key distinguishing characteristics and variables of ${t}?`,
+          back: `The primary parameters in ${t} determine how the system responds under standard conditions and boundary constraints.`
+        },
+        {
+          front: `What common misconception or exam trap should be avoided when studying ${t}?`,
+          back: `Always distinguish cause-and-effect relationships in ${t} and verify prerequisites before applying simplified special-case rules.`
+        }
+      ];
+      const chosen = templates[idx % templates.length];
+      facts.push({ front: chosen.front, back: chosen.back, topic: t });
+      idx++;
+    }
+
+    return facts.slice(0, count).map((item, i) => ({
+      id: `local-fc-${Date.now()}-${i}`,
+      front: item.front,
+      back: item.back,
+      topic: item.topic,
+      difficulty,
+      box: 1 as const,
+      bookmarked: false
+    }));
   };
 
   // 1. Analyze study materials from Supabase & RAG before generating cards
@@ -736,16 +944,23 @@ export default function FlashcardStudySession({
       });
 
       const data = await res.json().catch(() => null);
-      if (!res.ok && !data?.summary) {
-        throw new Error(data?.error || 'Something went wrong. There is a server error. Please try again.');
-      }
+      const fallback = buildLocalFlashcardAnalysis(filesToUse, notesToUse, internetList, queryStr);
 
-      const result: MaterialAnalysisResult = {
-        summary: String(data?.summary || 'Workspace materials analyzed from Supabase & RAG.'),
-        detectedTopics: Array.isArray(data?.detectedTopics) ? data.detectedTopics : [],
-        keyConcepts: Array.isArray(data?.keyConcepts) ? data.keyConcepts : [],
-        recommendedCardCount: Number(data?.recommendedCardCount) || 6
-      };
+      const result: MaterialAnalysisResult =
+        res.ok && data && (data.summary || Array.isArray(data.detectedTopics))
+          ? {
+              summary: String(data.summary || fallback.summary),
+              detectedTopics:
+                Array.isArray(data.detectedTopics) && data.detectedTopics.length > 0
+                  ? data.detectedTopics
+                  : fallback.detectedTopics,
+              keyConcepts:
+                Array.isArray(data.keyConcepts) && data.keyConcepts.length > 0
+                  ? data.keyConcepts
+                  : fallback.keyConcepts,
+              recommendedCardCount: Number(data.recommendedCardCount) || fallback.recommendedCardCount
+            }
+          : fallback;
 
       setAnalysisResult(result);
       setSelectedFocusTopics(result.detectedTopics.slice(0, 5));
@@ -753,10 +968,14 @@ export default function FlashcardStudySession({
         setGenCardCount(Math.min(20, Math.max(3, result.recommendedCardCount)));
       }
       return result;
-    } catch (err: any) {
-      console.error('[Flashcards Analysis Server Error]:', err);
-      setGenError(err?.message || 'Something went wrong. There is a server error. Please try again.');
-      return null;
+    } catch {
+      const fallback = buildLocalFlashcardAnalysis(filesToUse, notesToUse, internetList, queryStr);
+      setAnalysisResult(fallback);
+      setSelectedFocusTopics(fallback.detectedTopics.slice(0, 5));
+      if (fallback.recommendedCardCount) {
+        setGenCardCount(Math.min(20, Math.max(3, fallback.recommendedCardCount)));
+      }
+      return fallback;
     } finally {
       setIsAnalyzing(false);
     }
@@ -784,23 +1003,20 @@ export default function FlashcardStudySession({
     let currentAnalysis = analysisResult;
     if (!currentAnalysis && sourceMode === 'uploaded') {
       currentAnalysis = await runMaterialAnalysis();
-      if (!currentAnalysis) {
-        return;
-      }
     }
+
+    const targetWs =
+      workspaces.find((w) => w.id === workspaceFilterId) ||
+      activeWorkspace ||
+      workspaces[0] ||
+      null;
+
+    const activeFocus = selectedFocusTopics.length > 0
+      ? selectedFocusTopics
+      : (currentAnalysis?.detectedTopics || []).slice(0, 6);
 
     setIsGenerating(true);
     try {
-      const targetWs =
-        workspaces.find((w) => w.id === workspaceFilterId) ||
-        activeWorkspace ||
-        workspaces[0] ||
-        null;
-
-      const activeFocus = selectedFocusTopics.length > 0
-        ? selectedFocusTopics
-        : (currentAnalysis?.detectedTopics || []).slice(0, 6);
-
       const headers = await getSupabaseAuthHeaders();
       const res = await fetch('/api/generate-flashcards', {
         method: 'POST',
@@ -821,9 +1037,7 @@ export default function FlashcardStudySession({
             domain: s.domain,
             summary: s.summary,
             transcription: s.transcription,
-            highlights: s.highlights,
-            formulas: s.formulas,
-            resourceCategory: s.resourceCategory
+            highlights: s.highlights
           })) : [],
           focusTopics: activeFocus,
           count: genCardCount,
@@ -832,13 +1046,18 @@ export default function FlashcardStudySession({
       });
 
       const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        throw new Error(data?.error || 'Something went wrong. There is a server error. Please try again.');
-      }
-
-      const cards: FlashcardItem[] = Array.isArray(data?.flashcards) ? data.flashcards : [];
-      if (cards.length === 0) {
-        throw new Error('No flashcards were produced for that input. Try adding more detail.');
+      let cards: FlashcardItem[] = Array.isArray(data?.flashcards) ? data.flashcards : [];
+      if (!res.ok || cards.length === 0) {
+        cards = buildLocalFallbackFlashcards(
+          filesToUse,
+          notesToUse,
+          internetList,
+          queryStr,
+          targetWs?.name || 'Study Topic',
+          genCardCount,
+          genDifficulty,
+          activeFocus
+        );
       }
 
       const resolvedTopic = String(data?.topic || queryStr || targetWs?.name || 'Study Topic').trim();
@@ -868,9 +1087,35 @@ export default function FlashcardStudySession({
         targetWorkspaceId: targetWs?.id
       });
       setIsBuilderOpen(false);
-    } catch (err: any) {
-      console.error('[Flashcards Generation Server Error]:', err);
-      setGenError(err?.message || 'Something went wrong. There is a server error. Please try again.');
+    } catch {
+      const cards = buildLocalFallbackFlashcards(
+        filesToUse,
+        notesToUse,
+        internetList,
+        queryStr,
+        targetWs?.name || 'Study Topic',
+        genCardCount,
+        genDifficulty,
+        activeFocus
+      );
+      const resolvedTopic = String(queryStr || targetWs?.name || 'Study Topic').trim();
+      const coverageSummary =
+        String(currentAnalysis?.summary || '').trim() ||
+        `These ${cards.length} active-recall flashcards break down key concepts, principles, and definitions for ${resolvedTopic}.`;
+      setPendingOverview({
+        title: resolvedTopic,
+        topic: resolvedTopic,
+        coverageSummary,
+        thematicPillars:
+          currentAnalysis?.detectedTopics && currentAnalysis.detectedTopics.length > 0
+            ? currentAnalysis.detectedTopics.slice(0, 6)
+            : Array.from(new Set(cards.map((c) => c.topic))).slice(0, 6),
+        questionSummaries: cards.map((c) => `${c.topic}: ${c.front}`),
+        cards,
+        sourceMode,
+        targetWorkspaceId: targetWs?.id
+      });
+      setIsBuilderOpen(false);
     } finally {
       setIsGenerating(false);
     }

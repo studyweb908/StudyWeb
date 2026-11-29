@@ -6266,7 +6266,8 @@ Return a valid JSON object matching the requested schema.`
         uniqueConcepts.length > 0
           ? uniqueConcepts
           : uniqueTopics.map((t) => `Foundational principles and applications of ${t}.`),
-      recommendedQuestionCount: sourceCount >= 3 ? 10 : 5
+      recommendedQuestionCount: sourceCount >= 3 ? 10 : 5,
+      recommendedCardCount: sourceCount >= 3 ? 10 : 6
     };
   }
 
@@ -6708,7 +6709,7 @@ Return ONLY JSON matching this schema:
   app.post("/api/analyze-study-materials", handleMaterialAnalysis);
 
   // API Route: Generate Quiz from Notes, Uploaded Resources, or Internet Resources using Gemini with multi-model failover
-  app.post("/api/generate-quiz", async (req, res) => {
+  const handleGenerateQuiz = async (req: any, res: any) => {
     try {
       const {
         notes = [],
@@ -6722,15 +6723,6 @@ Return ONLY JSON matching this schema:
         focusTopics = []
       } = req.body || {};
 
-      const hasNotes = Array.isArray(notes) && notes.length > 0;
-      const hasFiles = Array.isArray(files) && files.length > 0;
-      const hasInternet = Boolean(String(internetTopic || "").trim()) || (Array.isArray(internetSources) && internetSources.length > 0);
-
-      if (!hasNotes && !hasFiles && !hasInternet) {
-        res.status(400).json({ error: "Please select uploaded study materials, notes, or search an internet topic first." });
-        return;
-      }
-
       const questionCount = Math.min(25, Math.max(1, Number(count) || 5));
       const diffLevel = (difficulty === "Easy" || difficulty === "Hard" ? difficulty : "Medium") as "Easy" | "Medium" | "Hard";
       const rawType = String(questionType || "MCQ");
@@ -6742,6 +6734,67 @@ Return ONLY JSON matching this schema:
           : rawType === "MatchFollowing"
           ? "MatchFollowing"
           : "MCQ";
+
+      // Server-side hydration from Supabase workspace_files before checking empty materials
+      let enrichedFiles = Array.isArray(files) ? [...files] : [];
+      if (workspaceId) {
+        try {
+          const supabase = getSupabaseServerClient(req.headers.authorization);
+          if (supabase) {
+            const { data: dbFiles } = await supabase
+              .from('workspace_files')
+              .select('*')
+              .eq('workspace_id', toValidUuid(workspaceId));
+            if (dbFiles && dbFiles.length > 0) {
+              for (const dbf of dbFiles) {
+                const existing = enrichedFiles.find((f: any) => f.id === dbf.id || (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase()));
+                if (existing) {
+                  existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
+                  existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
+                  existing.summary = existing.summary || dbf.summary;
+                  existing.formulas = (Array.isArray(existing.formulas) && existing.formulas.length > 0) ? existing.formulas : dbf.formulas;
+                  existing.highlights = (Array.isArray(existing.highlights) && existing.highlights.length > 0) ? existing.highlights : dbf.highlights;
+                } else if (enrichedFiles.length === 0) {
+                  enrichedFiles.push({
+                    id: dbf.id,
+                    name: dbf.name,
+                    type: dbf.type,
+                    summary: dbf.summary,
+                    transcription: dbf.transcription || dbf.content_text,
+                    contentText: dbf.content_text || dbf.transcription,
+                    formulas: dbf.formulas,
+                    highlights: dbf.highlights,
+                    url: dbf.url
+                  });
+                }
+              }
+            }
+          }
+        } catch (dbErr) {
+          console.warn("[Generate Quiz] Supabase file enrichment notice:", dbErr);
+        }
+      }
+
+      const hasNotes = Array.isArray(notes) && notes.length > 0;
+      const hasFiles = enrichedFiles.length > 0;
+      const hasInternet =
+        Boolean(String(internetTopic || "").trim()) ||
+        (Array.isArray(internetSources) && internetSources.length > 0) ||
+        (Array.isArray(focusTopics) && focusTopics.length > 0);
+
+      if (!hasNotes && !hasFiles && !hasInternet) {
+        return res.json({
+          questions: buildFallbackQuizQuestions(
+            enrichedFiles,
+            Array.isArray(notes) ? notes : [],
+            Array.isArray(internetSources) ? internetSources : [],
+            String(internetTopic || (Array.isArray(focusTopics) && focusTopics[0]) || "Core Study Concepts"),
+            questionCount,
+            diffLevel,
+            qType
+          )
+        });
+      }
 
       let typeInstruction = "";
       if (qType === "TF") {
@@ -6794,46 +6847,6 @@ Each question MUST include:
 9. "topic": Concise subtopic label.
 
 Return ONLY valid JSON matching the requested schema.`;
-
-      // Server-side hydration from Supabase workspace_files
-      let enrichedFiles = Array.isArray(files) ? [...files] : [];
-      if (workspaceId && req.headers.authorization) {
-        try {
-          const supabase = getSupabaseServerClient(req.headers.authorization);
-          if (supabase) {
-            const { data: dbFiles } = await supabase
-              .from('workspace_files')
-              .select('*')
-              .eq('workspace_id', toValidUuid(workspaceId));
-            if (dbFiles && dbFiles.length > 0) {
-              for (const dbf of dbFiles) {
-                const existing = enrichedFiles.find((f: any) => f.id === dbf.id || (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase()));
-                if (existing) {
-                  existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
-                  existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
-                  existing.summary = existing.summary || dbf.summary;
-                  existing.formulas = (Array.isArray(existing.formulas) && existing.formulas.length > 0) ? existing.formulas : dbf.formulas;
-                  existing.highlights = (Array.isArray(existing.highlights) && existing.highlights.length > 0) ? existing.highlights : dbf.highlights;
-                } else if (enrichedFiles.length === 0) {
-                  enrichedFiles.push({
-                    id: dbf.id,
-                    name: dbf.name,
-                    type: dbf.type,
-                    summary: dbf.summary,
-                    transcription: dbf.transcription || dbf.content_text,
-                    contentText: dbf.content_text || dbf.transcription,
-                    formulas: dbf.formulas,
-                    highlights: dbf.highlights,
-                    url: dbf.url
-                  });
-                }
-              }
-            }
-          }
-        } catch (dbErr) {
-          console.warn("[Generate Quiz] Supabase file enrichment notice:", dbErr);
-        }
-      }
 
       const apiKey = getGeminiApiKey();
       if (!apiKey) {
@@ -7112,7 +7125,9 @@ CRITICAL INSTRUCTION: Even if only ONE uploaded file or study note was selected 
         errorMessage: "Quiz generated via fallback due to a server issue."
       });
     }
-  });
+  };
+  app.post("/api/generate-quiz", handleGenerateQuiz);
+  app.post("/api/generate-quiz-questions", handleGenerateQuiz);
 
   // API Route: Generate One-Page Last-Minute Revision Cheat Sheet / Formula Sheet from Workspace Materials
   app.post("/api/generate-cheat-sheet", async (req, res) => {

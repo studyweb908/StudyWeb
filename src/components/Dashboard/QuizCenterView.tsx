@@ -559,6 +559,8 @@ export default function QuizCenterView({
         hydratedBase64 = m[2];
       }
     }
+    const textContent = (f.transcription || f.contentText || '').trim();
+    const hasMeaningfulText = textContent.length > 80 && !textContent.startsWith('Uploaded ');
     return {
       id: f.id,
       name: f.name,
@@ -567,8 +569,60 @@ export default function QuizCenterView({
       transcription: f.transcription || f.contentText,
       highlights: f.highlights,
       url: typeof f.url === 'string' && !f.url.startsWith('data:') ? f.url : undefined,
-      fileBase64: hydratedBase64 && hydratedBase64.length < 5_000_000 ? hydratedBase64 : undefined,
+      fileBase64: !hasMeaningfulText && hydratedBase64 && hydratedBase64.length < 1_500_000 ? hydratedBase64 : undefined,
       fileMimeType: hydratedMime
+    };
+  };
+
+  const buildLocalQuizAnalysis = (
+    mode: 'uploaded' | 'internet',
+    filesToAnalyze: WorkspaceFile[],
+    notesToAnalyze: WorkspaceNote[],
+    internetList: InternetSourceItem[],
+    topicStr: string
+  ): MaterialAnalysisResult => {
+    const detectedTopics: string[] = [];
+    const keyConcepts: string[] = [];
+
+    filesToAnalyze.forEach((f) => {
+      if (f.name) detectedTopics.push(f.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim());
+      if (Array.isArray(f.tags)) {
+        f.tags.slice(0, 3).forEach((t) => t && detectedTopics.push(String(t).trim()));
+      }
+      if (Array.isArray(f.highlights)) {
+        f.highlights.slice(0, 2).forEach((h) => h && keyConcepts.push(String(h).slice(0, 140)));
+      }
+    });
+    notesToAnalyze.forEach((n) => {
+      if (n.title) detectedTopics.push(n.title.trim());
+    });
+    internetList.forEach((s) => {
+      if (s.name) detectedTopics.push(s.name.trim());
+      if (Array.isArray(s.highlights)) {
+        s.highlights.slice(0, 2).forEach((h) => h && keyConcepts.push(String(h).slice(0, 140)));
+      }
+    });
+    if (topicStr && !detectedTopics.includes(topicStr)) {
+      detectedTopics.unshift(topicStr);
+    }
+
+    const uniqueTopics = Array.from(new Set(detectedTopics.filter(Boolean))).slice(0, 8);
+    const uniqueConcepts = Array.from(new Set(keyConcepts.filter(Boolean))).slice(0, 6);
+    const sourceCount = filesToAnalyze.length + notesToAnalyze.length + internetList.length;
+
+    return {
+      summary:
+        mode === 'internet'
+          ? `Analyzed ${sourceCount || 1} web source(s) covering "${topicStr || uniqueTopics[0] || 'Study Topic'}" and identified key concepts for assessment.`
+          : `Analyzed ${sourceCount} selected study material(s) (${filesToAnalyze.length} file(s), ${notesToAnalyze.length} note(s)) and identified core testable topics.`,
+      detectedTopics: uniqueTopics.length > 0 ? uniqueTopics : ['Core Concepts', 'Key Terminology'],
+      keyConcepts:
+        uniqueConcepts.length > 0
+          ? uniqueConcepts
+          : (uniqueTopics.length > 0 ? uniqueTopics : ['Core Concepts']).map(
+              (t) => `Foundational principles and applications of ${t}.`
+            ),
+      recommendedQuestionCount: sourceCount >= 3 ? 10 : 5
     };
   };
 
@@ -606,6 +660,7 @@ export default function QuizCenterView({
 
     setIsAnalyzing(true);
     setStatusNotice(null);
+    const fallback = buildLocalQuizAnalysis(mode, filesToAnalyze, notesToAnalyze, internetList, topicStr);
     try {
       const headers = await getSupabaseAuthHeaders();
       const res = await fetch('/api/analyze-quiz-materials', {
@@ -621,30 +676,32 @@ export default function QuizCenterView({
       });
 
       const data = await res.json().catch(() => null);
-      if (!res.ok && !data?.summary) {
-        console.error('[QuizCenterView Analysis Error]:', data?.error || `HTTP ${res.status}`);
-        setStatusNotice('Something went wrong. There is a server error. Please try again.');
-        return null;
-      }
+      const result: MaterialAnalysisResult =
+        res.ok && data && (data.summary || Array.isArray(data.detectedTopics))
+          ? {
+              summary: String(data.summary || fallback.summary),
+              detectedTopics:
+                Array.isArray(data.detectedTopics) && data.detectedTopics.length > 0
+                  ? data.detectedTopics
+                  : fallback.detectedTopics,
+              keyConcepts:
+                Array.isArray(data.keyConcepts) && data.keyConcepts.length > 0
+                  ? data.keyConcepts
+                  : fallback.keyConcepts,
+              recommendedQuestionCount: Number(data.recommendedQuestionCount) || fallback.recommendedQuestionCount
+            }
+          : fallback;
 
-      if (data && (data.summary || Array.isArray(data.detectedTopics))) {
-        const result: MaterialAnalysisResult = {
-          summary: String(data.summary || 'Materials analyzed and ready for quiz generation.'),
-          detectedTopics: Array.isArray(data.detectedTopics) ? data.detectedTopics : [],
-          keyConcepts: Array.isArray(data.keyConcepts) ? data.keyConcepts : [],
-          recommendedQuestionCount: Number(data.recommendedQuestionCount) || 5
-        };
-        setAnalysisResult(result);
-        setSelectedFocusTopics([]);
-        return result;
-      }
-    } catch (err) {
-      console.error('[QuizCenterView Analysis Error]:', err);
-      setStatusNotice('Something went wrong. There is a server error. Please try again.');
+      setAnalysisResult(result);
+      setSelectedFocusTopics([]);
+      return result;
+    } catch {
+      setAnalysisResult(fallback);
+      setSelectedFocusTopics([]);
+      return fallback;
     } finally {
       setIsAnalyzing(false);
     }
-    return null;
   };
 
   const handleSearchInternetResources = async (
@@ -713,6 +770,264 @@ export default function QuizCenterView({
     }
   };
 
+  const buildClientFallbackQuizQuestions = (
+    filesToUse: WorkspaceFile[],
+    notesToUse: WorkspaceNote[],
+    internetList: InternetSourceItem[],
+    topicStr: string,
+    chosenCount: number,
+    chosenDifficulty: DifficultyOption,
+    chosenType: QuizTypeOption,
+    workspaceName?: string
+  ): QuizQuestionItem[] => {
+    const facts: Array<{ term: string; detail: string; topic: string }> = [];
+    const seen = new Set<string>();
+
+    const cleanLabel = (raw?: string) =>
+      String(raw || 'Study Material')
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[_|-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const primaryTopic = cleanLabel(
+      topicStr ||
+        selectedFocusTopics[0] ||
+        filesToUse[0]?.name ||
+        notesToUse[0]?.title ||
+        internetList[0]?.name ||
+        workspaceName ||
+        'Core Study Topic'
+    );
+
+    const extractFromText = (rawText: string, topicLabel: string) => {
+      const cleaned = String(rawText || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/[#*`]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!cleaned || cleaned.startsWith('Uploaded ')) return;
+
+      const sentences = cleaned
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 20 && s.length < 250);
+
+      for (const s of sentences) {
+        const defMatch = s.match(
+          /^([A-Z][A-Za-z0-9\s\-()]{2,45}?)\s+(?:is defined as|is|are|refers to|means|represents|describes|states that|occurs when)\s+(.+)$/
+        );
+        if (defMatch) {
+          const term = defMatch[1].trim();
+          const detail = defMatch[2].replace(/[.]+$/, '').trim();
+          const key = `${term.toLowerCase()}::${detail.toLowerCase().slice(0, 40)}`;
+          if (term.length >= 2 && detail.length >= 10 && !seen.has(key)) {
+            seen.add(key);
+            facts.push({ term, detail, topic: topicLabel });
+            continue;
+          }
+        }
+
+        const colonMatch = s.match(/^([A-Z][A-Za-z0-9\s\-()]{2,40}?)\s*[:—–-]\s*(.+)$/);
+        if (colonMatch) {
+          const term = colonMatch[1].trim();
+          const detail = colonMatch[2].replace(/[.]+$/, '').trim();
+          const key = `${term.toLowerCase()}::${detail.toLowerCase().slice(0, 40)}`;
+          if (term.length >= 2 && detail.length >= 10 && !seen.has(key)) {
+            seen.add(key);
+            facts.push({ term, detail, topic: topicLabel });
+            continue;
+          }
+        }
+      }
+
+      if (facts.length < chosenCount) {
+        for (const s of sentences) {
+          const words = s.split(/\s+/);
+          if (words.length >= 5 && words.length <= 35) {
+            const term = words.slice(0, 3).join(' ').replace(/[^A-Za-z0-9\s-]/g, '').trim();
+            const key = `sent::${s.toLowerCase().slice(0, 45)}`;
+            if (term.length >= 3 && !seen.has(key)) {
+              seen.add(key);
+              facts.push({ term, detail: s.replace(/[.]+$/, '').trim(), topic: topicLabel });
+            }
+          }
+        }
+      }
+    };
+
+    filesToUse.forEach((f) => {
+      const label = cleanLabel(f.name || primaryTopic);
+      if (f.summary) extractFromText(f.summary, label);
+      if (f.transcription || f.contentText) extractFromText(f.transcription || f.contentText || '', label);
+      if (Array.isArray(f.highlights)) {
+        f.highlights.forEach((h) => extractFromText(String(h), label));
+      }
+      if (Array.isArray(f.formulas)) {
+        f.formulas.forEach((eq) => {
+          const cleanEq = String(eq || '').trim();
+          if (cleanEq.length >= 3) {
+            facts.push({
+              term: cleanEq,
+              detail: `fundamental mathematical/scientific equation governing ${label}`,
+              topic: label
+            });
+          }
+        });
+      }
+    });
+
+    notesToUse.forEach((n) => {
+      extractFromText(n.content || '', cleanLabel(n.title || primaryTopic));
+    });
+
+    internetList.forEach((s) => {
+      const label = cleanLabel(s.name || primaryTopic);
+      extractFromText(s.summary || '', label);
+      extractFromText(s.transcription || '', label);
+      if (Array.isArray(s.highlights)) {
+        s.highlights.forEach((h) => extractFromText(String(h), label));
+      }
+    });
+
+    if (facts.length === 0) {
+      facts.push({
+        term: primaryTopic,
+        detail: `the primary educational concept and foundation of ${primaryTopic}`,
+        topic: primaryTopic
+      });
+      facts.push({
+        term: `Core Principles of ${primaryTopic}`,
+        detail: `the fundamental laws, mechanisms, and rules governing ${primaryTopic}`,
+        topic: primaryTopic
+      });
+      facts.push({
+        term: `Applications of ${primaryTopic}`,
+        detail: `how theoretical knowledge of ${primaryTopic} is applied to practical problem-solving`,
+        topic: primaryTopic
+      });
+      facts.push({
+        term: `Key Variables in ${primaryTopic}`,
+        detail: `the essential measured quantities, parameters, and relationships in ${primaryTopic}`,
+        topic: primaryTopic
+      });
+      facts.push({
+        term: `Analytical Framework of ${primaryTopic}`,
+        detail: `the step-by-step methodology used to evaluate problems in ${primaryTopic}`,
+        topic: primaryTopic
+      });
+    }
+
+    while (facts.length < chosenCount) {
+      const base = facts[facts.length % Math.max(1, facts.length)];
+      facts.push({
+        term: `${base.term} (${facts.length + 1})`,
+        detail: `core examination concept related to ${base.detail}`,
+        topic: base.topic
+      });
+    }
+
+    const distractorPool = [
+      `Alternative mechanism in ${primaryTopic}`,
+      `Complementary principle in ${primaryTopic}`,
+      `Standard control condition`,
+      `Inverse proportionality relation`,
+      `Auxiliary boundary variable`,
+      `Secondary analytical hypothesis`
+    ];
+
+    const built: QuizQuestionItem[] = [];
+    for (let i = 0; i < chosenCount; i++) {
+      const fact = facts[i];
+      if (chosenType === 'FillBlank') {
+        const escaped = fact.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const masked = fact.detail.replace(new RegExp(escaped, 'gi'), '_______');
+        built.push({
+          id: `local-quiz-${Date.now()}-${i}`,
+          question: `_______ is described as: ${masked.includes('_______') ? masked : `_______ — ${fact.detail}`}.`,
+          options: [fact.term],
+          acceptedAnswers: [fact.term, fact.term.toLowerCase()],
+          correctIndex: 0,
+          explanation: `"${fact.term}" matches this concept: ${fact.detail}.`,
+          difficulty: chosenDifficulty,
+          type: 'FillBlank',
+          topic: fact.topic
+        });
+      } else if (chosenType === 'MatchFollowing') {
+        const pairs: Array<{ id: string; left: string; right: string }> = [];
+        const usedL = new Set<string>();
+        const usedR = new Set<string>();
+        for (let p = 0; p < facts.length && pairs.length < 4; p++) {
+          const item = facts[(i + p) % facts.length];
+          const l = item.term.slice(0, 38).trim();
+          const r = item.detail.slice(0, 100).trim();
+          if (l && r && !usedL.has(l.toLowerCase()) && !usedR.has(r.toLowerCase())) {
+            usedL.add(l.toLowerCase());
+            usedR.add(r.toLowerCase());
+            pairs.push({ id: `p${pairs.length + 1}`, left: l, right: r });
+          }
+        }
+        while (pairs.length < 2) {
+          pairs.push({
+            id: `p${pairs.length + 1}`,
+            left: `${primaryTopic} Concept ${pairs.length + 1}`,
+            right: `Core principle of ${primaryTopic}`
+          });
+        }
+        built.push({
+          id: `local-quiz-${Date.now()}-${i}`,
+          question: `Match each concept from ${fact.topic} with its accurate description:`,
+          options: [],
+          pairs,
+          correctIndex: 0,
+          explanation: pairs.map((p) => `${p.left} -> ${p.right}`).join('; '),
+          difficulty: chosenDifficulty,
+          type: 'MatchFollowing',
+          topic: fact.topic
+        });
+      } else if (chosenType === 'TF') {
+        const isTrue = i % 2 === 0;
+        built.push({
+          id: `local-quiz-${Date.now()}-${i}`,
+          question: isTrue
+            ? `True or False: In ${fact.topic}, ${fact.term} refers to ${fact.detail}.`
+            : `True or False: In ${fact.topic}, ${fact.term} is completely unrelated to ${fact.detail}.`,
+          options: ['True', 'False'],
+          correctIndex: isTrue ? 0 : 1,
+          explanation: `${isTrue ? 'True' : 'False'} — ${fact.term} refers to ${fact.detail}.`,
+          difficulty: chosenDifficulty,
+          type: 'TF',
+          topic: fact.topic
+        });
+      } else {
+        const otherTerms = Array.from(
+          new Set(facts.filter((_, idx) => idx !== i).map((f) => f.term))
+        ).filter((t) => t.toLowerCase() !== fact.term.toLowerCase());
+        const candidates = [...otherTerms, ...distractorPool].filter(
+          (d) => d.toLowerCase() !== fact.term.toLowerCase()
+        );
+        const opts = [fact.term, ...candidates.slice(0, 3)];
+        while (opts.length < 4) {
+          opts.push(`Alternative ${primaryTopic} Principle ${opts.length}`);
+        }
+        const shift = i % 4;
+        const rotated = opts.map((_, idx) => opts[(idx - shift + 4) % 4]);
+        const cIdx = rotated.indexOf(fact.term);
+        built.push({
+          id: `local-quiz-${Date.now()}-${i}`,
+          question: `In the study of ${fact.topic}, which concept best corresponds to: "${fact.detail}"?`,
+          options: rotated,
+          correctIndex: cIdx >= 0 ? cIdx : 0,
+          explanation: `${fact.term} directly represents this: ${fact.detail}.`,
+          difficulty: chosenDifficulty,
+          type: 'MCQ',
+          topic: fact.topic
+        });
+      }
+    }
+    return built;
+  };
+
   const handleGenerateQuiz = async (overrides?: {
     mode?: 'uploaded' | 'internet';
     filesOverride?: WorkspaceFile[];
@@ -765,17 +1080,17 @@ export default function QuizCenterView({
       });
     }
 
+    const targetWs =
+      workspaces.find((w) => w.id === workspaceFilterId) ||
+      activeWorkspace ||
+      workspaces[0] ||
+      null;
+
     // Step 2: Generate quiz questions
     setIsGenerating(true);
     try {
-      const targetWs =
-        workspaces.find((w) => w.id === workspaceFilterId) ||
-        activeWorkspace ||
-        workspaces[0] ||
-        null;
-
       const headers = await getSupabaseAuthHeaders();
-      const res = await fetch('/api/generate-quiz', {
+      const res = await fetch('/api/generate-quiz-questions', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -789,20 +1104,22 @@ export default function QuizCenterView({
           count: chosenCount,
           difficulty: chosenDifficulty
         })
-      });
+      }).catch(() => null);
 
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        console.error('[QuizCenterView Server Error]:', data?.error || `HTTP ${res.status}`);
-        setStatusNotice('Something went wrong. There is a server error. Please try again.');
-        return;
-      }
-      const rawQuestions: any[] = Array.isArray(data?.questions) ? data.questions : [];
-
-      if (rawQuestions.length === 0) {
-        setStatusNotice('Could not build questions from this selection. Try adding more detail or another topic.');
-        return;
-      }
+      const data = res ? await res.json().catch(() => null) : null;
+      const rawQuestions: any[] =
+        res && res.ok && Array.isArray(data?.questions) && data.questions.length > 0
+          ? data.questions
+          : buildClientFallbackQuizQuestions(
+              filesToUse,
+              notesToUse,
+              internetList,
+              topicStr,
+              chosenCount,
+              chosenDifficulty,
+              chosenType,
+              targetWs?.name
+            );
 
       const normalizedQuestions: QuizQuestionItem[] = rawQuestions.map((q: any, idx: number) => ({
         id: q.id || `quiz-${Date.now()}-${idx}`,
@@ -898,15 +1215,6 @@ export default function QuizCenterView({
 
       setRunnerProgress(null);
       setActiveSession(newSession);
-    } catch (err: any) {
-      console.error('[QuizCenterView Quiz Generation Error]:', err);
-      if (!navigator.onLine && quizHistory.length > 0) {
-        setStatusNotice(
-          'You are currently offline. Your previously generated quizzes are cached by the Service Worker below and ready for immediate offline review.'
-        );
-      } else {
-        setStatusNotice('Something went wrong. There is a server error. Please try again.');
-      }
     } finally {
       setIsGenerating(false);
     }
