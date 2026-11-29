@@ -29,8 +29,10 @@ import {
   ChevronDown,
   ChevronUp,
   Layers,
-  AlertCircle
+  AlertCircle,
+  Sparkles
 } from 'lucide-react';
+import { NavIcon } from './NavIcons';
 import { FlashcardItem, Workspace, WorkspaceFile, WorkspaceNote } from './WorkspaceTypes';
 import { supabase } from '../../lib/supabase';
 import { StudyTrackerService } from '../../services/StudyTrackerService';
@@ -77,6 +79,7 @@ interface PendingDeckOverview {
   title: string;
   topic: string;
   coverageSummary: string;
+  thematicPillars?: string[];
   questionSummaries: string[];
   cards: FlashcardItem[];
   sourceMode: 'uploaded' | 'internet';
@@ -727,12 +730,17 @@ export default function FlashcardStudySession({
         Array.isArray(data?.questionSummaries) && data.questionSummaries.length > 0
           ? data.questionSummaries.map((q: any) => String(q))
           : cards.map((c) => `${c.topic}: ${c.front}`);
+      const thematicPillars: string[] =
+        Array.isArray(data?.thematicPillars) && data.thematicPillars.length > 0
+          ? data.thematicPillars.map((p: any) => String(p).trim()).filter(Boolean)
+          : Array.from(new Set(cards.map((c) => c.topic))).slice(0, 6);
 
       // Pause BEFORE showing cards — show Overview + Reading Tracker + "I have read it" button!
       setPendingOverview({
         title: resolvedTopic,
         topic: resolvedTopic,
         coverageSummary,
+        thematicPillars,
         questionSummaries,
         cards,
         sourceMode,
@@ -883,15 +891,11 @@ export default function FlashcardStudySession({
 
   return (
     <div className="w-full max-w-6xl mx-auto space-y-5 pb-12 text-left">
-      {/* 1. CLEAN FLASHCARDS HEADER WITH CUSTOM 110% AI-GENERATED LOGO (ZERO PURPLE/BLUE) */}
+      {/* 1. CLEAN FLASHCARDS HEADER WITH BRAND-UNIFIED ICON (MATCHES QUIZZES & SIDEBAR) */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 sm:p-5 rounded-3xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800/80 backdrop-blur-xl shadow-xs">
         <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-11 h-11 rounded-2xl overflow-hidden shadow-md ring-2 ring-emerald-500/35 shrink-0 bg-[#0D1311]">
-            <img
-              src="/flashcards-ai-logo.jpg"
-              alt="Flashcards Logo"
-              className="w-full h-full object-cover"
-            />
+          <div className="w-11 h-11 rounded-2xl bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200/80 dark:border-indigo-800/80 flex items-center justify-center text-[#5145F5] dark:text-indigo-400 shadow-xs shrink-0">
+            <NavIcon id="flashcards" filled className="w-5 h-5" />
           </div>
           <div className="min-w-0">
             <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight truncate">
@@ -906,13 +910,13 @@ export default function FlashcardStudySession({
         {/* Right Toolbar: Live XP + Builder Toggle + Manual Add */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {/* Live Persistent XP & Level Pill */}
-          <div className="relative flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/70">
+          <div className="relative flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/70">
             <Zap className="w-4 h-4 text-amber-500 fill-amber-500 shrink-0" />
             <div className="flex items-baseline gap-1.5">
-              <span className="text-xs sm:text-sm font-black font-mono tabular-nums text-emerald-800 dark:text-emerald-200">
+              <span className="text-xs sm:text-sm font-black font-mono tabular-nums text-amber-800 dark:text-amber-200">
                 {xpStats.totalXp} XP
               </span>
-              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
                 · Lvl {xpStats.level}
               </span>
             </div>
@@ -938,14 +942,14 @@ export default function FlashcardStudySession({
             onClick={() => setIsBuilderOpen((v) => !v)}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs border border-slate-200 dark:border-slate-700 cursor-pointer transition-colors"
           >
-            <Layers className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            <Layers className="w-3.5 h-3.5 text-[#5145F5] dark:text-indigo-400" />
             <span>{isBuilderOpen ? 'Hide Generator' : 'Generate New'}</span>
           </button>
 
           <button
             type="button"
             onClick={openCreateModal}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs cursor-pointer transition-colors"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-[#5145F5] hover:bg-indigo-700 text-white font-bold text-xs shadow-xs cursor-pointer transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>New Card</span>
@@ -963,7 +967,7 @@ export default function FlashcardStudySession({
             className="overflow-hidden"
           >
             <div className="p-4 sm:p-5 rounded-3xl bg-white/85 dark:bg-slate-900/85 border border-slate-200/90 dark:border-slate-800/90 backdrop-blur-xl shadow-sm space-y-4">
-              {/* Two-Option Source Toggle (Zero Purple & Zero Blue) */}
+              {/* Two-Option Source Toggle */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="inline-flex p-1 rounded-2xl bg-slate-100 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700/80 w-fit">
                   <button
@@ -974,11 +978,11 @@ export default function FlashcardStudySession({
                     }}
                     className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
                       sourceMode === 'uploaded'
-                        ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-xs'
+                        ? 'bg-white dark:bg-slate-900 text-[#5145F5] dark:text-indigo-300 shadow-xs'
                         : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
-                    <Folder className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    <Folder className="w-4 h-4 text-[#5145F5] dark:text-indigo-400" />
                     <span>Uploaded Materials</span>
                   </button>
 
@@ -1059,7 +1063,7 @@ export default function FlashcardStudySession({
                               setSelectedFileIds(visibleFiles.map((f) => f.id));
                               setSelectedNoteIds(visibleNotes.map((n) => n.id));
                             }}
-                            className="font-bold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                            className="font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                           >
                             Select All
                           </button>
@@ -1108,12 +1112,12 @@ export default function FlashcardStudySession({
                             }
                             className={`text-left p-2.5 rounded-xl border transition-all flex items-start gap-2.5 cursor-pointer ${
                               checked
-                                ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/35'
+                                ? 'border-[#5145F5] bg-indigo-50/70 dark:bg-indigo-950/35'
                                 : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300'
                             }`}
                           >
                             {checked ? (
-                              <CheckSquare className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                              <CheckSquare className="w-4 h-4 text-[#5145F5] dark:text-indigo-400 shrink-0 mt-0.5" />
                             ) : (
                               <Square className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
                             )}
@@ -1142,12 +1146,12 @@ export default function FlashcardStudySession({
                             }
                             className={`text-left p-2.5 rounded-xl border transition-all flex items-start gap-2.5 cursor-pointer ${
                               checked
-                                ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/35'
+                                ? 'border-[#5145F5] bg-indigo-50/70 dark:bg-indigo-950/35'
                                 : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300'
                             }`}
                           >
                             {checked ? (
-                              <CheckSquare className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                              <CheckSquare className="w-4 h-4 text-[#5145F5] dark:text-indigo-400 shrink-0 mt-0.5" />
                             ) : (
                               <Square className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
                             )}
@@ -1176,7 +1180,7 @@ export default function FlashcardStudySession({
                         value={webQuery}
                         onChange={(e) => setWebQuery(e.target.value)}
                         placeholder="Ask or enter a topic (e.g., What is Newton's Law?, Photosynthesis, Calculus)..."
-                        className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+                        className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-[#5145F5]"
                       />
                     </div>
                     <button
@@ -1206,7 +1210,7 @@ export default function FlashcardStudySession({
                           <button
                             type="button"
                             onClick={() => setSelectedWebSourceIds(webSources.map((s) => s.id))}
-                            className="font-bold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                            className="font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                           >
                             Select All
                           </button>
@@ -1276,36 +1280,31 @@ export default function FlashcardStudySession({
                 </div>
               )}
 
-              {/* 110% AI-GENERATED GENERATE BUTTON (ZERO PURPLE & ZERO BLUE — Emerald/Teal/Amber/Coral Glow + AI Logo) */}
+              {/* BRAND UNIFIED GENERATE BUTTON */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Shows a pre-study summary of all questions first — read it to unlock bonus XP!
+                  Reviews a comprehensive conceptual summary of the material first — read it to unlock bonus XP!
                 </p>
 
                 <button
                   type="button"
                   disabled={isGenerating}
                   onClick={handleGenerateFlashcards}
-                  className="relative overflow-hidden group inline-flex items-center gap-2.5 px-5 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-600 via-teal-500 to-amber-500 hover:from-emerald-500 hover:via-teal-400 hover:to-amber-400 text-white font-black text-xs sm:text-sm shadow-lg shadow-emerald-600/25 ring-1 ring-amber-300/40 cursor-pointer disabled:opacity-60 transition-all active:scale-97"
+                  className="relative overflow-hidden group inline-flex items-center gap-2.5 px-6 py-3 rounded-2xl bg-[#5145F5] hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm shadow-lg shadow-indigo-600/25 cursor-pointer disabled:opacity-60 transition-all active:scale-97"
                 >
-                  {/* Animated subtle prism sheen */}
-                  <span className="pointer-events-none absolute inset-0 -translate-x-full group-hover:translate-x-full transition-transform duration-700 bg-gradient-to-r from-transparent via-white/25 to-transparent" />
+                  {/* Animated subtle sheen */}
+                  <span className="pointer-events-none absolute inset-0 -translate-x-full group-hover:translate-x-full transition-transform duration-700 bg-gradient-to-r from-transparent via-white/20 to-transparent" />
 
-                  <img
-                    src="/flashcards-ai-logo.jpg"
-                    alt=""
-                    className="relative w-5 h-5 rounded-md object-cover ring-1 ring-white/40 shrink-0"
-                  />
                   {isGenerating ? (
                     <>
-                      <Loader2 className="relative w-4 h-4 animate-spin text-amber-100" />
-                      <span className="relative">Crafting Overview & Flashcards...</span>
+                      <Loader2 className="relative w-4 h-4 animate-spin text-indigo-100" />
+                      <span className="relative">Synthesizing Topic & Flashcards...</span>
                     </>
                   ) : (
                     <>
-                      <AiStarburstIcon className="relative w-4 h-4 shrink-0" />
+                      <Sparkles className="relative w-4 h-4 text-amber-300 shrink-0" />
                       <span className="relative">Generate AI Flashcards</span>
-                      <span className="relative px-1.5 py-0.5 rounded-md bg-black/20 text-amber-200 text-[10px] font-extrabold tracking-wider uppercase border border-white/20">
+                      <span className="relative px-1.5 py-0.5 rounded-md bg-white/20 text-white text-[10px] font-extrabold tracking-wider uppercase border border-white/20">
                         AI
                       </span>
                     </>
@@ -1317,24 +1316,24 @@ export default function FlashcardStudySession({
         )}
       </AnimatePresence>
 
-      {/* 3. PRE-FLASHCARD READING SUMMARY GATE ("Summary of all questions -> Reads automatically -> 'I have read it' button -> Reveal cards + XP") */}
+      {/* 3. PRE-FLASHCARD READING SUMMARY GATE (Narrative Educational Synthesis -> Reads -> "I have read it" -> Reveal Cards + XP) */}
       {pendingOverview ? (
         <motion.div
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
-          className="p-6 sm:p-8 rounded-3xl bg-white/90 dark:bg-slate-900/90 border-2 border-emerald-200 dark:border-emerald-800/70 backdrop-blur-2xl shadow-xl space-y-5"
+          className="p-6 sm:p-8 rounded-3xl bg-white/90 dark:bg-slate-900/90 border-2 border-indigo-200 dark:border-indigo-800/70 backdrop-blur-2xl shadow-xl space-y-5"
         >
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-emerald-50 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400 flex items-center justify-center border border-emerald-200/70 dark:border-emerald-800/70">
+              <div className="w-10 h-10 rounded-2xl bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center border border-indigo-200/70 dark:border-indigo-800/70">
                 <BookOpen className="w-5 h-5" />
               </div>
               <div>
-                <span className="text-[10px] font-black uppercase tracking-wider text-amber-600 dark:text-amber-400">
-                  Step 1 · Pre-Study Summary
+                <span className="text-[10px] font-black uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                  Step 1 · Pre-Study Conceptual Synthesis
                 </span>
                 <h2 className="text-lg sm:text-xl font-black text-slate-900 dark:text-white">
-                  What These Flashcards Cover: {pendingOverview.title}
+                  Topic Synthesis: {pendingOverview.title}
                 </h2>
               </div>
             </div>
@@ -1356,30 +1355,35 @@ export default function FlashcardStudySession({
             onScroll={handleOverviewScroll}
             className="max-h-80 overflow-y-auto pr-2 space-y-4 text-sm text-slate-700 dark:text-slate-200 leading-relaxed"
           >
-            <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-800/50">
-              <p className="font-semibold text-slate-800 dark:text-slate-100">
+            {/* Core Narrative Educational Overview */}
+            <div className="p-4 sm:p-5 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/50 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-black uppercase tracking-wider text-[#5145F5] dark:text-indigo-400">
+                <Sparkles className="w-4 h-4 text-amber-500" />
+                <span>Foundational Curriculum Knowledge</span>
+              </div>
+              <p className="text-sm sm:text-base leading-relaxed text-slate-800 dark:text-slate-100 font-normal whitespace-pre-line">
                 {pendingOverview.coverageSummary}
               </p>
             </div>
 
-            <div className="space-y-2">
-              <h3 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Questions & Topics Included ({pendingOverview.cards.length} Cards):
-              </h3>
-              <ul className="space-y-2">
-                {pendingOverview.questionSummaries.map((item, idx) => (
-                  <li
-                    key={idx}
-                    className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-xs sm:text-sm"
-                  >
-                    <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[10px] font-black flex items-center justify-center shrink-0 mt-0.5">
-                      {idx + 1}
+            {/* Thematic Pillars Covered */}
+            {pendingOverview.thematicPillars && pendingOverview.thematicPillars.length > 0 && (
+              <div className="space-y-2">
+                <h3 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Key Thematic Pillars Covered ({pendingOverview.cards.length} Cards Total):
+                </h3>
+                <div className="flex flex-wrap gap-2">
+                  {pendingOverview.thematicPillars.map((pillar, idx) => (
+                    <span
+                      key={idx}
+                      className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white dark:bg-slate-800 border border-indigo-100 dark:border-indigo-900/40 text-indigo-700 dark:text-indigo-300 shadow-2xs"
+                    >
+                      {pillar}
                     </span>
-                    <span className="font-medium text-slate-800 dark:text-slate-200">{item}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Automatic Reading Progress & Reveal of "I have read it" Button */}
@@ -1387,16 +1391,16 @@ export default function FlashcardStudySession({
             <div className="flex items-center justify-between text-xs font-bold">
               <span className="text-slate-500 dark:text-slate-400">
                 {hasFinishedReading
-                  ? 'Reading complete — ready to earn your bonus XP!'
-                  : 'Read the summary above to unlock the flashcards...'}
+                  ? 'Synthesis reviewed — ready to earn your bonus XP and begin study!'
+                  : 'Scroll through and read the synthesis above to unlock the flashcards...'}
               </span>
-              <span className="text-emerald-600 dark:text-emerald-400 font-mono">{readProgressPct}%</span>
+              <span className="text-indigo-600 dark:text-indigo-400 font-mono">{readProgressPct}%</span>
             </div>
 
             <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
               <div
                 style={{ width: `${readProgressPct}%` }}
-                className="h-full bg-gradient-to-r from-emerald-500 to-amber-500 transition-all duration-150 rounded-full"
+                className="h-full bg-gradient-to-r from-[#5145F5] to-indigo-600 transition-all duration-150 rounded-full"
               />
             </div>
 
@@ -1410,7 +1414,7 @@ export default function FlashcardStudySession({
                   <button
                     type="button"
                     onClick={handleConfirmOverviewRead}
-                    className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-gradient-to-r from-emerald-600 to-amber-500 hover:from-emerald-500 hover:to-amber-400 text-white font-black text-sm shadow-lg shadow-emerald-600/25 cursor-pointer transition-all active:scale-97"
+                    className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-gradient-to-r from-[#5145F5] to-indigo-700 hover:from-indigo-600 hover:to-indigo-800 text-white font-black text-sm shadow-lg shadow-indigo-600/25 cursor-pointer transition-all active:scale-97"
                   >
                     <Check className="w-4 h-4 stroke-[3]" />
                     <span>I have read it (+15 XP)</span>
@@ -1504,7 +1508,7 @@ export default function FlashcardStudySession({
                 <button
                   type="button"
                   onClick={() => setIsDeckListExpanded((v) => !v)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-bold text-[11px] border border-emerald-200/70 dark:border-emerald-800/70 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] border border-indigo-200/70 dark:border-indigo-800/70 cursor-pointer"
                 >
                   <span>Manage All ({deckCards.length})</span>
                   {isDeckListExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
@@ -1544,7 +1548,7 @@ export default function FlashcardStudySession({
           </AnimatePresence>
 
           {statusMessage && (
-            <div className="flex items-center justify-between px-4 py-2.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-800 dark:text-emerald-200">
+            <div className="flex items-center justify-between px-4 py-2.5 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-xs font-bold text-indigo-800 dark:text-indigo-200">
               <div className="flex items-center gap-2">
                 <Trophy className="w-4 h-4 text-amber-500" />
                 <span>{statusMessage}</span>
@@ -1564,14 +1568,14 @@ export default function FlashcardStudySession({
                   <span className="text-slate-700 dark:text-slate-200">
                     Deck Mastery Progress
                   </span>
-                  <span className="font-mono font-black text-emerald-600 dark:text-emerald-400">
+                  <span className="font-mono font-black text-indigo-600 dark:text-indigo-400">
                     {masteryStats.masteryPct}% Mastered
                   </span>
                 </div>
 
                 <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <motion.div
-                    className="h-full bg-gradient-to-r from-emerald-500 via-teal-500 to-amber-400 rounded-full"
+                    className="h-full bg-gradient-to-r from-indigo-500 to-indigo-600 rounded-full"
                     initial={false}
                     animate={{ width: `${masteryStats.masteryPct}%` }}
                     transition={{ type: 'spring', stiffness: 180, damping: 24 }}
@@ -1615,7 +1619,7 @@ export default function FlashcardStudySession({
                       }}
                       className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                         isActive
-                          ? 'bg-emerald-600 text-white shadow-xs'
+                          ? 'bg-[#5145F5] text-white shadow-xs'
                           : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:border-slate-300'
                       }`}
                     >
@@ -1630,7 +1634,7 @@ export default function FlashcardStudySession({
           {/* MAIN 3D FLIPPING FLASHCARD STAGE */}
           {filteredCards.length === 0 ? (
             <div className="max-w-2xl mx-auto py-16 px-6 text-center border-2 border-dashed border-slate-200 dark:border-slate-800 rounded-3xl bg-white/50 dark:bg-slate-900/40 space-y-3">
-              <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
+              <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto">
                 <Layers className="w-6 h-6" />
               </div>
               <h3 className="text-base font-black text-slate-800 dark:text-slate-200">
@@ -1650,7 +1654,7 @@ export default function FlashcardStudySession({
                     setActiveBoxFilter('all');
                     setCurrentIndex(0);
                   }}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-[#5145F5] hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
                 >
                   Show All Cards ({deckCards.length})
                 </button>
@@ -1673,12 +1677,12 @@ export default function FlashcardStudySession({
                   {/* FRONT FACE */}
                   <div
                     style={{ backfaceVisibility: 'hidden' }}
-                    className="absolute inset-0 w-full h-full rounded-3xl p-6 sm:p-8 flex flex-col justify-between bg-white/85 dark:bg-slate-900/85 backdrop-blur-2xl border-2 border-slate-200/90 dark:border-slate-800/90 shadow-xl group-hover:border-emerald-400 dark:group-hover:border-emerald-600 transition-colors"
+                    className="absolute inset-0 w-full h-full rounded-3xl p-6 sm:p-8 flex flex-col justify-between bg-white/85 dark:bg-slate-900/85 backdrop-blur-2xl border-2 border-slate-200/90 dark:border-slate-800/90 shadow-xl group-hover:border-indigo-400 dark:group-hover:border-indigo-600 transition-colors"
                   >
                     {/* Header Toolbar */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="px-2.5 py-1 rounded-xl text-[10px] font-extrabold uppercase tracking-wider bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/60 truncate">
+                        <span className="px-2.5 py-1 rounded-xl text-[10px] font-extrabold uppercase tracking-wider bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60 truncate">
                           {currentCard.topic || 'Concept'}
                         </span>
                         <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 shrink-0">
@@ -1711,7 +1715,7 @@ export default function FlashcardStudySession({
                           type="button"
                           onClick={() => openEditModal(currentCard)}
                           title="Edit flashcard"
-                          className="p-2 rounded-xl text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                          className="p-2 rounded-xl text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 cursor-pointer"
                         >
                           <Pencil className="w-4 h-4" />
                         </button>
@@ -1746,10 +1750,10 @@ export default function FlashcardStudySession({
                       backfaceVisibility: 'hidden',
                       transform: 'rotateY(180deg)'
                     }}
-                    className="absolute inset-0 w-full h-full rounded-3xl p-6 sm:p-8 flex flex-col justify-between bg-emerald-50/90 dark:bg-slate-900/90 backdrop-blur-2xl border-2 border-emerald-400 dark:border-emerald-700/80 shadow-2xl"
+                    className="absolute inset-0 w-full h-full rounded-3xl p-6 sm:p-8 flex flex-col justify-between bg-indigo-50/90 dark:bg-slate-900/90 backdrop-blur-2xl border-2 border-indigo-300 dark:border-indigo-800/80 shadow-2xl"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="px-2.5 py-1 rounded-xl text-[10px] font-extrabold uppercase tracking-wider bg-emerald-200/80 dark:bg-emerald-900/80 text-emerald-900 dark:text-emerald-100">
+                      <span className="px-2.5 py-1 rounded-xl text-[10px] font-extrabold uppercase tracking-wider bg-indigo-100 dark:bg-indigo-950/80 text-indigo-900 dark:text-indigo-200 border border-indigo-200/70 dark:border-indigo-800/60">
                         Answer
                       </span>
 
@@ -1779,14 +1783,14 @@ export default function FlashcardStudySession({
                       </p>
                     </div>
 
-                    <div className="flex items-center justify-center text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                    <div className="flex items-center justify-center text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
                       <span>Choose a Box below to earn XP and update mastery</span>
                     </div>
                   </div>
                 </motion.div>
               </div>
 
-              {/* LEITNER BOX + XP RATING BUTTONS (No Blue, No Purple) */}
+              {/* LEITNER BOX + XP RATING BUTTONS (Standard Brand & Status Colors) */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <button
                   type="button"
@@ -1800,16 +1804,16 @@ export default function FlashcardStudySession({
                 <button
                   type="button"
                   onClick={() => handleRateCard('hard')}
-                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-orange-200 dark:border-orange-900/60 hover:bg-orange-50 dark:hover:bg-orange-950/40 text-orange-600 dark:text-orange-400 shadow-xs cursor-pointer transition-all active:scale-97"
+                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900/60 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-amber-700 dark:text-amber-400 shadow-xs cursor-pointer transition-all active:scale-97"
                 >
                   <span className="text-xs font-black">2 · Hard</span>
-                  <span className="text-[10px] text-orange-500/80 font-bold">Box 1 (+5 XP)</span>
+                  <span className="text-[10px] text-amber-600/80 font-bold">Box 1 (+5 XP)</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => handleRateCard('good')}
-                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-teal-300 dark:border-teal-800/70 hover:bg-teal-50 dark:hover:bg-teal-950/40 text-teal-700 dark:text-teal-300 shadow-xs cursor-pointer transition-all active:scale-97"
+                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/60 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 shadow-xs cursor-pointer transition-all active:scale-97"
                 >
                   <span className="text-xs font-black">3 · Good</span>
                   <span className="text-[10px] text-amber-600 dark:text-amber-400 font-extrabold">Box 2 (+15 XP)</span>
@@ -1818,10 +1822,10 @@ export default function FlashcardStudySession({
                 <button
                   type="button"
                   onClick={() => handleRateCard('easy')}
-                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800/70 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 shadow-xs cursor-pointer transition-all active:scale-97"
+                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800/60 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-blue-700 dark:text-blue-300 shadow-xs cursor-pointer transition-all active:scale-97"
                 >
                   <span className="text-xs font-black">4 · Easy</span>
-                  <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-extrabold">Box 3 (+25 XP)</span>
+                  <span className="text-[10px] text-blue-600 dark:text-blue-400 font-extrabold">Box 3 (+25 XP)</span>
                 </button>
               </div>
 
@@ -1909,7 +1913,7 @@ export default function FlashcardStudySession({
                             }}
                             className="text-left min-w-0 flex-1 cursor-pointer group"
                           >
-                            <div className="text-xs font-bold text-slate-900 dark:text-white group-hover:text-emerald-600 line-clamp-2">
+                            <div className="text-xs font-bold text-slate-900 dark:text-white group-hover:text-indigo-600 line-clamp-2">
                               {idx + 1}. {card.front}
                             </div>
                             <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-1">
@@ -1922,7 +1926,7 @@ export default function FlashcardStudySession({
                               type="button"
                               onClick={() => openEditModal(card)}
                               title="Edit card"
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 cursor-pointer"
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
@@ -1938,7 +1942,7 @@ export default function FlashcardStudySession({
                         </div>
 
                         <div className="flex items-center justify-between text-[10px] pt-1 border-t border-slate-200/60 dark:border-slate-800">
-                          <span className="font-bold text-emerald-700 dark:text-emerald-400">{card.topic}</span>
+                          <span className="font-bold text-indigo-700 dark:text-indigo-400">{card.topic}</span>
                           <span className="px-2 py-0.5 rounded-md font-bold bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
                             Box {card.box || 1}
                           </span>
@@ -1987,7 +1991,7 @@ export default function FlashcardStudySession({
                     value={cardFrontInput}
                     onChange={(e) => setCardFrontInput(e.target.value)}
                     placeholder="e.g., What is Newton's Second Law of Motion?"
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-[#5145F5]"
                   />
                 </div>
 
@@ -2001,7 +2005,7 @@ export default function FlashcardStudySession({
                     value={cardBackInput}
                     onChange={(e) => setCardBackInput(e.target.value)}
                     placeholder="e.g., Force equals mass times acceleration (F = m * a)."
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-[#5145F5]"
                   />
                 </div>
 
@@ -2044,7 +2048,7 @@ export default function FlashcardStudySession({
                   </button>
                   <button
                     type="submit"
-                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer"
+                    className="px-5 py-2.5 rounded-xl bg-[#5145F5] hover:bg-indigo-700 text-white font-bold text-xs cursor-pointer shadow-md shadow-indigo-600/20"
                   >
                     {editingCardId ? 'Update Card' : 'Save Card'}
                   </button>

@@ -27,7 +27,8 @@ import {
   Edit3,
   Award,
   Plus,
-  AlertTriangle
+  AlertTriangle,
+  Zap
 } from 'lucide-react';
 import { useThemeMode } from '../../hooks/useThemeMode';
 import { useStudyStats } from '../../hooks/useStudyStats';
@@ -46,6 +47,7 @@ import {
   formatMinutesHuman
 } from './CustomFocusGoalAndTimer';
 import { SuccessLottieAnimation } from '../Common/SuccessLottieAnimation';
+import { useXpStats } from '../../utils/xpStorage';
 
 type SettingsTab = 'overview' | 'personal' | 'curriculum';
 
@@ -55,6 +57,7 @@ export function ProfileSettingsHub() {
     studyHoursFormatted,
     todayMinutes
   } = useStudyStats();
+  const xpStats = useXpStats();
 
   // Synchronous initial snapshot (0ms load, zero dummy data)
   const initialSnapshot = useMemo(() => readSyncProfileSnapshot(), []);
@@ -984,6 +987,12 @@ export function ProfileSettingsHub() {
                 <h1 className="text-xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight break-words sm:truncate max-w-full">
                   {displayIdentityName}
                 </h1>
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60 shadow-2xs">
+                  <Zap className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
+                  <span>Level {xpStats.level}</span>
+                  <span className="text-amber-400 font-normal">·</span>
+                  <span className="font-mono">{xpStats.totalXp.toLocaleString()} XP</span>
+                </span>
               </div>
 
               {heroMetadataItems.length > 0 && (
@@ -1013,7 +1022,7 @@ export function ProfileSettingsHub() {
         </div>
 
         {/* METRIC STRIP: Real-Time Personalized Tabular Figures */}
-        <div className="mt-5 sm:mt-7 pt-4 sm:pt-6 border-t border-slate-100 dark:border-white/10 grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4">
+        <div className="mt-5 sm:mt-7 pt-4 sm:pt-6 border-t border-slate-100 dark:border-white/10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-4">
           {/* Personalized Logged Study Hours Card */}
           <div className="p-4 sm:p-3.5 rounded-2xl bg-slate-50/70 sm:bg-white/70 dark:bg-white/5 border border-slate-200/80 dark:border-white/10 shadow-xs hover:border-sky-500/30 transition-all flex flex-col justify-between min-w-0">
             <div>
@@ -1084,6 +1093,39 @@ export function ProfileSettingsHub() {
             <p className={`text-[11px] font-medium mt-1 break-words sm:truncate ${examCountdown.phaseColor}`}>
               {examCountdown.phaseLabel}
             </p>
+          </div>
+
+          {/* Live XP & Academic Mastery Progress Card */}
+          <div className="p-4 sm:p-3.5 rounded-2xl bg-slate-50/70 sm:bg-white/70 dark:bg-white/5 border border-slate-200/80 dark:border-white/10 shadow-xs hover:border-amber-500/40 transition-all flex flex-col justify-between min-w-0">
+            <div>
+              <div className="flex items-start sm:items-center justify-between gap-2 mb-1.5">
+                <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400 text-xs font-medium min-w-0">
+                  <Zap className="w-4 h-4 text-amber-500 fill-amber-500 shrink-0" />
+                  <span className="break-words sm:truncate">Academic Mastery & XP</span>
+                </div>
+                <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/60 sm:bg-transparent px-2 py-0.5 sm:p-0 rounded-lg shrink-0">
+                  Level {xpStats.level}
+                </span>
+              </div>
+              <div className="text-xl sm:text-2xl font-mono font-bold tabular-nums text-slate-900 dark:text-white flex items-baseline gap-1.5 flex-wrap">
+                <span>{xpStats.totalXp.toLocaleString()}</span>
+                <span className="text-xs font-sans text-slate-500 dark:text-slate-400 font-normal">
+                  Total XP {xpStats.todayXp > 0 ? `(+${xpStats.todayXp} today)` : ''}
+                </span>
+              </div>
+            </div>
+            <div className="mt-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                <span className="font-mono tabular-nums">{xpStats.levelXpProgress} / {xpStats.xpPerLevel} XP to Level {xpStats.level + 1}</span>
+                <span className="font-mono font-bold tabular-nums text-amber-600 dark:text-amber-400">{xpStats.levelProgressPct}%</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-amber-400 via-amber-500 to-indigo-500 rounded-full transition-all duration-300"
+                  style={{ width: `${xpStats.levelProgressPct}%` }}
+                />
+              </div>
+            </div>
           </div>
         </div>
       </div>

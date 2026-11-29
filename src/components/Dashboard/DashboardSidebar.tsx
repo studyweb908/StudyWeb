@@ -65,7 +65,7 @@ export default function DashboardSidebar({
     { id: 'ai-tutor', label: 'Your AI Tutor', icon: <Sparkles className="w-4 h-4" />, highlight: true, colorClass: 'text-indigo-600 dark:text-indigo-400', bgClass: 'bg-indigo-50 dark:bg-indigo-950' },
     { id: 'scan-notes', label: 'Scan Notes', icon: <Camera className="w-4 h-4" />, colorClass: 'text-pink-600 dark:text-pink-400', bgClass: 'bg-pink-50 dark:bg-pink-950' },
     { id: 'quiz-center', label: 'Quizzes', icon: <Award className="w-4 h-4" />, colorClass: 'text-yellow-600 dark:text-yellow-400', bgClass: 'bg-yellow-50 dark:bg-yellow-950' },
-    { id: 'flashcards', label: 'Flashcards', icon: <Layers className="w-4 h-4" />, colorClass: 'text-emerald-600 dark:text-emerald-400', bgClass: 'bg-emerald-50 dark:bg-emerald-950' },
+    { id: 'flashcards', label: 'Flashcards', icon: <Layers className="w-4 h-4" />, colorClass: 'text-indigo-600 dark:text-indigo-400', bgClass: 'bg-indigo-50 dark:bg-indigo-950' },
     { id: 'study-planner', label: 'Study Planner', icon: <Calendar className="w-4 h-4" />, colorClass: 'text-sky-600 dark:text-sky-400', bgClass: 'bg-sky-50 dark:bg-sky-950', comingSoon: true },
     { id: 'subjects', label: 'Study Subject', icon: <BookOpen className="w-4 h-4" />, colorClass: 'text-rose-600 dark:text-rose-400', bgClass: 'bg-rose-50 dark:bg-rose-950', comingSoon: true },
     { id: 'resources', label: 'Resources', icon: <Library className="w-4 h-4" />, colorClass: 'text-pink-600 dark:text-pink-400', bgClass: 'bg-pink-50 dark:bg-pink-950', comingSoon: true },
@@ -156,9 +156,7 @@ export default function DashboardSidebar({
                   isCollapsedState ? 'justify-center px-0' : 'justify-start px-3'
                 } rounded-xl text-sm font-medium relative group cursor-pointer overflow-hidden whitespace-nowrap transition-colors duration-200 ${
                   isActive
-                    ? item.id === 'flashcards'
-                      ? 'text-emerald-700 dark:text-emerald-300 font-semibold'
-                      : 'text-indigo-600 dark:text-indigo-400 font-semibold'
+                    ? 'text-indigo-600 dark:text-indigo-400 font-semibold'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-white/5'
                 }`}
                 title={isCollapsedState ? item.label : undefined}
@@ -167,37 +165,19 @@ export default function DashboardSidebar({
                   <motion.div
                     layoutId={`${layoutIdPrefix}-sidebar-active-pill`}
                     transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                    className={`absolute inset-0 rounded-xl border ${
-                      item.id === 'flashcards'
-                        ? 'bg-emerald-50/95 dark:bg-emerald-500/15 border-emerald-200/80 dark:border-emerald-400/25'
-                        : 'bg-indigo-50/95 dark:bg-indigo-500/15 border-indigo-200/70 dark:border-indigo-400/20'
-                    }`}
+                    className="absolute inset-0 rounded-xl border bg-indigo-50/95 dark:bg-indigo-500/15 border-indigo-200/70 dark:border-indigo-400/20"
                   />
                 )}
                 <motion.span
                   animate={{ scale: isFilled ? 1.08 : 1 }}
                   transition={{ type: 'spring', stiffness: 450, damping: 24 }}
                   className={`relative z-10 flex items-center justify-center w-6 h-6 shrink-0 transition-colors duration-200 ${
-                    isActive
-                      ? item.id === 'flashcards'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-indigo-600 dark:text-indigo-400'
-                      : hoveredItemId === item.id
-                      ? item.id === 'flashcards'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-indigo-600 dark:text-indigo-400'
+                    isActive || hoveredItemId === item.id
+                      ? 'text-indigo-600 dark:text-indigo-400'
                       : 'text-slate-500 dark:text-slate-400'
                   }`}
                 >
-                  {item.id === 'flashcards' ? (
-                    <img
-                      src="/flashcards-ai-logo.jpg"
-                      alt="Flashcards"
-                      className="w-[22px] h-[22px] rounded-md object-cover shadow-2xs ring-1 ring-emerald-500/35"
-                    />
-                  ) : (
-                    <NavIcon id={item.id} filled={isFilled} className="w-[22px] h-[22px]" />
-                  )}
+                  <NavIcon id={item.id} filled={isFilled} className="w-[22px] h-[22px]" />
                 </motion.span>
 
                 <div
@@ -209,11 +189,7 @@ export default function DashboardSidebar({
                 >
                   <span
                     className={`tracking-tight text-[13.5px] truncate ${
-                      isActive
-                        ? item.id === 'flashcards'
-                          ? 'font-bold text-emerald-700 dark:text-emerald-300'
-                          : 'font-bold text-indigo-700 dark:text-indigo-300'
-                        : ''
+                      isActive ? 'font-bold text-indigo-700 dark:text-indigo-300' : ''
                     }`}
                   >
                     {item.label}

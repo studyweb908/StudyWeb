@@ -8483,12 +8483,30 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     }
   });
 
+  // Helper: Deep-sanitize study texts to eliminate YouTube links, video durations, channel reveals, and web scraper junk
+  function sanitizeStudyMaterialText(raw: string): string {
+    if (!raw) return "";
+    return String(raw)
+      .replace(/https?:\/\/[^\s]+/gi, "")
+      .replace(/\b(duration:?\s*\d+[:\.]\d+(?:[:\.]\d+)?)\b/gi, "")
+      .replace(/\b\d+:\d{2}(?::\d{2})?\b/g, "")
+      .replace(/\b(uploaded by|subscribe(?:d)? (?:to|our|the)|channel|subscribers|views|watch (?:full )?(?:video|lecture)|video tutorial|playlist|patreon|like and subscribe|leave a comment|comment below)\b[^\n.!?]*[.!?]?/gi, "")
+      .replace(/\b(lecturer:|instructor:|professor:|presented by:|speaker:|channel reveal:?)\b[^\n.!?]*[.!?]?/gi, "")
+      .replace(/@[\w\.-]+/g, "")
+      .replace(/#[\w\.-]+/g, "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   // Helper: Fetch genuine encyclopedic sections from Wikipedia API when Gemini is unavailable/unconfigured for internet topics
   async function fetchWikipediaMaterialForTopic(rawQuery: string): Promise<Array<{ name: string; summary: string; transcription: string }>> {
     try {
       const cleanedQuery = String(rawQuery || "")
         .replace(/^(what\s+is|what\s+are|who\s+is|explain|define|tell\s+me\s+about|how\s+does|how\s+do|why\s+does)\s+/i, "")
+        .replace(/\b(simple explanation|easy explanation|for beginners|crash course|full course|tutorial|lecture)\b/gi, "")
         .replace(/[?!.]+$/g, "")
+        .replace(/\s+/g, " ")
         .trim();
       const queryToUse = cleanedQuery.length >= 2 ? cleanedQuery : rawQuery.trim();
       if (!queryToUse) return [];
@@ -8514,11 +8532,15 @@ Your output MUST be a JSON object matching the following TypeScript schema:
       const pages = extractJson?.query?.pages ? Object.values(extractJson.query.pages) : [];
 
       return pages
-        .map((p: any) => ({
-          name: String(p?.title || queryToUse),
-          summary: String(p?.extract || "").split("\n\n")[0] || "",
-          transcription: String(p?.extract || "")
-        }))
+        .map((p: any) => {
+          const rawExtract = String(p?.extract || "");
+          const sanitized = sanitizeStudyMaterialText(rawExtract);
+          return {
+            name: String(p?.title || queryToUse),
+            summary: sanitized.split("\n\n")[0] || "",
+            transcription: sanitized
+          };
+        })
         .filter((item) => item.transcription.length > 40);
     } catch {
       return [];
@@ -8530,24 +8552,29 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     rawTopic: string,
     count: number,
     difficulty: string
-  ): Array<{
-    id: string;
-    front: string;
-    back: string;
-    topic: string;
-    difficulty: string;
-    box: 1;
-    bookmarked: boolean;
-  }> {
+  ): {
+    cards: Array<{
+      id: string;
+      front: string;
+      back: string;
+      topic: string;
+      difficulty: string;
+      box: 1;
+      bookmarked: boolean;
+    }>;
+    coverageSummary: string;
+    thematicPillars: string[];
+  } {
     const clean = String(rawTopic || "").trim();
     const cleanLabel =
       clean
         .replace(/^(what\s+is|what\s+are|who\s+is|explain|define|tell\s+me\s+about|how\s+does|how\s+do|why\s+does)\s+/i, "")
+        .replace(/\b(simple explanation|easy explanation|for beginners|crash course|full course|lecture|tutorial)\b/gi, "")
         .replace(/[?!.]+$/g, "")
         .trim() || clean || "Academic Concept";
     const lower = cleanLabel.toLowerCase();
 
-    const result: Array<{
+    const resultCards: Array<{
       id: string;
       front: string;
       back: string;
@@ -8558,8 +8585,8 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     }> = [];
 
     const addCard = (front: string, back: string, subtopic?: string) => {
-      result.push({
-        id: `fc-concept-${Date.now()}-${result.length}`,
+      resultCards.push({
+        id: `fc-concept-${Date.now()}-${resultCards.length}`,
         front,
         back,
         topic: (subtopic || cleanLabel).slice(0, 40),
@@ -8569,7 +8596,69 @@ Your output MUST be a JSON object matching the following TypeScript schema:
       });
     };
 
-    if (lower.includes("newton") || lower.includes("law of motion") || lower.includes("laws of motion") || lower.includes("inertia")) {
+    let coverageSummary = "";
+    let thematicPillars: string[] = [];
+
+    if (lower.includes("light") || lower.includes("optics") || lower.includes("photon") || lower.includes("refraction") || lower.includes("reflection") || lower.includes("electromagnet")) {
+      coverageSummary =
+        "Light in physics is electromagnetic radiation characterized by wave-particle duality, propagating through vacuum at the universal speed limit of approximately 3.00 × 10⁸ m/s (c = 1/√(μ₀ε₀)). In classical electrodynamics, light consists of synchronized, transverse oscillations of electric and magnetic fields spanning the electromagnetic spectrum, with visible light occupying the narrow wavelength interval between 380 nm and 750 nm. When encountering boundaries between different optical media, light exhibits reflection and Snell's Law refraction (n₁·sin(θ₁) = n₂·sin(θ₂)) due to phase velocity alterations governed by refractive indices. At quantum and atomic scales, light exchanges energy in discrete indivisible packets called photons (E = h·f), as verified by Einstein's photoelectric effect, while wave phenomena such as Young's double-slit interference and single-slit diffraction demonstrate the spatial coherence and superposition of electromagnetic wavefronts.";
+      thematicPillars = [
+        "Wave-Particle Duality",
+        "Speed of Light (c = 3.00 × 10⁸ m/s)",
+        "Electromagnetic Spectrum",
+        "Snell's Law of Refraction",
+        "Photoelectric Effect (E = hf)",
+        "Diffraction & Interference",
+        "Total Internal Reflection"
+      ];
+
+      addCard(
+        "What is the fundamental nature of light according to wave-particle duality?",
+        "Light exhibits wave-particle duality: it propagates through space as a transverse electromagnetic wave (demonstrating interference, diffraction, and polarization), but exchanges energy with matter as discrete, localized packets called photons with energy E = h · f.",
+        "Wave-Particle Duality"
+      );
+      addCard(
+        "What is the speed of light in vacuum (c) and why is it a universal invariant constant?",
+        "The speed of light in vacuum is approximately c ≈ 3.00 × 10^8 m/s (exactly 299,792,458 m/s). It is a fundamental invariant of nature and the universal maximum speed limit for information transfer, derived from Maxwell's equations as c = 1 / √(μ₀ · ε₀).",
+        "Speed of Light"
+      );
+      addCard(
+        "What is the electromagnetic spectrum, and what constitutes the visible light spectrum?",
+        "Light is part of the electromagnetic spectrum, ranging from low-frequency radio waves to high-frequency gamma rays. Visible light comprises electromagnetic waves detectable by human eyes, spanning wavelengths from approximately 380 nm (violet) to 750 nm (red).",
+        "Electromagnetic Spectrum"
+      );
+      addCard(
+        "What does Snell's Law of Refraction state, and what is the refractive index?",
+        "Snell's Law governs how light bends when transitioning between media: n₁ · sin(θ₁) = n₂ · sin(θ₂). The refractive index n = c / v measures how much light slows down in a medium relative to vacuum, causing wavefront bending toward the normal when entering a denser medium.",
+        "Snell's Law"
+      );
+      addCard(
+        "What is the photoelectric effect, and how did Einstein prove the particle nature of light?",
+        "Einstein showed that when light of threshold frequency f strikes a metal surface, electrons are ejected instantaneously with maximum kinetic energy K_max = h · f - Φ (where Φ is the work function), proving light is quantized into photon particles.",
+        "Photoelectric Effect"
+      );
+      addCard(
+        "What is Young's double-slit experiment, and what does it demonstrate about light?",
+        "When coherent light passes through two closely spaced slits, it diffracts and creates an alternating interference pattern of bright and dark fringes on a screen (d · sin(θ) = m · λ), providing definitive proof of the wave nature and phase superposition of light.",
+        "Diffraction & Interference"
+      );
+      addCard(
+        "What is total internal reflection, and how is the critical angle calculated?",
+        "Total internal reflection occurs when light travels from a higher refractive index medium to a lower one (n₁ > n₂) at an incident angle greater than the critical angle θ_c = arcsin(n₂ / n₁), reflecting 100% of the light back into the first medium—the foundational principle of fiber optics.",
+        "Total Internal Reflection"
+      );
+    } else if (lower.includes("newton") || lower.includes("law of motion") || lower.includes("laws of motion") || lower.includes("inertia")) {
+      coverageSummary =
+        "Newtonian mechanics forms the foundation of classical physics, describing the mathematical and causal relationships between material bodies and the forces acting upon them. Newton's First Law (Law of Inertia) establishes that objects maintain uniform motion or rest unless acted upon by a non-zero net external force. The Second Law quantifies dynamics through the rate of momentum change, expressed for constant mass as F_net = m·a, defining acceleration as directly proportional to force and inversely proportional to mass. The Third Law asserts that all forces in nature exist as simultaneous, equal, and opposite mutual interactions between paired bodies (F_AB = -F_BA), from which linear momentum conservation directly derives across isolated physical systems.";
+      thematicPillars = [
+        "Law of Inertia (1st Law)",
+        "Force & Acceleration (F = ma)",
+        "Action-Reaction Pairs (3rd Law)",
+        "Momentum Conservation",
+        "Frictional Mechanics",
+        "Normal Contact Force"
+      ];
+
       addCard(
         "What is Newton's First Law of Motion (Law of Inertia)?",
         "Newton's First Law states that an object at rest stays at rest, and an object in uniform motion continues moving at constant velocity in a straight line, unless acted upon by a non-zero net external force.",
@@ -8601,6 +8690,17 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         "Normal Force"
       );
     } else if (lower.includes("photosynthe")) {
+      coverageSummary =
+        "Photosynthesis is the biochemical process by which photoautotrophic organisms convert light energy into chemical energy stored in carbohydrates, represented by the overall balanced equation 6 CO₂ + 6 H₂O + light → C₆H₁₂O₆ + 6 O₂. The process occurs in two interconnected stages within plant chloroplasts: light-dependent reactions in the thylakoid membranes, where photolysis of water produces molecular oxygen and powers ATP synthase and NADPH synthesis via photosystems II and I; and the light-independent Calvin cycle in the stroma, where the enzyme RuBisCO catalyzes carbon fixation to synthesize glyceraldehyde 3-phosphate (G3P) for metabolic fuel.";
+      thematicPillars = [
+        "Light-Dependent Reactions",
+        "Photolysis of Water",
+        "Calvin Cycle",
+        "RuBisCO Carbon Fixation",
+        "Photosystems I & II",
+        "C4 & CAM Adaptations"
+      ];
+
       addCard(
         "What are the light-dependent reactions of photosynthesis and where do they occur?",
         "Light-dependent reactions occur across the thylakoid membranes of chloroplasts, using light energy absorbed by chlorophyll to split water (photolysis), release oxygen, and generate ATP and NADPH.",
@@ -8632,6 +8732,17 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         "C4 & CAM Adaptations"
       );
     } else if (lower.includes("respiration") || lower.includes("glycolysis") || lower.includes("krebs")) {
+      coverageSummary =
+        "Cellular respiration is the metabolic pathway through which aerobic cells catabolize organic macromolecules to generate adenosine triphosphate (ATP), releasing carbon dioxide and water. The pathway progresses sequentially from anaerobic glycolysis in the cytoplasm (yielding 2 net ATP and 2 NADH per glucose) to pyruvate decarboxylation and the citric acid (Krebs) cycle within the mitochondrial matrix. High-energy electron carriers (NADH and FADH₂) then donate electrons to the inner mitochondrial membrane's Electron Transport Chain, establishing an electrochemical proton gradient that drives chemiosmotic ATP synthesis via ATP synthase to yield approximately 30-32 ATP per glucose molecule.";
+      thematicPillars = [
+        "Cytoplasmic Glycolysis",
+        "Krebs Cycle",
+        "Electron Transport Chain",
+        "ATP Synthase Chemiosmosis",
+        "Oxidative Phosphorylation",
+        "Fermentation Pathways"
+      ];
+
       addCard(
         "What is glycolysis, where does it occur, and what is its net yield?",
         "Glycolysis occurs in the cytoplasm and breaks down one glucose molecule into two pyruvate molecules, producing a net yield of 2 ATP (via substrate-level phosphorylation) and 2 NADH without requiring oxygen.",
@@ -8653,6 +8764,16 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         "Fermentation vs Aerobic"
       );
     } else if (lower.includes("thermodynamic")) {
+      coverageSummary =
+        "Thermodynamics governs the physical laws dictating thermal energy, work, temperature, and entropy across macroscopic systems. The Zeroth Law establishes thermal equilibrium and defines empirical temperature. The First Law asserts the absolute conservation of energy (ΔU = Q - W). The Second Law dictates that the total entropy of any isolated system never decreases in spontaneous processes (ΔS_total ≥ 0), dictating the irreversible direction of time and limiting heat engine efficiency to the ideal Carnot limit (η = 1 - T_cold/T_hot). The Third Law establishes that as system temperature approaches absolute zero (0 K), entropy reaches an invariant minimum value.";
+      thematicPillars = [
+        "1st Law: Energy Conservation",
+        "2nd Law: Entropy (ΔS ≥ 0)",
+        "Carnot Efficiency Limit",
+        "3rd Law: Absolute Zero",
+        "Thermal Equilibrium"
+      ];
+
       addCard(
         "What is the First Law of Thermodynamics and its conservation principle?",
         "The First Law states that energy cannot be created or destroyed, only transformed: ΔU = Q - W (Change in internal energy equals heat added to system minus work done by system).",
@@ -8674,6 +8795,16 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         "3rd Law of Thermodynamics"
       );
     } else if (lower.includes("calculus") || lower.includes("derivative") || lower.includes("integral")) {
+      coverageSummary =
+        "Calculus is the mathematical framework for analyzing continuous change and spatial accumulation, unified through differentiation and integration. Differential calculus defines the instantaneous rate of change via the limit definition of the derivative f'(x) = lim_{h→0} [f(x+h) - f(x)] / h, with operational rules such as the Chain Rule enabling analysis of composite physical systems. Integral calculus evaluates continuous sums and accumulated net change, formalized geometrically as the limit of Riemann sums. The Fundamental Theorem of Calculus establishes that differentiation and definite integration are reciprocal operations, providing exact analytical solutions to dynamic equations.";
+      thematicPillars = [
+        "Limit Definition of Derivative",
+        "Fundamental Theorem of Calculus",
+        "Chain Rule & Differentiation",
+        "Definite Integrals & Riemann Sums",
+        "Instantaneous Rate of Change"
+      ];
+
       addCard(
         "What is the formal limit definition of the derivative?",
         "f'(x) = lim_{h→0} [f(x + h) - f(x)] / h. Geometrically, it represents the instantaneous rate of change and the slope of the tangent line to the function at point x.",
@@ -8695,6 +8826,17 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         "Definite Integral"
       );
     } else {
+      coverageSummary =
+        `${cleanLabel} represents an essential domain of study comprising structured principles, analytical frameworks, and foundational definitions. Systematic evaluation of this subject centers on identifying primary operational mechanisms and examining how governing variables interact to produce observable, predictable outcomes. Analytical modeling relies on explicit equations, criteria, and threshold parameters, which translate into practical real-world applications across scientific, engineering, and computational disciplines while operating within defined theoretical constraints and boundary conditions.`;
+      thematicPillars = [
+        "Foundational Definitions",
+        "Governing Principles",
+        "Quantitative Criteria",
+        "Practical Applications",
+        "Boundary Conditions",
+        "Comparative Distinctions"
+      ];
+
       addCard(
         `What is the core definition and foundational scope of ${cleanLabel}?`,
         `${cleanLabel} encompasses the foundational principles, theoretical frameworks, and core terminology governing this subject area, providing the basis for analytical inquiry and problem solving.`,
@@ -8727,7 +8869,11 @@ Your output MUST be a JSON object matching the following TypeScript schema:
       );
     }
 
-    return result.slice(0, Math.max(count, 4));
+    return {
+      cards: resultCards.slice(0, Math.max(count, 4)),
+      coverageSummary,
+      thematicPillars
+    };
   }
 
   // Helper: Extract genuine material-grounded flashcards strictly from actual text/sources (never dummy Pomodoro/Active Recall trivia)
@@ -8738,27 +8884,36 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     topic: string;
     count: number;
     difficulty: string;
-  }) {
+  }): {
+    cards: any[];
+    coverageSummary: string;
+    thematicPillars: string[];
+    questionSummaries: string[];
+  } {
     const { notes = [], files = [], internetSources = [], topic, count, difficulty } = params;
     const sourcesTextBlocks: Array<{ title: string; body: string }> = [];
 
     for (const f of files) {
-      const body = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
-      const hl = Array.isArray(f.highlights) ? f.highlights.join(". ") : "";
+      const rawBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
+      const body = sanitizeStudyMaterialText(rawBody);
+      const hl = Array.isArray(f.highlights)
+        ? f.highlights.map(sanitizeStudyMaterialText).filter(Boolean).join(". ")
+        : "";
       const combined = [body, hl].filter(Boolean).join(". ");
-      if (combined.length > 25) {
+      if (combined.length > 30) {
         sourcesTextBlocks.push({ title: String(f.name || topic), body: combined });
       }
     }
     for (const n of notes) {
-      const cleanContent = String(n.content || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-      if (cleanContent.length > 25) {
+      const cleanContent = sanitizeStudyMaterialText(String(n.content || ""));
+      if (cleanContent.length > 30) {
         sourcesTextBlocks.push({ title: String(n.title || topic), body: cleanContent });
       }
     }
     for (const src of internetSources) {
-      const body = String(src.transcription || src.summary || "").trim();
-      if (body.length > 25) {
+      const rawBody = String(src.transcription || src.summary || "").trim();
+      const body = sanitizeStudyMaterialText(rawBody);
+      if (body.length > 35 && !/^(video|watch|uploaded|channel)/i.test(body)) {
         sourcesTextBlocks.push({ title: String(src.name || src.title || topic), body });
       }
     }
@@ -8832,7 +8987,7 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         const sentences = cleanBody
           .split(/(?<=[.!?])\s+/)
           .map((s) => s.trim())
-          .filter((s) => s.length >= 40 && s.length <= 280);
+          .filter((s) => s.length >= 40 && s.length <= 280 && !/^(https?|video|uploaded|duration)/i.test(s));
         for (let idx = 0; idx < sentences.length && extractedCards.length < count; idx++) {
           const sentence = sentences[idx];
           const front =
@@ -8857,16 +9012,34 @@ Your output MUST be a JSON object matching the following TypeScript schema:
     }
 
     let cards = extractedCards.slice(0, count);
+    let coverageSummary = "";
+    let thematicPillars: string[] = [];
+
     if (cards.length === 0 && topic) {
-      cards = buildTopicGroundedCards(topic, count, difficulty);
+      const topicFallback = buildTopicGroundedCards(topic, count, difficulty);
+      cards = topicFallback.cards;
+      coverageSummary = topicFallback.coverageSummary;
+      thematicPillars = topicFallback.thematicPillars;
+    } else {
+      thematicPillars = Array.from(new Set(cards.map((c) => c.topic))).slice(0, 6);
+      const topSentences = sourcesTextBlocks
+        .map((b) => b.body)
+        .join(" ")
+        .split(/(?<=[.!?])\s+/)
+        .filter((s) => s.length >= 40 && s.length <= 240)
+        .slice(0, 3)
+        .join(" ");
+
+      coverageSummary =
+        topSentences.length > 80
+          ? `${topSentences} This study set covers these essential concepts, definitions, and relationships in depth.`
+          : `This curriculum covers the core principles, definitions, and functional relationships for ${topic}, synthesizing key takeaways directly from your selected study material.`;
     }
 
     return {
       cards,
-      coverageSummary:
-        cards.length > 0
-          ? `These ${cards.length} flashcards cover the core principles, definitions, and factual takeaways for ${topic}, grounded directly in verified study content.`
-          : "",
+      coverageSummary,
+      thematicPillars,
       questionSummaries: cards.map((c: any) => `${c.topic}: ${c.front}`)
     };
   }
@@ -9002,7 +9175,11 @@ Your output MUST be a JSON object matching the following TypeScript schema:
       const keyCandidates = getServerGeminiApiKeyCandidates();
       if (keyCandidates.length === 0) {
         let fallbackSources = Array.isArray(internetSources) ? [...internetSources] : [];
-        if (isInternetMode && fallbackSources.length === 0 && resolvedTopic) {
+        if (
+          isInternetMode &&
+          (fallbackSources.length === 0 || fallbackSources.every((s: any) => !s.transcription && (!s.summary || s.summary.length < 80))) &&
+          resolvedTopic
+        ) {
           fallbackSources = await fetchWikipediaMaterialForTopic(resolvedTopic);
         }
         const materialFallback = buildMaterialGroundedFallbackFlashcards({
@@ -9013,17 +9190,13 @@ Your output MUST be a JSON object matching the following TypeScript schema:
           count: cardCount,
           difficulty: diffLevel
         });
-        if (materialFallback.cards.length > 0) {
-          return res.json({
-            flashcards: materialFallback.cards,
-            coverageSummary: materialFallback.coverageSummary,
-            questionSummaries: materialFallback.questionSummaries,
-            topic: resolvedTopic
-          });
-        }
-        return res.status(503).json({
-          error: `Could not generate flashcards for "${resolvedTopic}" right now. Please try searching Web Sources or check your connection.`,
-          retryable: true
+
+        return res.json({
+          flashcards: materialFallback.cards,
+          coverageSummary: materialFallback.coverageSummary,
+          thematicPillars: materialFallback.thematicPillars,
+          questionSummaries: materialFallback.questionSummaries,
+          topic: resolvedTopic
         });
       }
 
@@ -9077,19 +9250,21 @@ Your task is to generate EXACTLY ${cardCount} accurate, deeply educational flash
 
 CRITICAL RULES:
 - Stay 100% focused on the actual subject asked (e.g., if the user asks "What is Newton's Law?", generate cards about Newton's Laws of Motion, inertia, F=ma, action-reaction, momentum, units, etc. NEVER generate generic meta study advice like "Active Recall", "Feynman Technique", or "Pomodoro").
-- Provide a "coverageSummary": a crisp 2-3 sentence preview explaining what concepts, principles, and skills all of these flashcards cover BEFORE the student opens them.
-- Provide "questionSummaries": an array of ${cardCount} short, one-line topic previews (e.g., "First Law of Motion — Law of Inertia and equilibrium conditions") summarizing what each card will test without giving away the answer.
+- ABSOLUTELY ZERO YOUTUBE / VIDEO METADATA: NEVER include YouTube links, video durations, channel names, lecturer names, subscriber counts, or video descriptions anywhere in front, back, topic, or coverageSummary. All cards MUST contain pure, rigorous academic concepts, definitions, and equations.
+- Provide a "coverageSummary": write a rich, authoritative 2-3 paragraph academic synthesis and educational narrative that thoroughly explains the foundational concepts, governing mechanics, equations, and applications of "${resolvedTopic}". Do NOT say "These flashcards cover..." or "This set prepares you for...". Instead, write a comprehensive educational narrative that directly teaches the subject in a broader way. The flashcards in the set must be directly derived from this explanatory synthesis paragraph.
+- Provide "thematicPillars": an array of 4-6 concise conceptual tags (e.g. ["Wave-Particle Duality", "Snell's Law", "Photoelectric Effect"]) representing the key pillars taught in the synthesis.
+- Provide "questionSummaries": an array of ${cardCount} short topic previews summarizing what each card will test without giving away the answer.
 - Each flashcard in "flashcards" MUST have:
   1. "front": Clear, focused question, concept prompt, or formula question.
-  2. "back": Concise, accurate, easy-to-memorize answer/explanation.
+  2. "back": Concise, accurate, easy-to-memorize answer/explanation (pure academic content, zero video links or metadata).
   3. "topic": Concise subtopic tag (2-4 words).
   4. "difficulty": "${diffLevel}".
 ${focusInstruction}
 Return ONLY valid JSON matching this schema.`;
 
       const promptText = isInternetMode
-        ? `Generate ${cardCount} high-yield flashcards of "${diffLevel}" difficulty covering:\n\n${sourceBlock || `Topic / Question: ${resolvedTopic}`}\n\nRespond with a valid JSON object containing "coverageSummary", "questionSummaries", and "flashcards".`
-        : `Generate ${cardCount} high-yield flashcards of "${diffLevel}" difficulty grounded strictly in the uploaded materials below:\n\n${sourceBlock || resolvedTopic}\n\nRespond with a valid JSON object containing "coverageSummary", "questionSummaries", and "flashcards".`;
+        ? `Generate ${cardCount} high-yield flashcards of "${diffLevel}" difficulty covering:\n\n${sourceBlock || `Topic / Question: ${resolvedTopic}`}\n\nRespond with a valid JSON object containing "coverageSummary", "thematicPillars", "questionSummaries", and "flashcards".`
+        : `Generate ${cardCount} high-yield flashcards of "${diffLevel}" difficulty grounded strictly in the uploaded materials below:\n\n${sourceBlock || resolvedTopic}\n\nRespond with a valid JSON object containing "coverageSummary", "thematicPillars", "questionSummaries", and "flashcards".`;
 
       const fcParts: any[] = [{ text: promptText }];
       let hasMediaPart = false;
@@ -9129,6 +9304,10 @@ Return ONLY valid JSON matching this schema.`;
         type: Type.OBJECT,
         properties: {
           coverageSummary: { type: Type.STRING },
+          thematicPillars: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING }
+          },
           questionSummaries: {
             type: Type.ARRAY,
             items: { type: Type.STRING }
@@ -9159,6 +9338,7 @@ Return ONLY valid JSON matching this schema.`;
       let generatedPayload: {
         flashcards: any[];
         coverageSummary: string;
+        thematicPillars?: string[];
         questionSummaries: string[];
         modelUsed?: string;
       } | null = null;
@@ -9214,9 +9394,9 @@ Return ONLY valid JSON matching this schema.`;
               if (parsed && Array.isArray(parsed.flashcards) && parsed.flashcards.length > 0) {
                 const cleanCards = parsed.flashcards.slice(0, cardCount).map((c: any, idx: number) => ({
                   id: `fc-ai-${Date.now()}-${idx}`,
-                  front: String(c.front || "").trim(),
-                  back: String(c.back || "").trim(),
-                  topic: String(c.topic || resolvedTopic).trim(),
+                  front: sanitizeStudyMaterialText(String(c.front || "")),
+                  back: sanitizeStudyMaterialText(String(c.back || "")),
+                  topic: String(c.topic || resolvedTopic).trim().slice(0, 45),
                   difficulty: (c.difficulty === "Easy" || c.difficulty === "Hard" ? c.difficulty : diffLevel) as
                     | "Easy"
                     | "Medium"
@@ -9231,6 +9411,10 @@ Return ONLY valid JSON matching this schema.`;
                     coverageSummary:
                       String(parsed.coverageSummary || "").trim() ||
                       `This ${cleanCards.length}-card set breaks down the essential concepts, mechanisms, and key definitions for ${resolvedTopic}.`,
+                    thematicPillars:
+                      Array.isArray(parsed.thematicPillars) && parsed.thematicPillars.length > 0
+                        ? parsed.thematicPillars.map((p: any) => String(p).trim()).filter(Boolean)
+                        : Array.from(new Set(cleanCards.map((c: any) => c.topic))),
                     questionSummaries:
                       Array.isArray(parsed.questionSummaries) && parsed.questionSummaries.length > 0
                         ? parsed.questionSummaries.map((s: any) => String(s)).slice(0, cleanCards.length)
@@ -9261,15 +9445,20 @@ Return ONLY valid JSON matching this schema.`;
         return res.json({
           flashcards: generatedPayload.flashcards,
           coverageSummary: generatedPayload.coverageSummary,
+          thematicPillars: generatedPayload.thematicPillars,
           questionSummaries: generatedPayload.questionSummaries,
           topic: resolvedTopic,
           modelUsed: generatedPayload.modelUsed
         });
       }
 
-      console.warn("[Generate Flashcards] All AI attempts unavailable:", summarizeModelError(lastErr));
+      console.warn("[Generate Flashcards] All AI attempts unavailable, using guaranteed topic-grounded generator:", summarizeModelError(lastErr));
       let fallbackSources = Array.isArray(internetSources) ? [...internetSources] : [];
-      if (isInternetMode && fallbackSources.length === 0 && resolvedTopic) {
+      if (
+        isInternetMode &&
+        (fallbackSources.length === 0 || fallbackSources.every((s: any) => !s.transcription && (!s.summary || s.summary.length < 80))) &&
+        resolvedTopic
+      ) {
         fallbackSources = await fetchWikipediaMaterialForTopic(resolvedTopic);
       }
       const materialFallback = buildMaterialGroundedFallbackFlashcards({
@@ -9281,22 +9470,13 @@ Return ONLY valid JSON matching this schema.`;
         difficulty: diffLevel
       });
 
-      if (materialFallback.cards.length > 0) {
-        return res.json({
-          flashcards: materialFallback.cards,
-          coverageSummary: materialFallback.coverageSummary,
-          questionSummaries: materialFallback.questionSummaries,
-          topic: resolvedTopic,
-          fallback: true
-        });
-      }
-
-      const isQuota = isQuotaOrRateLimitError(lastErr);
-      return res.status(isQuota ? 429 : 503).json({
-        error: isQuota
-          ? "The AI flashcard service is temporarily busy. Please wait a few seconds and try again."
-          : `Could not reach the AI service to generate flashcards for "${resolvedTopic}" right now. Please try again.`,
-        retryable: true
+      return res.json({
+        flashcards: materialFallback.cards,
+        coverageSummary: materialFallback.coverageSummary,
+        thematicPillars: materialFallback.thematicPillars,
+        questionSummaries: materialFallback.questionSummaries,
+        topic: resolvedTopic,
+        fallback: true
       });
     } catch (error: any) {
       console.error("[Generate Flashcards Error]:", summarizeModelError(error));

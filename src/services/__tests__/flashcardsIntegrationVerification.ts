@@ -136,6 +136,41 @@ async function runTests() {
     assert(!serializedThermo.includes('pomodoro'), 'Must NEVER return dummy Pomodoro');
     console.log(`✅ Verified "Thermodynamics" generated ${thermoData.flashcards.length} cards with zero dummy content.`);
 
+    // 2D. Test "what is light physics simple explanation" - Authentic Physics & Zero YouTube/Video Metadata
+    const lightRes = await fetch(`http://127.0.0.1:${port}/api/generate-flashcards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceType: 'internet',
+        internetTopic: 'what is light physics simple explanation',
+        count: 6,
+        difficulty: 'Medium'
+      })
+    });
+    const lightData: any = await lightRes.json();
+    assert.strictEqual(lightRes.ok, true, `Expected 200 OK for "what is light physics simple explanation", got ${lightRes.status}`);
+    assert(lightData.coverageSummary && lightData.coverageSummary.length > 50, 'Expected rich narrative coverageSummary for light');
+    assert(Array.isArray(lightData.thematicPillars) && lightData.thematicPillars.length > 0, 'Expected thematicPillars array');
+    assert(Array.isArray(lightData.flashcards) && lightData.flashcards.length > 0, 'Expected flashcards array for light');
+
+    const serializedLight = JSON.stringify(lightData).toLowerCase();
+    // Verify authentic physics
+    assert(
+      serializedLight.includes('photon') || serializedLight.includes('wave') || serializedLight.includes('electromagnetic') || serializedLight.includes('speed of light'),
+      'Must contain genuine physics curriculum concepts for Light'
+    );
+    // Strict verification: Zero YouTube or video metadata
+    assert(!serializedLight.includes('youtube.com'), 'Must NEVER leak youtube.com URLs');
+    assert(!serializedLight.includes('duration:'), 'Must NEVER leak duration timestamps');
+    assert(!serializedLight.includes('channel:'), 'Must NEVER leak channel metadata');
+    assert(!serializedLight.includes('subscribe'), 'Must NEVER leak subscribe boilerplate');
+    assert(!serializedLight.includes('lecturer:'), 'Must NEVER leak lecturer names');
+    console.log(`✅ Verified "what is light physics simple explanation" generated ${lightData.flashcards.length} authentic physics cards.`);
+    console.log('   Thematic Pillars:', lightData.thematicPillars);
+    console.log('   Narrative Synthesis:', lightData.coverageSummary.slice(0, 120) + '...');
+    console.log('   Sample Light Card #1 Front:', lightData.flashcards[0].front);
+    console.log('   Sample Light Card #1 Back:', lightData.flashcards[0].back);
+
     console.log('\nALL LIVE FLASHCARDS VERIFICATION CHECKS PASSED! 🚀');
   } finally {
     serverProc.kill();

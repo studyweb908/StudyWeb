@@ -74,16 +74,14 @@ export const NavIcon: React.FC<NavIconProps> = ({ id, filled = false, className 
 
     case 'flashcards':
       return filled ? (
-        <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
-          <rect x="3.5" y="6.5" width="13.5" height="15" rx="2.8" fill="currentColor" opacity="0.38" transform="rotate(-7 10 14)" />
-          <rect x="6.5" y="4.5" width="14" height="15.5" rx="3" fill="currentColor" />
-          <path d="M13.5 8.8l.85 2.15 2.15.85-2.15.85-.85 2.15-.85-2.15-2.15-.85 2.15-.85.85-2.15Z" fill="#ffffff" />
+        <svg viewBox="0 0 24 24" className={className} fill="currentColor" aria-hidden="true">
+          <path d="M4 8a2 2 0 0 0-2 2v8a3 3 0 0 0 3 3h10a2 2 0 0 0 2-2H5a1 1 0 0 1-1-1V8Z" opacity="0.4" />
+          <rect x="6.5" y="3.5" width="14.5" height="15" rx="3" />
         </svg>
       ) : (
-        <svg viewBox="0 0 24 24" className={className} fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M6.5 18.5H5a2.2 2.2 0 0 1-2.2-2.2V6.7A2.2 2.2 0 0 1 5 4.5h8.2a2.2 2.2 0 0 1 2.2 2.2" />
-          <rect x="8.2" y="6.2" width="12.6" height="14.3" rx="2.5" />
-          <path d="M14.5 10.6l.65 1.7 1.7.65-1.7.65-.65 1.7-.65-1.7-1.7-.65 1.7-.65.65-1.7Z" fill="currentColor" stroke="none" />
+        <svg viewBox="0 0 24 24" className={className} fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4 8.5V18a2.5 2.5 0 0 0 2.5 2.5h10" />
+          <rect x="7" y="3.5" width="14" height="14.5" rx="2.5" />
         </svg>
       );
 
