@@ -1922,7 +1922,21 @@ export async function createExpressApp(): Promise<express.Express> {
       else if (notes && notes.length > 0 && notes[0].workspaceId) workspaceId = notes[0].workspaceId;
     }
     
-    return await retrieveKnowledge(workspaceId, 'local-user', query, topK, ai, files, notes, authHeader);
+    let userId = '';
+    if (authHeader) {
+      const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+      try {
+        const parts = token.split('.');
+        if (parts.length === 3) {
+          const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+          if (payload && payload.sub) {
+            userId = payload.sub;
+          }
+        }
+      } catch {}
+    }
+
+    return await retrieveKnowledge(workspaceId, userId, query, topK, ai, files, notes, authHeader);
   }
 
 function isImageOrDiagramRequest(prompt: string): boolean {
@@ -6514,14 +6528,53 @@ Return a valid JSON object matching the requested schema.`
     return questions;
   }
 
-  // API Route: Analyze selected uploaded materials or internet sources prior to quiz generation
-  app.post("/api/analyze-quiz-materials", async (req, res) => {
+  // Core Material Analysis Handler (used by Quiz, Flashcards, and Workspace RAG exploration)
+  const handleMaterialAnalysis = async (req: any, res: any) => {
+    const { files = [], notes = [], internetTopic = "", internetSources = [], workspaceId } = req.body || {};
     try {
-      const { files = [], notes = [], internetTopic = "", internetSources = [], workspaceId } = req.body || {};
-      const apiKey = getGeminiApiKey();
+      // 1. Server-side hydration from Supabase workspace_files if workspaceId is present
+      let enrichedFiles = Array.isArray(files) ? [...files] : [];
+      if (workspaceId) {
+        try {
+          const supabase = getSupabaseServerClient(req.headers.authorization);
+          if (supabase) {
+            const { data: dbFiles } = await supabase
+              .from('workspace_files')
+              .select('*')
+              .eq('workspace_id', toValidUuid(workspaceId));
+            if (dbFiles && dbFiles.length > 0) {
+              for (const dbf of dbFiles) {
+                const existing = enrichedFiles.find((f: any) => f.id === dbf.id || (f.name && dbf.name && f.name.toLowerCase() === dbf.name.toLowerCase()));
+                if (existing) {
+                  existing.transcription = existing.transcription || dbf.transcription || dbf.content_text;
+                  existing.contentText = existing.contentText || dbf.content_text || dbf.transcription;
+                  existing.summary = existing.summary || dbf.summary;
+                  existing.formulas = (Array.isArray(existing.formulas) && existing.formulas.length > 0) ? existing.formulas : dbf.formulas;
+                  existing.highlights = (Array.isArray(existing.highlights) && existing.highlights.length > 0) ? existing.highlights : dbf.highlights;
+                } else if (enrichedFiles.length === 0) {
+                  enrichedFiles.push({
+                    id: dbf.id,
+                    name: dbf.name,
+                    type: dbf.type,
+                    summary: dbf.summary,
+                    transcription: dbf.transcription || dbf.content_text,
+                    contentText: dbf.content_text || dbf.transcription,
+                    formulas: dbf.formulas,
+                    highlights: dbf.highlights,
+                    url: dbf.url
+                  });
+                }
+              }
+            }
+          }
+        } catch (dbErr) {
+          console.warn("[Analyze Materials] Supabase file enrichment notice:", dbErr);
+        }
+      }
 
+      const apiKey = getGeminiApiKey();
       if (!apiKey) {
-        return res.json(buildLocalQuizMaterialAnalysis(files, notes, internetSources, internetTopic));
+        return res.json(buildLocalQuizMaterialAnalysis(enrichedFiles, notes, internetSources, internetTopic));
       }
 
       const ai = new GoogleGenAI({
@@ -6530,12 +6583,13 @@ Return a valid JSON object matching the requested schema.`
         httpOptions: { headers: { "User-Agent": "aistudio-build" } }
       });
 
-      const fileContext = (Array.isArray(files) ? files : [])
+      const fileContext = (Array.isArray(enrichedFiles) ? enrichedFiles : [])
         .slice(0, 8)
         .map((f: any, idx: number) => {
           const textBody = String(f.transcription || f.contentText || f.content_text || f.summary || "").trim();
           const hl = Array.isArray(f.highlights) ? f.highlights.join("; ") : "";
-          return `Material #${idx + 1} ("${f.name || "File"}", type: ${f.type || "doc"}):\n${textBody.slice(0, 5000)}${hl ? `\nHighlights: ${hl}` : ""}`;
+          const eqs = Array.isArray(f.formulas) ? f.formulas.join("; ") : "";
+          return `Material #${idx + 1} ("${f.name || "File"}", type: ${f.type || "doc"}):\n${textBody.slice(0, 6000)}${hl ? `\nHighlights: ${hl}` : ""}${eqs ? `\nFormulas: ${eqs}` : ""}`;
         })
         .join("\n\n");
 
@@ -6550,37 +6604,39 @@ Return a valid JSON object matching the requested schema.`
         .join("\n\n");
 
       let workspaceRagContext = "";
-      if (workspaceId && (Array.isArray(files) && files.length > 0 || Array.isArray(notes) && notes.length > 0)) {
+      if (workspaceId && (enrichedFiles.length > 0 || (Array.isArray(notes) && notes.length > 0))) {
         try {
           workspaceRagContext = await performAdvancedRAG(
             ai,
             "Summarize all major chapters, key concepts, definitions, formulas, and examinable facts from this workspace's uploaded materials.",
-            files,
+            enrichedFiles,
             notes,
-            14,
+            16,
             workspaceId,
             req.headers.authorization
           );
-        } catch {
+        } catch (ragErr) {
+          console.warn("[Analyze Materials] Advanced RAG retrieval notice:", ragErr);
           workspaceRagContext = "";
         }
       }
 
-      const prompt = `Analyze the following study content carefully so the student knows exactly what topics and concepts will be tested before generating a quiz.${internetTopic ? `\nTarget Internet Topic: "${internetTopic}"` : ""}
+      const prompt = `Analyze the following study content carefully so the student knows exactly what topics and concepts are present before generating study modules (flashcards, quizzes, cheat sheets).${internetTopic ? `\nTarget Internet Topic: "${internetTopic}"` : ""}
 
-${fileContext ? `=== UPLOADED FILES ===\n${fileContext}\n` : ""}
+${fileContext ? `=== UPLOADED FILES (SUPABASE) ===\n${fileContext}\n` : ""}
 ${noteContext ? `=== STUDY NOTES ===\n${noteContext}\n` : ""}
-${workspaceRagContext ? `=== INDEXED WORKSPACE CONTENT ===\n${workspaceRagContext.slice(0, 12000)}\n` : ""}
+${workspaceRagContext ? `=== INDEXED WORKSPACE CONTENT (RAG) ===\n${workspaceRagContext.slice(0, 14000)}\n` : ""}
 ${webContext ? `=== INTERNET SOURCES ===\n${webContext}\n` : ""}
 
 Return ONLY JSON matching this schema:
-- summary: Clear 2-3 sentence summary of what the selected materials/sources cover.
+- summary: Clear 2-4 sentence summary explaining the core subject matter, key mechanisms, and scope found in these materials.
 - detectedTopics: 4 to 8 concise topic/chapter titles actually present in these materials.
-- keyConcepts: 4 to 6 key facts, definitions, or formulas ready for quiz questions.
-- recommendedQuestionCount: Recommended integer (5, 10, or 15).`;
+- keyConcepts: 4 to 6 key facts, definitions, or formulas extracted from the materials.
+- recommendedQuestionCount: Recommended integer (5, 10, or 15).
+- recommendedCardCount: Recommended integer (6, 12, or 18).`;
 
       const analysisParts: any[] = [{ text: prompt }];
-      for (const f of (Array.isArray(files) ? files : []).slice(0, 3)) {
+      for (const f of enrichedFiles.slice(0, 3)) {
         let rawB64 = String(f.fileBase64 || "");
         let mime = String(f.fileMimeType || "");
         if (!rawB64 && typeof f.url === "string" && f.url.startsWith("data:") && f.url.includes(";base64,")) {
@@ -6599,8 +6655,8 @@ Return ONLY JSON matching this schema:
       const { response } = await generateContentWithModelFailover(ai, {
         contents: analysisParts,
         preferredModels: ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3-flash-preview"],
-        timeoutMs: 14000,
-        label: "AnalyzeQuizMaterials",
+        timeoutMs: 16000,
+        label: "AnalyzeStudyMaterials",
         config: {
           responseMimeType: "application/json",
           responseSchema: {
@@ -6609,7 +6665,8 @@ Return ONLY JSON matching this schema:
               summary: { type: Type.STRING },
               detectedTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
               keyConcepts: { type: Type.ARRAY, items: { type: Type.STRING } },
-              recommendedQuestionCount: { type: Type.INTEGER }
+              recommendedQuestionCount: { type: Type.INTEGER },
+              recommendedCardCount: { type: Type.INTEGER }
             },
             required: ["summary", "detectedTopics", "keyConcepts"]
           }
@@ -6622,18 +6679,33 @@ Return ONLY JSON matching this schema:
       }
       const parsed = JSON.parse(text);
       return res.json({
-        summary: parsed.summary || "Materials analyzed and ready for quiz generation.",
+        summary: parsed.summary || "Materials analyzed and ready for study generation.",
         detectedTopics: Array.isArray(parsed.detectedTopics) ? parsed.detectedTopics : [],
         keyConcepts: Array.isArray(parsed.keyConcepts) ? parsed.keyConcepts : [],
         recommendedQuestionCount: Number(parsed.recommendedQuestionCount) || 5,
+        recommendedCardCount: Number(parsed.recommendedCardCount) || 6,
         workspaceId
       });
     } catch (err: any) {
-      console.warn("[Analyze Quiz Materials] Using local analysis fallback:", summarizeModelError(err));
+      console.error("[Analyze Materials Server Error]:", {
+        message: err?.message,
+        stack: err?.stack,
+        workspaceId,
+        timestamp: new Date().toISOString()
+      });
       const { files = [], notes = [], internetSources = [], internetTopic = "" } = req.body || {};
-      return res.json(buildLocalQuizMaterialAnalysis(files, notes, internetSources, internetTopic));
+      const fallback = buildLocalQuizMaterialAnalysis(files, notes, internetSources, internetTopic);
+      return res.json({
+        ...fallback,
+        serverError: true,
+        errorMessage: "Analysis encountered a server issue, falling back to local material inspection."
+      });
     }
-  });
+  };
+
+  // API Routes: Material Analysis prior to Quiz or Flashcards generation
+  app.post("/api/analyze-quiz-materials", handleMaterialAnalysis);
+  app.post("/api/analyze-study-materials", handleMaterialAnalysis);
 
   // API Route: Generate Quiz from Notes, Uploaded Resources, or Internet Resources using Gemini with multi-model failover
   app.post("/api/generate-quiz", async (req, res) => {
@@ -7015,7 +7087,12 @@ CRITICAL INSTRUCTION: Even if only ONE uploaded file or study note was selected 
 
       throw new Error("Invalid quiz payload returned");
     } catch (error: any) {
-      console.warn("[Generate Quiz] Switching to resilient local quiz synthesis:", summarizeModelError(error));
+      console.error("[Generate Quiz Server Error]:", {
+        message: error?.message,
+        stack: error?.stack,
+        workspaceId: req.body?.workspaceId,
+        timestamp: new Date().toISOString()
+      });
       const {
         notes = [],
         files = [],
@@ -7030,7 +7107,9 @@ CRITICAL INSTRUCTION: Even if only ONE uploaded file or study note was selected 
       const rawType = String(questionType || "MCQ");
       const qType = rawType === "TF" ? "TF" : rawType === "FillBlank" ? "FillBlank" : rawType === "MatchFollowing" ? "MatchFollowing" : "MCQ";
       return res.json({
-        questions: buildFallbackQuizQuestions(files, notes, internetSources, internetTopic, questionCount, diffLevel, qType)
+        questions: buildFallbackQuizQuestions(files, notes, internetSources, internetTopic, questionCount, diffLevel, qType),
+        serverError: true,
+        errorMessage: "Quiz generated via fallback due to a server issue."
       });
     }
   });
@@ -7472,8 +7551,13 @@ Keep every entry dense, clear, and high-yield. Return ONLY valid JSON strictly m
 
       return res.json({ cheatSheet: buildLocalCheatSheet(), fallback: true });
     } catch (err: any) {
-      console.warn("[Generate Cheat Sheet] Switching to local cheat sheet synthesis:", summarizeModelError(err));
-      return res.json({ cheatSheet: buildLocalCheatSheet(), fallback: true });
+      console.error("[Generate Cheat Sheet Server Error]:", {
+        message: err?.message,
+        stack: err?.stack,
+        workspaceId,
+        timestamp: new Date().toISOString()
+      });
+      return res.json({ cheatSheet: buildLocalCheatSheet(), fallback: true, serverError: true });
     }
   });
 
@@ -9838,9 +9922,15 @@ Return ONLY valid JSON matching this schema.`;
         fallback: true
       });
     } catch (error: any) {
-      console.error("[Generate Flashcards Error]:", summarizeModelError(error));
+      console.error("[Generate Flashcards Server Error]:", {
+        message: error?.message,
+        stack: error?.stack,
+        workspaceId: req.body?.workspaceId,
+        timestamp: new Date().toISOString()
+      });
       return res.status(500).json({
-        error: "Unable to generate flashcards right now. Please try again.",
+        error: "Something went wrong. There is a server error. Please try again.",
+        details: error?.message,
         retryable: true
       });
     }

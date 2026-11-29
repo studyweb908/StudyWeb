@@ -47,6 +47,7 @@ interface CheatSheetModalProps {
 export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatSheetModalProps) {
   const [cheatSheet, setCheatSheet] = useState<CheatSheetData | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [analysisStage, setAnalysisStage] = useState<'analyzing' | 'synthesizing'>('analyzing');
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<'all' | 'toolkit' | 'concepts' | 'traps'>('all');
@@ -201,6 +202,7 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
   const generateSheet = async () => {
     setIsLoading(true);
     setError(null);
+    setAnalysisStage('analyzing');
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const token = sessionData?.session?.access_token;
@@ -234,6 +236,8 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
       } catch (hydrateErr) {
         console.warn('Hydration notice for cheat sheet:', hydrateErr);
       }
+
+      setAnalysisStage('synthesizing');
 
       const compactFiles = filesToUse.slice(0, 10).map((f) => {
         let hydratedB64 = typeof f.fileBase64 === 'string' ? f.fileBase64 : undefined;
@@ -283,7 +287,13 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
       });
 
       const payload = await res.json().catch(() => null);
-      if (res.ok && payload?.cheatSheet) {
+      if (!res.ok) {
+        console.error('[CheatSheet Server Error]:', payload?.error || `HTTP ${res.status}`);
+        setError('Something went wrong. There is a server error. Please try again.');
+        return;
+      }
+
+      if (payload?.cheatSheet) {
         setCheatSheet(payload.cheatSheet);
         if (supabase && workspace.id) {
           (async () => {
@@ -307,8 +317,9 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
         return;
       }
       setCheatSheet(buildClientFallbackSheet());
-    } catch {
-      setCheatSheet(buildClientFallbackSheet());
+    } catch (err: any) {
+      console.error('[CheatSheet Client Error]:', err);
+      setError('Something went wrong. There is a server error. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -716,10 +727,14 @@ export default function CheatSheetModal({ isOpen, onClose, workspace }: CheatShe
                     <Loader2 className="w-6 h-6 animate-spin" />
                   </div>
                   <p className="text-base font-extrabold text-slate-900 dark:text-white">
-                    Deeply Analyzing Workspace Materials...
+                    {analysisStage === 'analyzing'
+                      ? 'Analyzing Workspace Documents via RAG...'
+                      : 'Synthesizing 1-Page Cheat Sheet...'}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md">
-                    Carefully reading all uploaded notes, documents, and concepts in <strong className="text-slate-700 dark:text-slate-300">{workspace.name}</strong> to synthesize your 1-page cheat sheet.
+                    {analysisStage === 'analyzing'
+                      ? `Reading and analyzing extracted OCR transcripts, formulas, and notes from Supabase for "${workspace.name}"...`
+                      : `Extracting high-yield problem-solving steps, formulas, definitions, and exam traps for "${workspace.name}"...`}
                   </p>
                 </div>
               ) : error ? (

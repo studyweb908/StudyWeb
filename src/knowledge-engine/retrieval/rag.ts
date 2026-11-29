@@ -47,6 +47,21 @@ export async function retrieveKnowledge(workspaceId: string, userId: string, que
   let knowledgeContext = "=== STUDYWEB ADVANCED RAG KNOWLEDGE GRAPH RETRIEVAL ===\n";
   knowledgeContext += "The following structured knowledge chunks were extracted from the user's workspace documents and notes. Use ONLY this information to generate your response. If the answer is not contained here, state that it's not covered by the workspace knowledge.\n\n";
 
+  const normWsId = workspaceId ? toValidUuid(workspaceId) : null;
+  let resolvedUserId: string | null = (userId && userId !== 'local-user') ? toValidUuid(userId) : null;
+  if (!resolvedUserId && authHeader) {
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    try {
+      const parts = token.split('.');
+      if (parts.length === 3) {
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        if (payload && payload.sub) {
+          resolvedUserId = toValidUuid(payload.sub);
+        }
+      }
+    } catch {}
+  }
+
   try {
     const supabase = getSupabaseClient(authHeader);
     
@@ -55,8 +70,8 @@ export async function retrieveKnowledge(workspaceId: string, userId: string, que
       const { data, error } = await supabase.rpc('match_documents', {
         query_embedding: vectorStr,
         match_count: topK,
-        p_workspace_id: workspaceId || '',
-        p_user_id: userId || 'local-user'
+        p_workspace_id: normWsId,
+        p_user_id: resolvedUserId
       });
       
       if (!error && data && data.length > 0) {
@@ -65,39 +80,52 @@ export async function retrieveKnowledge(workspaceId: string, userId: string, que
         });
         return knowledgeContext;
       }
-    } else {
-      // Fallback query if no embeddings
-      const { data, error } = await supabase
+    }
+
+    // Fallback query if no embeddings or vector match returned 0
+    let chunksQuery = supabase
+      .from('document_chunks')
+      .select('id, text, topic, source_type');
+    if (normWsId) {
+      chunksQuery = chunksQuery.eq('workspace_id', normWsId);
+    }
+    if (resolvedUserId) {
+      chunksQuery = chunksQuery.eq('user_id', resolvedUserId);
+    }
+    let { data, error } = await chunksQuery.limit(topK);
+
+    if ((!data || data.length === 0) && normWsId && resolvedUserId) {
+      const wsChunksRes = await supabase
         .from('document_chunks')
         .select('id, text, topic, source_type')
-        .eq('workspace_id', workspaceId || '')
-        .eq('user_id', userId || 'local-user')
+        .eq('workspace_id', normWsId)
         .limit(topK);
-        
-      if (!error && data && data.length > 0) {
-        const scored = (data || []).map((row: any) => {
-          const setA = new Set(query.toLowerCase().split(' '));
-          const setB = new Set((row.text as string || "").toLowerCase().split(' '));
-          const intersection = new Set([...setA].filter(x => setB.has(x)));
-          const score = intersection.size / (setA.size + setB.size - intersection.size);
-          return { ...row, score };
-        });
-        scored.sort((a, b) => b.score - a.score);
-        scored.forEach((chunk: any, index: number) => {
-           knowledgeContext += `[KNOWLEDGE NODE ${index + 1} | Confidence: ${(chunk.score * 100).toFixed(1)}%]\n${chunk.text}\n\n`;
-        });
-        return knowledgeContext;
-      }
+      data = wsChunksRes.data;
+      error = wsChunksRes.error;
+    }
+      
+    if (!error && data && data.length > 0) {
+      const scored = (data || []).map((row: any) => {
+        const setA = new Set(query.toLowerCase().split(' '));
+        const setB = new Set((row.text as string || "").toLowerCase().split(' '));
+        const intersection = new Set([...setA].filter(x => setB.has(x)));
+        const score = intersection.size / (setA.size + setB.size - intersection.size);
+        return { ...row, score };
+      });
+      scored.sort((a, b) => b.score - a.score);
+      scored.forEach((chunk: any, index: number) => {
+         knowledgeContext += `[KNOWLEDGE NODE ${index + 1} | Confidence: ${(chunk.score * 100).toFixed(1)}%]\n${chunk.text}\n\n`;
+      });
+      return knowledgeContext;
     }
 
     // Direct fallback query to workspace_files table in Supabase
-    if (workspaceId) {
-      const normWsId = toValidUuid(workspaceId);
-      const { data: wsFiles } = await supabase
+    if (normWsId) {
+      const { data: wsFiles, error: wsFilesErr } = await supabase
         .from('workspace_files')
         .select('id, name, type, summary, highlights, formulas, transcription, content_text')
         .eq('workspace_id', normWsId)
-        .limit(12);
+        .limit(16);
 
       if (wsFiles && wsFiles.length > 0) {
         let index = 1;
@@ -121,7 +149,7 @@ export async function retrieveKnowledge(workspaceId: string, userId: string, que
       }
     }
   } catch (err) {
-    console.error("DB Query failed:", err);
+    console.error("[RAG DB Retrieval Error]:", err);
   }
 
   // Pure fallback if database fails or is empty

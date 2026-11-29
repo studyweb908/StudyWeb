@@ -76,6 +76,13 @@ interface SavedInternetDeck {
   createdAt: string;
 }
 
+interface MaterialAnalysisResult {
+  summary: string;
+  detectedTopics: string[];
+  keyConcepts: string[];
+  recommendedCardCount?: number;
+}
+
 interface PendingDeckOverview {
   title: string;
   topic: string;
@@ -187,6 +194,11 @@ export default function FlashcardStudySession({
   const [isGenerating, setIsGenerating] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
 
+  // Preliminary Document Analysis State (Queries Supabase & RAG before creating flashcards)
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisResult, setAnalysisResult] = useState<MaterialAnalysisResult | null>(null);
+  const [selectedFocusTopics, setSelectedFocusTopics] = useState<string[]>([]);
+
   // 2. Pre-Flashcard Reading Overview Gate ("Summary -> auto read check -> I have read it (+XP) -> Reveal Cards")
   const [pendingOverview, setPendingOverview] = useState<PendingDeckOverview | null>(null);
   const [readProgressPct, setReadProgressPct] = useState<number>(0);
@@ -265,6 +277,12 @@ export default function FlashcardStudySession({
     });
     setSelectedNoteIds((prev) => prev.filter((id) => visibleNotes.some((n) => n.id === id)));
   }, [visibleFiles, visibleNotes]);
+
+  // Reset analysis when material selections or mode change
+  useEffect(() => {
+    setAnalysisResult(null);
+    setSelectedFocusTopics([]);
+  }, [workspaceFilterId, selectedFileIds, selectedNoteIds, sourceMode]);
 
   // Resolve all available user decks (Workspaces + Saved Internet Decks — NO Curated Master Decks!)
   const availableDecks = useMemo(() => {
@@ -672,6 +690,78 @@ export default function FlashcardStudySession({
     };
   };
 
+  // 1. Analyze study materials from Supabase & RAG before generating cards
+  const runMaterialAnalysis = async (): Promise<MaterialAnalysisResult | null> => {
+    const filesToUse = visibleFiles.filter((f) => selectedFileIds.includes(f.id));
+    const notesToUse = visibleNotes.filter((n) => selectedNoteIds.includes(n.id));
+    const internetList = webSources.filter((s) => selectedWebSourceIds.includes(s.id));
+    const queryStr = webQuery.trim();
+
+    if (sourceMode === 'uploaded' && filesToUse.length === 0 && notesToUse.length === 0) {
+      setGenError('Select at least one uploaded file or note above to analyze.');
+      return null;
+    }
+    if (sourceMode === 'internet' && !queryStr && internetList.length === 0) {
+      setGenError('Enter any topic or question to analyze internet resources.');
+      return null;
+    }
+
+    setIsAnalyzing(true);
+    setGenError(null);
+    try {
+      const targetWs =
+        workspaces.find((w) => w.id === workspaceFilterId) ||
+        activeWorkspace ||
+        workspaces[0] ||
+        null;
+
+      const headers = await getSupabaseAuthHeaders();
+      const res = await fetch('/api/analyze-study-materials', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          workspaceId: sourceMode === 'uploaded' ? targetWs?.id : undefined,
+          files: sourceMode === 'uploaded' ? filesToUse.slice(0, 8).map(compactFilePayload) : [],
+          notes: sourceMode === 'uploaded' ? notesToUse.slice(0, 8) : [],
+          internetTopic: sourceMode === 'internet' ? queryStr : '',
+          internetSources: sourceMode === 'internet' ? internetList.slice(0, 8).map((s) => ({
+            id: s.id,
+            name: s.name,
+            title: s.name,
+            url: s.url,
+            summary: s.summary,
+            transcription: s.transcription
+          })) : []
+        })
+      });
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok && !data?.summary) {
+        throw new Error(data?.error || 'Something went wrong. There is a server error. Please try again.');
+      }
+
+      const result: MaterialAnalysisResult = {
+        summary: String(data?.summary || 'Workspace materials analyzed from Supabase & RAG.'),
+        detectedTopics: Array.isArray(data?.detectedTopics) ? data.detectedTopics : [],
+        keyConcepts: Array.isArray(data?.keyConcepts) ? data.keyConcepts : [],
+        recommendedCardCount: Number(data?.recommendedCardCount) || 6
+      };
+
+      setAnalysisResult(result);
+      setSelectedFocusTopics(result.detectedTopics.slice(0, 5));
+      if (result.recommendedCardCount) {
+        setGenCardCount(Math.min(20, Math.max(3, result.recommendedCardCount)));
+      }
+      return result;
+    } catch (err: any) {
+      console.error('[Flashcards Analysis Server Error]:', err);
+      setGenError(err?.message || 'Something went wrong. There is a server error. Please try again.');
+      return null;
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
   // Generate Flashcards -> Enters Pre-Study Overview Gate First!
   const handleGenerateFlashcards = async () => {
     setGenError(null);
@@ -690,6 +780,15 @@ export default function FlashcardStudySession({
       return;
     }
 
+    // First analyze the documents from Supabase and RAG if not analyzed yet!
+    let currentAnalysis = analysisResult;
+    if (!currentAnalysis && sourceMode === 'uploaded') {
+      currentAnalysis = await runMaterialAnalysis();
+      if (!currentAnalysis) {
+        return;
+      }
+    }
+
     setIsGenerating(true);
     try {
       const targetWs =
@@ -697,6 +796,10 @@ export default function FlashcardStudySession({
         activeWorkspace ||
         workspaces[0] ||
         null;
+
+      const activeFocus = selectedFocusTopics.length > 0
+        ? selectedFocusTopics
+        : (currentAnalysis?.detectedTopics || []).slice(0, 6);
 
       const headers = await getSupabaseAuthHeaders();
       const res = await fetch('/api/generate-flashcards', {
@@ -722,6 +825,7 @@ export default function FlashcardStudySession({
             formulas: s.formulas,
             resourceCategory: s.resourceCategory
           })) : [],
+          focusTopics: activeFocus,
           count: genCardCount,
           difficulty: genDifficulty
         })
@@ -729,7 +833,7 @@ export default function FlashcardStudySession({
 
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(data?.error || 'Could not generate flashcards right now. Please try again.');
+        throw new Error(data?.error || 'Something went wrong. There is a server error. Please try again.');
       }
 
       const cards: FlashcardItem[] = Array.isArray(data?.flashcards) ? data.flashcards : [];
@@ -739,7 +843,7 @@ export default function FlashcardStudySession({
 
       const resolvedTopic = String(data?.topic || queryStr || targetWs?.name || 'Study Topic').trim();
       const coverageSummary =
-        String(data?.coverageSummary || '').trim() ||
+        String(data?.coverageSummary || currentAnalysis?.summary || '').trim() ||
         `These ${cards.length} active-recall flashcards break down key concepts, principles, and definitions for ${resolvedTopic}.`;
       const questionSummaries: string[] =
         Array.isArray(data?.questionSummaries) && data.questionSummaries.length > 0
@@ -748,6 +852,8 @@ export default function FlashcardStudySession({
       const thematicPillars: string[] =
         Array.isArray(data?.thematicPillars) && data.thematicPillars.length > 0
           ? data.thematicPillars.map((p: any) => String(p).trim()).filter(Boolean)
+          : (currentAnalysis?.detectedTopics && currentAnalysis.detectedTopics.length > 0)
+          ? currentAnalysis.detectedTopics.slice(0, 6)
           : Array.from(new Set(cards.map((c) => c.topic))).slice(0, 6);
 
       // Pause BEFORE showing cards — show Overview + Reading Tracker + "I have read it" button!
@@ -763,7 +869,8 @@ export default function FlashcardStudySession({
       });
       setIsBuilderOpen(false);
     } catch (err: any) {
-      setGenError(err?.message || 'Unable to generate flashcards right now. Please try again.');
+      console.error('[Flashcards Generation Server Error]:', err);
+      setGenError(err?.message || 'Something went wrong. There is a server error. Please try again.');
     } finally {
       setIsGenerating(false);
     }
@@ -1310,43 +1417,168 @@ export default function FlashcardStudySession({
                 </div>
               )}
 
-              {genError && (
-                <div className="flex items-center gap-2 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-xs font-semibold text-rose-600 dark:text-rose-300">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{genError}</span>
+              {/* RAG KNOWLEDGE BASE ANALYSIS CARD */}
+              {isAnalyzing && (
+                <div className="p-4 rounded-2xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 flex items-center gap-3">
+                  <Loader2 className="w-5 h-5 text-indigo-600 dark:text-indigo-400 animate-spin shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                      Analyzing documents from Supabase &amp; RAG Knowledge Base...
+                    </p>
+                    <p className="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
+                      Scanning OCR transcripts, formulas, and semantic chunks from your uploaded materials.
+                    </p>
+                  </div>
                 </div>
               )}
 
-              {/* BRAND UNIFIED GENERATE BUTTON */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              {analysisResult && !isAnalyzing && (
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                      <span className="text-xs font-extrabold text-slate-900 dark:text-white uppercase tracking-wider">
+                        RAG Document Analysis
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                      Supabase Verified
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {analysisResult.summary}
+                  </p>
+
+                  {analysisResult.detectedTopics.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
+                        Detected Topics (Select to focus flashcards):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {analysisResult.detectedTopics.map((topic) => {
+                          const isSelected = selectedFocusTopics.includes(topic);
+                          return (
+                            <button
+                              key={topic}
+                              type="button"
+                              onClick={() => {
+                                setSelectedFocusTopics((prev) =>
+                                  isSelected ? prev.filter((t) => t !== topic) : [...prev, topic]
+                                );
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                                isSelected
+                                  ? 'bg-[#5145F5] text-white shadow-xs'
+                                  : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                              }`}
+                            >
+                              {isSelected ? '✓ ' : '+ '}
+                              {topic}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {analysisResult.keyConcepts.length > 0 && (
+                    <div className="pt-1 border-t border-slate-200/70 dark:border-slate-800/80">
+                      <div className="text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                        Key Concepts &amp; Formulas Ready for Recall:
+                      </div>
+                      <ul className="text-xs text-slate-600 dark:text-slate-300 space-y-1 list-disc pl-4">
+                        {analysisResult.keyConcepts.slice(0, 4).map((kc, idx) => (
+                          <li key={idx} className="leading-snug">{kc}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {genError && (
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300">
+                  <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div className="flex-1">
+                    <p className="font-bold">
+                      {genError.toLowerCase().includes('server error')
+                        ? 'There is a server error'
+                        : 'Action could not be completed'}
+                    </p>
+                    <p className="mt-0.5 text-rose-600/90 dark:text-rose-300/90">{genError}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGenError(null);
+                      if (analysisResult) {
+                        handleGenerateFlashcards();
+                      } else {
+                        runMaterialAnalysis();
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {/* ACTION BUTTONS (Analyze First & Generate Flashcards) */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Reviews a comprehensive conceptual summary of the material first — read it to unlock bonus XP!
+                  {analysisResult
+                    ? 'Documents analyzed from Supabase. Click Generate to build your interactive flashcards.'
+                    : 'Analyzes your uploaded materials and RAG chunks before generating the deck.'}
                 </p>
 
-                <button
-                  type="button"
-                  disabled={isGenerating}
-                  onClick={handleGenerateFlashcards}
-                  className="relative overflow-hidden group inline-flex items-center gap-2.5 px-6 py-3 rounded-2xl bg-[#5145F5] hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm shadow-lg shadow-indigo-600/25 cursor-pointer disabled:opacity-60 transition-all active:scale-97"
-                >
-                  {/* Animated subtle sheen */}
-                  <span className="pointer-events-none absolute inset-0 -translate-x-full group-hover:translate-x-full transition-transform duration-700 bg-gradient-to-r from-transparent via-white/20 to-transparent" />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isAnalyzing || isGenerating}
+                    onClick={() => runMaterialAnalysis()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-bold text-xs shadow-2xs transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isAnalyzing ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
+                        <span>Analyzing...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Search className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                        <span>Analyze Materials</span>
+                      </>
+                    )}
+                  </button>
 
-                  {isGenerating ? (
-                    <>
-                      <Loader2 className="relative w-4 h-4 animate-spin text-indigo-100" />
-                      <span className="relative">Synthesizing Topic & Flashcards...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="relative w-4 h-4 text-amber-300 shrink-0" />
-                      <span className="relative">Generate AI Flashcards</span>
-                      <span className="relative px-1.5 py-0.5 rounded-md bg-white/20 text-white text-[10px] font-extrabold tracking-wider uppercase border border-white/20">
-                        AI
-                      </span>
-                    </>
-                  )}
-                </button>
+                  <button
+                    type="button"
+                    disabled={isGenerating || isAnalyzing}
+                    onClick={handleGenerateFlashcards}
+                    className="relative overflow-hidden group inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#5145F5] hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm shadow-md shadow-indigo-600/25 cursor-pointer disabled:opacity-60 transition-all active:scale-97"
+                  >
+                    <span className="pointer-events-none absolute inset-0 -translate-x-full group-hover:translate-x-full transition-transform duration-700 bg-gradient-to-r from-transparent via-white/20 to-transparent" />
+
+                    {isGenerating ? (
+                      <>
+                        <Loader2 className="relative w-4 h-4 animate-spin text-indigo-100" />
+                        <span className="relative">Synthesizing Flashcards...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="relative w-4 h-4 text-amber-300 shrink-0" />
+                        <span className="relative">
+                          {analysisResult ? 'Generate Flashcards' : 'Analyze & Generate Flashcards'}
+                        </span>
+                        <span className="relative px-1 py-0.5 rounded bg-white/20 text-white text-[9px] font-extrabold tracking-wider uppercase border border-white/20">
+                          AI
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           </motion.div>

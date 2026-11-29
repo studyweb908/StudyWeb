@@ -621,6 +621,12 @@ export default function QuizCenterView({
       });
 
       const data = await res.json().catch(() => null);
+      if (!res.ok && !data?.summary) {
+        console.error('[QuizCenterView Analysis Error]:', data?.error || `HTTP ${res.status}`);
+        setStatusNotice('Something went wrong. There is a server error. Please try again.');
+        return null;
+      }
+
       if (data && (data.summary || Array.isArray(data.detectedTopics))) {
         const result: MaterialAnalysisResult = {
           summary: String(data.summary || 'Materials analyzed and ready for quiz generation.'),
@@ -633,7 +639,8 @@ export default function QuizCenterView({
         return result;
       }
     } catch (err) {
-      console.warn('[QuizCenterView] Material analysis fallback:', err);
+      console.error('[QuizCenterView Analysis Error]:', err);
+      setStatusNotice('Something went wrong. There is a server error. Please try again.');
     } finally {
       setIsAnalyzing(false);
     }
@@ -785,6 +792,11 @@ export default function QuizCenterView({
       });
 
       const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        console.error('[QuizCenterView Server Error]:', data?.error || `HTTP ${res.status}`);
+        setStatusNotice('Something went wrong. There is a server error. Please try again.');
+        return;
+      }
       const rawQuestions: any[] = Array.isArray(data?.questions) ? data.questions : [];
 
       if (rawQuestions.length === 0) {
@@ -886,14 +898,14 @@ export default function QuizCenterView({
 
       setRunnerProgress(null);
       setActiveSession(newSession);
-    } catch (err) {
-      console.warn('[QuizCenterView] Quiz generation warning:', err);
+    } catch (err: any) {
+      console.error('[QuizCenterView Quiz Generation Error]:', err);
       if (!navigator.onLine && quizHistory.length > 0) {
         setStatusNotice(
           'You are currently offline. Your previously generated quizzes are cached by the Service Worker below and ready for immediate offline review.'
         );
       } else {
-        setStatusNotice('Unable to finish generating right now. Please try again.');
+        setStatusNotice('Something went wrong. There is a server error. Please try again.');
       }
     } finally {
       setIsGenerating(false);
