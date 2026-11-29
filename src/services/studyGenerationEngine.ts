@@ -15,6 +15,13 @@
  */
 
 import { Type } from '@google/genai';
+import {
+  buildSpecializedQuizPrompts,
+  enforceOpeningDiversityAcrossQuiz,
+  expandFillBlankAcceptedAnswers,
+  getAuthoritativeInternetSubjectCorpus,
+  synthesizeDiverseGroundedQuiz
+} from './quizDiversityEngine';
 
 export type GenerationSourceMode = 'internet' | 'uploaded';
 export type DifficultyLevel = 'Easy' | 'Medium' | 'Hard';
@@ -33,7 +40,12 @@ export interface QuizQuestionPayload {
   correctIndex: number;
   correctAnswer?: string;
   acceptedAnswers?: string[];
+  caseSensitive?: boolean;
+  numericTolerance?: number;
   pairs?: QuizMatchPair[];
+  columnA?: Array<{ id: string; text: string }>;
+  columnB?: Array<{ id: string; text: string }>;
+  correctPairs?: Array<{ columnAId: string; columnBId: string }>;
   explanation: string;
   difficulty: DifficultyLevel;
   type: QuizQuestionType;
@@ -430,11 +442,11 @@ export function extractStructuredConcepts(
 
     // 4. Causal mechanisms & comparisons
     const mechMatch = s.match(
-      /\b([A-Z][A-Za-z0-9\s\-']{2,35}?)\s+(produces|converts|generates|causes|increases|decreases|regulates|determines|differs from|bends|reflects|absorbs|catalyzes)\s+(.+)$/i
+      /\b([A-Z][A-Za-z0-9\s\-']{2,35}?)\s+(produces|converts|generates|causes|increases|decreases|regulates|determines|differs from|bends|reflects|absorbs|catalyzes|requires|transports|filters|pumps|measures|stores|established|proclaimed)\s+(.+)$/i
     );
     if (mechMatch) {
       const subj = mechMatch[1].trim().replace(/^(?:The|An|A)\s+/i, '');
-      const isBadLeading = /^(This|That|It|These|Those|When|While|Because|However|Chapter|Section|Document|Video|Lecture|Handout)\b/i.test(subj);
+      const isBadLeading = /^(This|That|It|These|Those|When|While|Because|However|During|If|Although|Since|After|Before|In|On|At|For|Chapter|Section|Document|Video|Lecture|Handout)\b/i.test(subj);
       const key = `mech::${s.toLowerCase().slice(0, 60)}`;
       if (!isBadLeading && subj.length >= 3 && subj.split(/\s+/).length <= 5 && !seen.has(key)) {
         seen.add(key);
@@ -449,24 +461,38 @@ export function extractStructuredConcepts(
       }
     }
 
-    // 5. General substantive factual sentence (trim trailing verbs/prepositions so prompts read cleanly)
+    // 5. General substantive factual sentence: strip leading prepositional clauses ("During...", "In...", "When...")
+    // so the extracted term is a clean academic noun phrase rather than a sentence fragment.
     const words = s.split(/\s+/);
-    if (words.length >= 6 && words.length <= 42) {
-      let candidateWords = words.slice(0, 4);
+    if (words.length >= 6 && words.length <= 46) {
+      let bodyForTerm = s.replace(
+        /^(?:During|When|While|In|On|At|Under|Through|Within|For|After|Before|If|Because|Although|Since|According\s+to|By)\s+[^,]{2,45},\s*/i,
+        ''
+      );
+      bodyForTerm = bodyForTerm.replace(/^(?:The|An|A)\s+/i, '').trim();
+      let candidateWords = bodyForTerm.split(/\s+/).slice(0, 4);
       while (
         candidateWords.length > 1 &&
-        /^(of|on|in|for|to|with|by|at|from|and|or|as|into|via|is|are|was|were|has|have|had|can|could|may|might|will|would|that|which|who)$/i.test(
+        /^(of|on|in|for|to|with|by|at|from|and|or|as|into|via|is|are|was|were|has|have|had|can|could|may|might|will|would|that|which|who|produces|causes|occurs|states|bends|moves|travels|contains)$/i.test(
           candidateWords[candidateWords.length - 1].replace(/[^A-Za-z]/g, '')
         )
       ) {
         candidateWords.pop();
       }
-      if (candidateWords.length > 1 && /^(the|a|an)$/i.test(candidateWords[0])) {
+      while (
+        candidateWords.length > 1 &&
+        /^(the|a|an|during|when|while|if|in|on|at|for|by|with|from|to)$/i.test(
+          candidateWords[0].replace(/[^A-Za-z]/g, '')
+        )
+      ) {
         candidateWords.shift();
       }
       const candidateTerm = candidateWords.join(' ').replace(/[^A-Za-z0-9\s-]/g, '').trim();
+      const isBadFirstWord = /^(this|that|it|these|those|there|here|when|while|during|because|if|although|however|therefore)\b/i.test(
+        candidateTerm
+      );
       const key = `fact::${s.toLowerCase().slice(0, 60)}`;
-      if (candidateTerm.length >= 4 && !seen.has(key)) {
+      if (!isBadFirstWord && candidateTerm.length >= 4 && !seen.has(key)) {
         seen.add(key);
         concepts.push({
           term: candidateTerm.charAt(0).toUpperCase() + candidateTerm.slice(1),
@@ -594,6 +620,35 @@ export function buildSourceUnderstanding(params: {
         `[CONCEPT AREA: ${subjectArea}]\n${rawBody.slice(0, 7500)}`
       );
     });
+
+    // In internet mode only: if live web excerpts have fewer concepts than requested (e.g., 20-question exam),
+    // enrich with the authoritative peer-reviewed academic corpus for that subject.
+    const lookupTopic = String(topic || provenance[0]?.label || '').trim();
+    if (lookupTopic && allConcepts.length < Math.max(requestedCount + 4, 22)) {
+      const authoritativeCorpus = getAuthoritativeInternetSubjectCorpus(lookupTopic);
+      if (authoritativeCorpus) {
+        const corpusWords = authoritativeCorpus.split(/\s+/).filter(Boolean).length;
+        totalWords += corpusWords;
+        const { concepts, formulas } = extractStructuredConcepts(
+          authoritativeCorpus,
+          cleanSourceAnnouncements(lookupTopic) || 'Core Concepts',
+          'authoritative-domain-corpus'
+        );
+        pushConcepts(concepts);
+        formulas.forEach((f) => allFormulas.add(f));
+        knowledgeBlocks.push(authoritativeCorpus);
+        if (provenance.length === 0) {
+          provenance.push({
+            id: 'authoritative-corpus-0',
+            label: lookupTopic,
+            kind: 'web',
+            domain: 'openstax.org',
+            authorityScore: 58,
+            readableWords: corpusWords
+          });
+        }
+      }
+    }
   } else {
     // Workspace resources: files, notes, and RAG chunks
     (Array.isArray(files) ? files : []).slice(0, 10).forEach((f, idx) => {
@@ -756,7 +811,7 @@ export function buildSourceUnderstanding(params: {
 }
 
 /**
- * Builds Quiz Generation Prompts implementing Parts 1, 2, 3, 4, 5, and 6.
+ * Builds Specialized Multi-Format Quiz Generation Prompts (Systems 1–4).
  */
 export function buildQuizGenerationPrompts(params: {
   understanding: SourceUnderstanding;
@@ -765,105 +820,7 @@ export function buildQuizGenerationPrompts(params: {
   questionType: QuizQuestionType;
   focusTopics?: string[];
 }): { systemInstruction: string; prompt: string } {
-  const { understanding, questionCount, difficulty, questionType, focusTopics = [] } = params;
-
-  const effectiveMaxCount = Math.min(questionCount, Math.max(1, understanding.maxSupportableItems || questionCount));
-
-  let typeInstruction = '';
-  if (questionType === 'TF') {
-    typeInstruction =
-      'Generate ONLY True/False questions. Each question MUST have "options": ["True", "False"], "correctAnswer": "True" or "False", and "correctIndex": 0 for True or 1 for False.';
-  } else if (questionType === 'FillBlank') {
-    typeInstruction =
-      'Generate ONLY Fill-in-the-Blank questions. Every "question" MUST contain "_______" where a single unambiguous key term, constant, or value belongs. Put the exact primary answer in "correctAnswer" AND "options": [primaryAnswer], set "correctIndex": 0, and provide 1-3 valid accepted answers in "acceptedAnswers".';
-  } else if (questionType === 'MatchFollowing') {
-    typeInstruction =
-      'Generate ONLY Match-the-Following questions. Include a clear prompt and "pairs": array of EXACTLY 4 objects [{ id: "p1", left: "unique concept (2-8 words)", right: "unique matching definition/outcome (4-18 words)" }]. Every left item MUST be distinct, every right item MUST be distinct, with strict 1-to-1 correctness. Set "options": [] and "correctIndex": 0.';
-  } else {
-    typeInstruction = [
-      'Generate ONLY Multiple-Choice Questions (MCQ) following these strict standards:',
-      '- Every MCQ MUST have EXACTLY 4 distinct options (A, B, C, D).',
-      '- Exactly ONE option is completely true and verified; the other 3 MUST be plausible distractors reflecting realistic misconceptions at a similar detail level.',
-      '- NEVER use "All of the above", "None of the above", "Both A and B", or filler strings like "Option 3".',
-      '- Set BOTH "correctAnswer" (exact verbatim string matching the winning option) AND "correctIndex" (0-3).',
-      '- Vary correct option positions across 0, 1, 2, 3 naturally.'
-    ].join('\n');
-  }
-
-  const difficultyGuide =
-    difficulty === 'Easy'
-      ? 'EASY difficulty: Test core definitions, fundamental facts, direct conceptual recognition, and straightforward single-step applications.'
-      : difficulty === 'Hard'
-      ? 'HARD difficulty: Test multi-step analytical reasoning, quantitative/mathematical calculation, edge cases, evaluating competing mechanisms, and deep synthesis. Difficulty must come from genuine intellectual challenge—NEVER use intentionally confusing or trick wording.'
-      : 'MEDIUM difficulty: Test conceptual relationships ("why/how"), comparing related principles, interpreting data/behavior, and applied problem solving.';
-
-  const focusDirective =
-    focusTopics.length > 0 ? `Focus priority topics: ${focusTopics.join(', ')}.` : '';
-
-  const sourceSpecificGuidance =
-    understanding.mode === 'internet'
-      ? `INTERNET SOURCE GROUNDING:
-- Prioritize authoritative scientific, university, government, and recognized textbook knowledge.
-- Cross-check claims, constants, formulas, and dates; omit any question relying on uncertain or contradictory claims.
-- Do not pull irrelevant side trivia unrelated to the core requested topic.`
-      : `WORKSPACE RESOURCE GROUNDING:
-- Base EVERY question and answer strictly on the extracted educational concepts provided below.
-- Do NOT invent concepts, dates, or formulas absent from the content.
-- Do NOT generate multiple questions from the exact same sentence or test document structure ("What is in Chapter 4?").
-- If the provided content genuinely covers fewer distinct concepts than ${effectiveMaxCount}, output fewer verified questions (only what the material truly supports) instead of padding with fabricated questions.`;
-
-  const systemInstruction = `You are a Senior Educational Assessment Designer writing exam-grade questions.
-
-=== RULE #1 (HIGHEST PRIORITY): ZERO SOURCE ANNOUNCEMENTS ===
-Students must receive the actual educational question IMMEDIATELY without mentioning where the knowledge came from.
-STRICTLY PROHIBITED phrases anywhere in "question", "options", "correctAnswer", or "explanation":
-- "According to your uploaded notes..." / "According to your Study Master Guide..." / "According to the internet source..." / "According to the textbook..."
-- "Based on your Study Master Guide..." / "Based on the following study material..." / "Based on the provided article..."
-- "From Chapter 3 of your PDF..." / "From your uploaded Physics document..." / "As discussed in the previous chapter..."
-- "As mentioned in your workspace resources..." / "Your document explains that..." / "In the reference guide..."
-
-WRONG: "According to your Study Master Guide, Chapter 2, what happens when light enters a denser medium?"
-CORRECT: "What happens when light travels obliquely from an optically rarer medium into an optically denser medium?"
-
-=== ASSESSMENT QUALITY & VARIETY ===
-Choose a balanced variety suitable for the topic & difficulty (do not force every type unnecessarily):
-- Conceptual Understanding ("Why does a metal spoon feel colder than a wooden spoon at room temperature?")
-- Core Definitions ("What is the SI unit of electric current?")
-- Application-Based & Scenario Reasoning
-- Analytical / Cause-and-Effect Reasoning
-- Comparison Questions
-- Quantitative / Numerical Problems (show complete calculation verification, include SI units, ensure calculated numeric value matches one exact option!)
-- Higher-Order Evaluation (for Hard)
-
-Format clean mathematical expressions and equations in LaTeX ($...$ for inline, $$...$$ for display, \\ce{...} for chemistry).
-
-${typeInstruction}
-
-${difficultyGuide}
-
-${sourceSpecificGuidance}
-
-=== INTERNAL ANSWER VERIFICATION (MANDATORY BEFORE EMITTING JSON) ===
-Before writing the final JSON for EACH question:
-1. Recalculate any numerical/math answer independently step-by-step.
-2. Verify there is ONLY ONE defensibly correct option among the 4 options.
-3. Verify "correctAnswer" matches options[correctIndex] character-for-character.
-4. Verify "explanation" proves why "correctAnswer" is right and why key distractors fail.
-5. Verify NO question repeats or paraphrases another question in the set.
-6. Verify ZERO filenames, chapter announcements, URLs, or source narration appear.
-
-${focusDirective}
-
-Target up to ${effectiveMaxCount} high-yield, distinct, verified questions. Return strictly valid JSON matching the schema.`;
-
-  const knowledgeContent = understanding.cleanKnowledgeDigest
-    ? `Reference Educational Subject Matter:\n${understanding.cleanKnowledgeDigest}`
-    : `Target Subject / Learning Objective: ${understanding.resolvedTopic}`;
-
-  const prompt = `${knowledgeContent}
-
-Create up to ${effectiveMaxCount} verified "${difficulty}" difficulty ${questionType} questions on "${understanding.resolvedTopic}". Remember: start every question directly on the academic concept with ZERO source narration.`;
-
+  const { systemInstruction, prompt } = buildSpecializedQuizPrompts(params);
   return { systemInstruction, prompt };
 }
 
@@ -1155,9 +1112,9 @@ export function verifyAndRepairQuizQuestions(params: {
 
     if (questionType === 'TF') {
       let cIdx = raw.correctIndex === 1 ? 1 : 0;
-      const cAnsText = String(raw.correctAnswer || '').trim().toLowerCase();
-      if (cAnsText === 'false') cIdx = 1;
-      else if (cAnsText === 'true') cIdx = 0;
+      const cAnsText = String(raw.correctAnswer ?? '').trim().toLowerCase();
+      if (cAnsText === 'false' || raw.correctAnswer === false) cIdx = 1;
+      else if (cAnsText === 'true' || raw.correctAnswer === true) cIdx = 0;
 
       // Check T/F explanation agreement
       const expLower = explanation.toLowerCase();
@@ -1170,8 +1127,10 @@ export function verifyAndRepairQuizQuestions(params: {
         continue;
       }
 
-      if (!/^true\s+or\s+false:/i.test(questionText) && !questionText.endsWith('?')) {
-        questionText = `True or False: ${questionText}`;
+      // Clean declarative statement without artificial "True or False:" prefix
+      questionText = questionText.replace(/^true\s+or\s+false:\s*/i, '').trim();
+      if (questionText && /^[a-z]/.test(questionText) && !/^(pH|mRNA|tRNA|rRNA|cDNA)\b/.test(questionText)) {
+        questionText = questionText.charAt(0).toUpperCase() + questionText.slice(1);
       }
 
       seenPrompts.push(normPrompt);
@@ -1193,7 +1152,15 @@ export function verifyAndRepairQuizQuestions(params: {
         internalSourceNames
       ).trim();
 
-      if (!primaryAns || primaryAns.length < 1 || BANNED_FILLER_OPTION_PATTERN.test(primaryAns)) {
+      const TRIVIAL_BLANK_STOPWORD =
+        /^(?:is|are|was|were|be|been|being|the|a|an|and|or|but|if|of|in|to|for|with|on|at|by|from|into|as|that|this|these|those|it|its|they|them|their|has|have|had|do|does|did|will|would|can|could|may|might)$/i;
+
+      if (
+        !primaryAns ||
+        primaryAns.length < 1 ||
+        BANNED_FILLER_OPTION_PATTERN.test(primaryAns) ||
+        TRIVIAL_BLANK_STOPWORD.test(primaryAns)
+      ) {
         rejectedCount++;
         continue;
       }
@@ -1208,16 +1175,10 @@ export function verifyAndRepairQuizQuestions(params: {
         }
       }
 
-      const accepted = Array.from(
-        new Set(
-          [
-            primaryAns,
-            ...(Array.isArray(raw.acceptedAnswers)
-              ? raw.acceptedAnswers.map((a: any) => cleanSourceAnnouncements(String(a || ''), internalSourceNames).trim())
-              : [])
-          ].filter(Boolean)
-        )
-      );
+      const rawAccepted = Array.isArray(raw.acceptedAnswers)
+        ? raw.acceptedAnswers.map((a: any) => cleanSourceAnnouncements(String(a || ''), internalSourceNames).trim()).filter(Boolean)
+        : [];
+      const accepted = expandFillBlankAcceptedAnswers(primaryAns, rawAccepted);
 
       seenPrompts.push(normPrompt);
       verified.push({
@@ -1227,6 +1188,7 @@ export function verifyAndRepairQuizQuestions(params: {
         correctIndex: 0,
         correctAnswer: primaryAns,
         acceptedAnswers: accepted,
+        caseSensitive: false,
         explanation,
         difficulty: itemDifficulty,
         type: 'FillBlank',
@@ -1256,12 +1218,40 @@ export function verifyAndRepairQuizQuestions(params: {
         continue;
       }
 
+      const finalPairs = cleanPairs.slice(0, 6);
+      const pairSignature = finalPairs
+        .map((p) => normalizeComparableText(p.left))
+        .sort()
+        .join('|');
+      if (seenPrompts.includes(`matchsig::${pairSignature}`)) {
+        rejectedCount++;
+        continue;
+      }
+      seenPrompts.push(`matchsig::${pairSignature}`);
       seenPrompts.push(normPrompt);
+
+      // Build structured columnA, deranged columnB, and correctPairs alongside pairs
+      const columnA = finalPairs.map((p, idx) => ({ id: `a${idx + 1}`, text: p.left }));
+      // Rotate Column B by a derangement offset (at least 1, never 0) so no item sits in the same position
+      const shift = (verified.length % (finalPairs.length - 1)) + 1;
+      const derangedRight = finalPairs.map((_, idx) => finalPairs[(idx + shift) % finalPairs.length]);
+      const columnB = derangedRight.map((p, idx) => ({ id: `b${idx + 1}`, text: p.right, origId: p.id }));
+      const correctPairs = finalPairs.map((p, idx) => {
+        const bIndex = columnB.findIndex((b) => b.origId === p.id);
+        return {
+          columnAId: `a${idx + 1}`,
+          columnBId: `b${(bIndex >= 0 ? bIndex : idx) + 1}`
+        };
+      });
+
       verified.push({
         id: String(raw.id || `quiz-v-${Date.now()}-${verified.length}`),
         question: questionText,
         options: [],
-        pairs: cleanPairs.slice(0, 5),
+        pairs: finalPairs,
+        columnA,
+        columnB: columnB.map(({ id, text }) => ({ id, text })),
+        correctPairs,
         correctIndex: 0,
         explanation,
         difficulty: itemDifficulty,
@@ -1275,7 +1265,7 @@ export function verifyAndRepairQuizQuestions(params: {
       const cleanedOpts = rawOpts.map((o: any) => cleanSourceAnnouncements(String(o || ''), internalSourceNames).trim());
 
       // Resolve the declared correct answer text before deduplication/shuffling
-      let declaredIdx = Number.isInteger(raw.correctIndex) ? Number(raw.correctIndex) : 0;
+      const declaredIdx = Number.isInteger(raw.correctIndex) ? Number(raw.correctIndex) : 0;
       const declaredAnsText = cleanSourceAnnouncements(String(raw.correctAnswer || ''), internalSourceNames).trim();
 
       let targetCorrectText =
@@ -1309,7 +1299,7 @@ export function verifyAndRepairQuizQuestions(params: {
       }
 
       const finalFour = uniqueOptions.slice(0, 4);
-      let resolvedCorrectIndex = finalFour.findIndex(
+      const resolvedCorrectIndex = finalFour.findIndex(
         (opt) => normalizeComparableText(opt) === normalizeComparableText(targetCorrectText)
       );
 
@@ -1348,7 +1338,8 @@ export function verifyAndRepairQuizQuestions(params: {
     }
   }
 
-  return { verifiedQuestions: verified, rejectedCount };
+  const diversified = enforceOpeningDiversityAcrossQuiz(verified);
+  return { verifiedQuestions: diversified, rejectedCount };
 }
 
 /**
@@ -1378,7 +1369,7 @@ export function verifyAndRepairFlashcards(params: {
       continue;
     }
 
-    let front = cleanSourceAnnouncements(stripVideoAndScraperJunk(String(raw.front || '')), internalSourceNames)
+    const front = cleanSourceAnnouncements(stripVideoAndScraperJunk(String(raw.front || '')), internalSourceNames)
       .replace(/^Key principle #?\d+\s*(?:regarding|of)?\s*:?\s*/i, '')
       .trim();
     const back = cleanSourceAnnouncements(stripVideoAndScraperJunk(String(raw.back || '')), internalSourceNames).trim();
@@ -1480,6 +1471,7 @@ Audit EVERY ${questionType} question below against these strict criteria:
 3. Unambiguous Single Answer: Confirm MCQs have 4 genuinely distinct options, ONLY ONE correct option, NO "All of the above"/"None of the above", and NO duplicate distractors.
 4. Alignment: Confirm "correctAnswer" equals options[correctIndex] and "explanation" agrees with it.
 5. Zero Source Narration: Rewrite any question/option/explanation that says "According to your notes", "From Chapter X", "From your document", etc. so it asks directly about the concept.
+6. Opening Diversity: Rewrite any question that repeats a previous question's opening template (such as "Which of the following...") into a natural, varied sentence structure.
 
 ${digestSlice ? `Reference Material:\n${digestSlice}\n` : `Topic: ${understanding.resolvedTopic}\n`}
 Questions to verify:
@@ -1487,7 +1479,7 @@ ${JSON.stringify(compactPayload, null, 2)}
 
 For EACH question (keep all indices 0..${questions.length - 1} in order):
 - If accurate & valid: set "keep": true and keep/return the clean item.
-- If it has a fixable flaw (wrong correctIndex, minor arithmetic bug, source narration leak, mismatched explanation): set "keep": true and return the corrected "question", "options", "correctAnswer", "correctIndex", "explanation".
+- If it has a fixable flaw (wrong correctIndex, minor arithmetic bug, source narration leak, repetitive template opening, mismatched explanation): set "keep": true and return the corrected "question", "options", "correctAnswer", "correctIndex", "explanation".
 - If factually unsupported or irredeemably broken: set "keep": false.`;
 
     const { response } = await generateContentWithFailover(ai, {
@@ -1584,7 +1576,8 @@ For EACH question (keep all indices 0..${questions.length - 1} in order):
 
 /**
  * Clean local offline/fallback quiz builder grounded ONLY in real extracted concepts.
- * ZERO source announcements, ZERO filename trivia, ZERO padded duplicates!
+ * Uses the four specialized multi-style generators in quizDiversityEngine so every question
+ * has a distinct sentence structure, cognitive style, and zero source narration!
  */
 export function buildCleanGroundedQuizFallback(params: {
   understanding: SourceUnderstanding;
@@ -1596,127 +1589,21 @@ export function buildCleanGroundedQuizFallback(params: {
   limitationNotice?: string;
 } {
   const { understanding, questionCount, difficulty, questionType } = params;
-  const concepts = understanding.extractedConcepts;
-  if (concepts.length === 0) {
+  if (understanding.extractedConcepts.length === 0) {
     return { questions: [] };
   }
 
   const internalNames = understanding.internalProvenance.map((p) => p.label);
-  const rawBuilt: any[] = [];
-  const cap = Math.min(questionCount, concepts.length);
-
-  for (let i = 0; i < cap; i++) {
-    const c = concepts[i];
-    const cleanTerm = cleanSourceAnnouncements(c.term, internalNames);
-    const cleanDetail = cleanSourceAnnouncements(c.detail, internalNames);
-    if (!cleanTerm || !cleanDetail) continue;
-
-    if (questionType === 'FillBlank') {
-      const escaped = cleanTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const masked = cleanDetail.replace(new RegExp(`\\b${escaped}\\b`, 'gi'), '_______');
-      rawBuilt.push({
-        question: masked.includes('_______')
-          ? `Complete the statement: ${masked}.`
-          : `_______ is characterized by: ${cleanDetail}.`,
-        options: [cleanTerm],
-        correctAnswer: cleanTerm,
-        acceptedAnswers: [cleanTerm, cleanTerm.toLowerCase()],
-        correctIndex: 0,
-        explanation: `${cleanTerm} correctly completes this concept: ${cleanDetail}.`,
-        difficulty,
-        type: 'FillBlank',
-        questionType: 'fill_blank',
-        topic: c.topicLabel
-      });
-    } else if (questionType === 'MatchFollowing') {
-      const pairSlice: QuizMatchPair[] = [];
-      const usedL = new Set<string>();
-      const usedR = new Set<string>();
-      for (let p = 0; p < concepts.length && pairSlice.length < 4; p++) {
-        const item = concepts[(i + p) % concepts.length];
-        const left = cleanSourceAnnouncements(item.term, internalNames).slice(0, 42).trim();
-        const right = cleanSourceAnnouncements(item.detail, internalNames).slice(0, 110).trim();
-        if (
-          left &&
-          right &&
-          normalizeComparableText(left) !== normalizeComparableText(right) &&
-          !usedL.has(normalizeComparableText(left)) &&
-          !usedR.has(normalizeComparableText(right))
-        ) {
-          usedL.add(normalizeComparableText(left));
-          usedR.add(normalizeComparableText(right));
-          pairSlice.push({ id: `p${pairSlice.length + 1}`, left, right });
-        }
-      }
-      if (pairSlice.length >= 2) {
-        rawBuilt.push({
-          question: `Match each concept in ${c.topicLabel} with its accurate definition or role:`,
-          options: [],
-          pairs: pairSlice,
-          correctIndex: 0,
-          explanation: pairSlice.map((p) => `${p.left} → ${p.right}`).join('; '),
-          difficulty,
-          type: 'MatchFollowing',
-          questionType: 'match_following',
-          topic: c.topicLabel
-        });
-      }
-    } else if (questionType === 'TF') {
-      const isTrue = i % 2 === 0;
-      const decoy = concepts[(i + 1) % concepts.length];
-      const falseStatement =
-        decoy && normalizeComparableText(decoy.term) !== normalizeComparableText(cleanTerm)
-          ? `${cleanTerm} directly refers to ${cleanSourceAnnouncements(decoy.detail, internalNames)}.`
-          : `${cleanTerm} plays no role in ${cleanDetail}.`;
-      rawBuilt.push({
-        question: isTrue ? `${cleanTerm}: ${cleanDetail}.` : falseStatement,
-        options: ['True', 'False'],
-        correctIndex: isTrue ? 0 : 1,
-        correctAnswer: isTrue ? 'True' : 'False',
-        explanation: `${isTrue ? 'True' : 'False'} — ${cleanTerm}: ${cleanDetail}.`,
-        difficulty,
-        type: 'TF',
-        questionType: 'true_false',
-        topic: c.topicLabel
-      });
-    } else {
-      // MCQ: build plausible distractors from sibling extracted terms; if only 2 sibling terms exist in a micro-doc (e.g. 3 concepts),
-      // derive a 3rd contrasting statement without inventing outside claims or padding past real concept count.
-      const distractors = Array.from(
-        new Set(
-          concepts
-            .filter((_, idx) => idx !== i)
-            .map((other) => cleanSourceAnnouncements(other.term, internalNames).trim())
-        )
-      ).filter((t) => t && normalizeComparableText(t) !== normalizeComparableText(cleanTerm));
-
-      if (distractors.length === 2) {
-        const refConcept = concepts[(i + 1) % concepts.length];
-        const contrastTerm = cleanSourceAnnouncements(refConcept?.term || cleanTerm, internalNames).trim();
-        if (contrastTerm) {
-          distractors.push(`Inverse condition of ${contrastTerm}`);
-        }
-      }
-
-      if (distractors.length < 3) continue;
-
-      const options = [cleanTerm, distractors[0], distractors[1], distractors[2]];
-      rawBuilt.push({
-        question: `Which concept corresponds to the following principle: ${cleanDetail}?`,
-        options,
-        correctAnswer: cleanTerm,
-        correctIndex: 0,
-        explanation: `${cleanTerm} refers to this concept: ${cleanDetail}.`,
-        difficulty,
-        type: 'MCQ',
-        questionType: 'definition',
-        topic: c.topicLabel
-      });
-    }
-  }
+  const rawSynthesized = synthesizeDiverseGroundedQuiz({
+    understanding,
+    questionCount,
+    difficulty,
+    questionType,
+    cleanSourceAnnouncements
+  });
 
   const verified = verifyAndRepairQuizQuestions({
-    rawQuestions: rawBuilt,
+    rawQuestions: rawSynthesized,
     questionType,
     difficulty,
     defaultTopic: understanding.resolvedTopic,
@@ -1735,3 +1622,4 @@ export function buildCleanGroundedQuizFallback(params: {
     limitationNotice
   };
 }
+

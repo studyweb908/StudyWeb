@@ -56,6 +56,10 @@ import {
   hydrateQuizDraftFromServiceWorkerCache,
   getServiceWorkerQuizCacheStats
 } from '../../utils/quizHistoryStorage';
+import {
+  buildBalancedNonAlternatingTruthSchedule,
+  expandFillBlankAcceptedAnswers
+} from '../../services/quizDiversityEngine';
 
 interface QuizCenterViewProps {
   workspaces: Workspace[];
@@ -904,20 +908,29 @@ export default function QuizCenterView({
 
     const cap = Math.min(chosenCount, facts.length);
     const built: QuizQuestionItem[] = [];
+    const truthSchedule = buildBalancedNonAlternatingTruthSchedule(cap);
+
     for (let i = 0; i < cap; i++) {
       const fact = facts[i];
+      const lowerDetail = fact.detail.charAt(0).toLowerCase() + fact.detail.slice(1);
       if (chosenType === 'FillBlank') {
         const escaped = fact.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const masked = fact.detail.replace(new RegExp(escaped, 'gi'), '_______');
+        const masked = fact.detail.replace(new RegExp(`\\b${escaped}\\b`, 'gi'), '_______');
+        const fbVariants = [
+          `The concept defined by ${lowerDetail} is known as _______.`,
+          `In ${fact.topic}, _______ refers to ${lowerDetail}.`,
+          `The phenomenon or quantity characterized by ${lowerDetail} is called _______.`,
+          `Scientists use the term _______ to describe ${lowerDetail}.`
+        ];
         built.push({
           id: `local-quiz-${Date.now()}-${i}`,
           question: masked.includes('_______')
-            ? `Complete the statement: ${masked}.`
-            : `_______ is characterized by: ${fact.detail}.`,
+            ? `${masked.charAt(0).toUpperCase() + masked.slice(1)}.`
+            : fbVariants[i % fbVariants.length],
           options: [fact.term],
-          acceptedAnswers: [fact.term, fact.term.toLowerCase()],
+          acceptedAnswers: expandFillBlankAcceptedAnswers(fact.term),
           correctIndex: 0,
-          explanation: `"${fact.term}" completes this principle: ${fact.detail}.`,
+          explanation: `"${fact.term}" accurately completes this concept: ${fact.detail}.`,
           difficulty: chosenDifficulty,
           type: 'FillBlank',
           topic: fact.topic
@@ -927,7 +940,7 @@ export default function QuizCenterView({
         const usedL = new Set<string>();
         const usedR = new Set<string>();
         for (let p = 0; p < facts.length && pairs.length < 4; p++) {
-          const item = facts[(i + p) % facts.length];
+          const item = facts[(i * 2 + p) % facts.length];
           const l = item.term.slice(0, 38).trim();
           const r = item.detail.slice(0, 100).trim();
           if (l && r && !usedL.has(l.toLowerCase()) && !usedR.has(r.toLowerCase())) {
@@ -937,9 +950,14 @@ export default function QuizCenterView({
           }
         }
         if (pairs.length < 2) continue;
+        const matchPrompts = [
+          `Match each key concept in ${fact.topic} with its corresponding definition:`,
+          `Pair each term in Column A with the mechanism or property it describes in Column B:`,
+          `Connect each principle or structure with its verified function or outcome:`
+        ];
         built.push({
           id: `local-quiz-${Date.now()}-${i}`,
-          question: `Match each concept in ${fact.topic} with its accurate description:`,
+          question: matchPrompts[i % matchPrompts.length],
           options: [],
           pairs,
           correctIndex: 0,
@@ -949,18 +967,28 @@ export default function QuizCenterView({
           topic: fact.topic
         });
       } else if (chosenType === 'TF') {
-        const isTrue = i % 2 === 0;
+        const isTrue = truthSchedule[i];
         const decoy = facts[(i + 1) % facts.length];
+        const lowerDecoyDetail = decoy
+          ? decoy.detail.charAt(0).toLowerCase() + decoy.detail.slice(1)
+          : '';
         const falseStmt =
           decoy && decoy.term.toLowerCase() !== fact.term.toLowerCase()
-            ? `${fact.term} is defined as ${decoy.detail}.`
-            : `${fact.term} is unrelated to ${fact.detail}.`;
+            ? `In ${fact.topic}, ${fact.term} is defined as ${lowerDecoyDetail}.`
+            : `${fact.term} decreases whenever ${lowerDetail} reaches equilibrium.`;
+        const trueVariants = [
+          `In ${fact.topic}, ${fact.term} refers to ${lowerDetail}.`,
+          `A defining characteristic of ${fact.term} is ${lowerDetail}.`,
+          `${fact.term} accounts for ${lowerDetail}.`
+        ];
         built.push({
           id: `local-quiz-${Date.now()}-${i}`,
-          question: isTrue ? `${fact.term}: ${fact.detail}.` : falseStmt,
+          question: isTrue ? trueVariants[i % trueVariants.length] : falseStmt,
           options: ['True', 'False'],
           correctIndex: isTrue ? 0 : 1,
-          explanation: `${isTrue ? 'True' : 'False'} — ${fact.term} is characterized by: ${fact.detail}.`,
+          explanation: isTrue
+            ? `True. ${fact.term} is characterized by ${lowerDetail}.`
+            : `False. That description applies to ${decoy?.term || 'a different concept'}, whereas ${fact.term} refers to ${lowerDetail}.`,
           difficulty: chosenDifficulty,
           type: 'TF',
           topic: fact.topic
@@ -977,9 +1005,17 @@ export default function QuizCenterView({
         const shift = (i * 3 + 1) % 4;
         const rotated = opts.map((_, idx) => opts[(idx - shift + 4) % 4]);
         const cIdx = rotated.indexOf(fact.term);
+        const mcqPrompts = [
+          `What accounts for ${lowerDetail}?`,
+          `A student investigates a phenomenon involving ${lowerDetail}. Which concept explains this observation?`,
+          `During an examination of ${fact.topic}, a system exhibits ${lowerDetail}. Identify the governing principle.`,
+          `How do scientists classify the process or quantity characterized by ${lowerDetail}?`,
+          `Why or through which mechanism does a system undergo ${lowerDetail}?`,
+          `Consider a situation defined by ${lowerDetail}. What term describes this?`
+        ];
         built.push({
           id: `local-quiz-${Date.now()}-${i}`,
-          question: `Which concept accurately describes: ${fact.detail}?`,
+          question: mcqPrompts[i % mcqPrompts.length],
           options: rotated,
           correctIndex: cIdx >= 0 ? cIdx : 0,
           explanation: `${fact.term} is defined as: ${fact.detail}.`,

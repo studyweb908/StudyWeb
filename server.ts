@@ -6906,8 +6906,31 @@ Return ONLY JSON matching this schema:
                     maxCount: effectiveTargetCount
                   });
 
-                  if (postChecked.verifiedQuestions.length > 0) {
-                    verifiedResult = postChecked.verifiedQuestions.map((q, idx) => ({
+                  let finalVerifiedList = postChecked.verifiedQuestions;
+                  if (finalVerifiedList.length > 0 && finalVerifiedList.length < effectiveTargetCount) {
+                    const supplement = buildCleanGroundedQuizFallback({
+                      understanding,
+                      questionCount: effectiveTargetCount,
+                      difficulty: diffLevel,
+                      questionType: qType
+                    });
+                    if (supplement.questions.length > 0) {
+                      const mergedPass = verifyAndRepairQuizQuestions({
+                        rawQuestions: [...finalVerifiedList, ...supplement.questions],
+                        questionType: qType,
+                        difficulty: diffLevel,
+                        defaultTopic: understanding.resolvedTopic,
+                        internalSourceNames: internalNames,
+                        maxCount: effectiveTargetCount
+                      });
+                      if (mergedPass.verifiedQuestions.length > finalVerifiedList.length) {
+                        finalVerifiedList = mergedPass.verifiedQuestions;
+                      }
+                    }
+                  }
+
+                  if (finalVerifiedList.length > 0) {
+                    verifiedResult = finalVerifiedList.map((q, idx) => ({
                       ...q,
                       id: `ai-quiz-${Date.now()}-${idx}`
                     }));

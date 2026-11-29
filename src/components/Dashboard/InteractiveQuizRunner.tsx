@@ -24,6 +24,7 @@ import {
   resolveShareDisplayName
 } from './ShareContentModal';
 import MarkdownMathRenderer from './MarkdownMathRenderer';
+import { gradeFillBlankAnswer } from '../../services/quizDiversityEngine';
 
 interface InteractiveQuizRunnerProps {
   sessionId?: string;
@@ -195,11 +196,19 @@ export default function InteractiveQuizRunner({
 
   const shuffledRightPairs = useMemo<QuizMatchPair[]>(() => {
     if (!activeQuestion?.pairs || activeQuestion.pairs.length === 0) return [];
-    const shuffled = deterministicShuffle(activeQuestion.pairs, `${activeQuestion.id}_${currentIdx}`);
-    // Ensure not identical order if >= 2 items
-    if (shuffled.length >= 2 && shuffled.every((p, idx) => p.id === activeQuestion.pairs![idx].id)) {
-      const rotated = [...shuffled.slice(1), shuffled[0]];
-      return rotated;
+    const orig = activeQuestion.pairs;
+    const shuffled = deterministicShuffle(orig, `${activeQuestion.id}_${currentIdx}`);
+    if (orig.length >= 2) {
+      // Guarantee a full derangement so no item sits directly across from its match in the same row
+      for (let i = 0; i < shuffled.length; i++) {
+        if (shuffled[i].id === orig[i].id) {
+          const swapIdx = (i + 1) % shuffled.length;
+          [shuffled[i], shuffled[swapIdx]] = [shuffled[swapIdx], shuffled[i]];
+        }
+      }
+      if (shuffled.some((p, idx) => p.id === orig[idx].id)) {
+        return [...orig.slice(1), orig[0]];
+      }
     }
     return shuffled;
   }, [activeQuestion, currentIdx]);
@@ -267,20 +276,13 @@ export default function InteractiveQuizRunner({
 
   const handleCheckFillBlank = () => {
     if (isAnswered || !activeQuestion || !blankInput.trim()) return;
-    const normalizedUser = normalizeAnswerText(blankInput);
-    const validCandidates = Array.from(
-      new Set([
-        ...(activeQuestion.options || []),
-        ...(activeQuestion.acceptedAnswers || [])
-      ])
-    )
-      .map(normalizeAnswerText)
-      .filter(Boolean);
-
-    const correct = validCandidates.some(
-      (cand) =>
-        cand === normalizedUser ||
-        (normalizedUser.length >= 4 && (cand.includes(normalizedUser) || normalizedUser.includes(cand)))
+    const expectedPrimary = String(
+      activeQuestion.options?.[0] || activeQuestion.acceptedAnswers?.[0] || ''
+    );
+    const correct = gradeFillBlankAnswer(
+      blankInput,
+      expectedPrimary,
+      [...(activeQuestion.options || []), ...(activeQuestion.acceptedAnswers || [])]
     );
 
     setIsAnswered(true);
@@ -295,7 +297,7 @@ export default function InteractiveQuizRunner({
           question: activeQuestion.question,
           options: activeQuestion.options,
           userAns: blankInput.trim(),
-          correctAns: activeQuestion.options?.[0] || activeQuestion.acceptedAnswers?.[0] || '',
+          correctAns: expectedPrimary,
           explanation: activeQuestion.explanation
         }
       ]);
