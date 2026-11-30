@@ -228,7 +228,7 @@ export default function ToastContainer() {
       const toastType = customEvent.detail.type || 'info';
 
       if (toastType === 'error') {
-        console.error('[StudyWeb Error]', {
+        console.warn('[StudyWeb Notification]', {
           title: customEvent.detail.title,
           message: customEvent.detail.message
         });
@@ -241,12 +241,9 @@ export default function ToastContainer() {
 
       const newToast: Toast = {
         id,
-        title: toastType === 'error' ? 'Server Error' : customEvent.detail.title,
-        badge: toastType === 'error' ? 'Server Error' : customEvent.detail.badge,
-        message:
-          toastType === 'error'
-            ? 'Something went wrong. There is a server error. Please try again.'
-            : sanitizedNonErrorMsg,
+        title: customEvent.detail.title || (toastType === 'error' ? 'Notice' : undefined),
+        badge: customEvent.detail.badge || (toastType === 'error' ? 'Notice' : undefined),
+        message: sanitizedNonErrorMsg || 'Please try again.',
         type: toastType,
         duration,
         actionLabel: customEvent.detail.actionLabel,

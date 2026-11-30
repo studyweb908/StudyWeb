@@ -2,41 +2,47 @@ import { supabase } from '../lib/supabase';
 import { Workspace, WorkspaceFile } from '../components/Dashboard/WorkspaceTypes';
 import { toValidUuid } from '../utils/uuid';
 import { cleanNotebookLMTitle } from '../utils/notebookTitle';
+import { loadStoredWorkspaces } from '../utils/workspaceStorage';
 
 const workspacesCacheByUser = new Map<string, { data: Workspace[]; timestamp: number }>();
 const inflightFetchByUser = new Map<string, Promise<Workspace[]>>();
 const WORKSPACES_CACHE_TTL_MS = 15_000;
 let lastSupabaseToastTime = 0;
 
-function reportSupabaseError(context: string, err: any, notifyToast = true): void {
-  const code = err?.code || err?.status || err?.statusCode || 'SERVER_ERR';
-  const message = err?.message || err?.error_description || String(err || 'Database operation failed');
-  console.error(`[Server Error][${context}] [${code}] ${message}`, {
-    code,
-    message,
-    details: err?.details,
-    hint: err?.hint,
-    context
-  });
+function isTransientNetworkOrAuthError(err: any): boolean {
+  const msg = String(err?.message || err?.error_description || err?.details || err || '').toLowerCase();
+  const code = String(err?.code || err?.status || '').toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed') ||
+    msg.includes('fetch failed') ||
+    msg.includes('aborted') ||
+    msg.includes('timeout') ||
+    msg.includes('jwt expired') ||
+    msg.includes('invalidjwttoken') ||
+    code === 'pgrst301' ||
+    code === 'pgrst303' ||
+    code === '20'
+  );
+}
+
+function reportSupabaseError(context: string, err: any, notifyToast = false): void {
+  const code = err?.code || err?.status || err?.statusCode || 'SYNC_NOTICE';
+  const message = err?.message || err?.error_description || String(err || 'Database sync notice');
+
+  if (isTransientNetworkOrAuthError(err)) {
+    console.debug(`[WorkspaceSync][${context}] Offline/local fallback active (${message})`);
+    return;
+  }
+
+  console.warn(`[WorkspaceSync][${context}] [${code}] ${message}`);
 
   if (notifyToast && typeof window !== 'undefined') {
     const now = Date.now();
-    if (now - lastSupabaseToastTime > 3000) {
+    if (now - lastSupabaseToastTime > 5000) {
       lastSupabaseToastTime = now;
-      const genericMsg = 'Something went wrong. There is a server error. Please try again.';
-      if (typeof (window as any).showToast === 'function') {
-        (window as any).showToast(genericMsg, 'error', 5000, 'Server Error');
-      } else {
-        window.dispatchEvent(
-          new CustomEvent('studyweb-toast', {
-            detail: {
-              title: 'Server Error',
-              message: genericMsg,
-              type: 'error'
-            }
-          })
-        );
-      }
     }
   }
 }
@@ -56,19 +62,21 @@ export class WorkspaceSyncService {
    * Helper to get current Supabase user ID if authenticated
    */
   public static async getUserId(): Promise<string | null> {
-    if (!supabase) return null;
+    const localUid = typeof window !== 'undefined' ? localStorage.getItem('studyweb_active_user_id') : null;
+    if (!supabase) return localUid;
     try {
       const { data: { session }, error: sessionErr } = await supabase.auth.getSession();
       if (sessionErr) {
         reportSupabaseError('auth.getSession', sessionErr, false);
       }
       if (session?.user?.id) return session.user.id;
+      if (localUid) return localUid;
       const { data: { user } } = await supabase.auth.getUser();
       if (user?.id) return user.id;
-      return null;
+      return localUid;
     } catch (err) {
       reportSupabaseError('getUserId', err, false);
-      return null;
+      return localUid;
     }
   }
 
@@ -603,7 +611,8 @@ export class WorkspaceSyncService {
    * Uses in-flight request deduplication and fast TTL caching for 1,000-user scalability.
    */
   public static async fetchWorkspaces(explicitUserId?: string, forceRefresh = false): Promise<Workspace[]> {
-    if (!supabase) return [];
+    const fallbackUserId = explicitUserId || (typeof window !== 'undefined' ? localStorage.getItem('studyweb_active_user_id') : null);
+    if (!supabase) return loadStoredWorkspaces(fallbackUserId);
 
     try {
       const userId = explicitUserId || await this.getUserId();
@@ -631,9 +640,10 @@ export class WorkspaceSyncService {
             .order('created_at', { ascending: false });
 
           if (error) {
-            reportSupabaseError('fetchWorkspaces', error, true);
-            workspacesCacheByUser.set(userId, { data: [], timestamp: Date.now() });
-            return [];
+            reportSupabaseError('fetchWorkspaces', error, false);
+            const localFallback = loadStoredWorkspaces(userId);
+            workspacesCacheByUser.set(userId, { data: localFallback, timestamp: Date.now() });
+            return localFallback;
           }
 
           if (!rows || rows.length === 0) {
@@ -799,8 +809,8 @@ export class WorkspaceSyncService {
       inflightFetchByUser.set(userId, fetchPromise);
       return await fetchPromise;
     } catch (err: any) {
-      reportSupabaseError('fetchWorkspaces', err, true);
-      return [];
+      reportSupabaseError('fetchWorkspaces', err, false);
+      return loadStoredWorkspaces(fallbackUserId);
     }
   }
 
@@ -826,7 +836,16 @@ export class WorkspaceSyncService {
    * strictly scoped to the authenticated user.
    */
   public static async fetchWorkspaceFiles(workspaceId: string): Promise<WorkspaceFile[]> {
-    if (!supabase) return [];
+    const localUid = typeof window !== 'undefined' ? localStorage.getItem('studyweb_active_user_id') : null;
+    const getLocalFilesFallback = (uid: string | null): WorkspaceFile[] => {
+      if (!uid || !workspaceId) return [];
+      const localWs = loadStoredWorkspaces(uid);
+      const validTarget = toValidUuid(workspaceId);
+      const matched = localWs.find((w) => w.id === workspaceId || toValidUuid(w.id) === validTarget);
+      return Array.isArray(matched?.files) ? matched.files : [];
+    };
+
+    if (!supabase) return getLocalFilesFallback(localUid);
     try {
       const userId = await this.getUserId();
       if (!userId) return [];
@@ -840,10 +859,10 @@ export class WorkspaceSyncService {
         .order('created_at', { ascending: false });
 
       if (error) {
-        reportSupabaseError('fetchWorkspaceFiles', error, true);
-        return [];
+        reportSupabaseError('fetchWorkspaceFiles', error, false);
+        return getLocalFilesFallback(userId);
       }
-      if (!rows) return [];
+      if (!rows) return getLocalFilesFallback(userId);
 
       return rows.map((f: any): WorkspaceFile => {
         let hydratedBase64: string | undefined = undefined;
@@ -877,8 +896,8 @@ export class WorkspaceSyncService {
         };
       });
     } catch (err) {
-      reportSupabaseError('fetchWorkspaceFiles', err, true);
-      return [];
+      reportSupabaseError('fetchWorkspaceFiles', err, false);
+      return getLocalFilesFallback(localUid);
     }
   }
 
