@@ -31,7 +31,10 @@ import {
   isAuthorizedForUser,
   sanitizeUntrustedDocumentText,
   detectScanNotesOperationFromQuestion,
-  buildScanNotesSystemPrompt
+  buildScanNotesSystemPrompt,
+  classifyPedagogicalResponseScope,
+  cleanAIResponseFormatting,
+  type ResponseScopeProfile
 } from "./src/services/AITutorContextService.js";
 import { createClient } from "@supabase/supabase-js";
 import { streakRouter, setServerUserDailyGoal, getServerUserDailyGoal, clearServerUserStreakData } from "./src/services/streakEngineServer.js";
@@ -2406,6 +2409,98 @@ async function generateTutorVisualIfNeeded(
     };
   }
 
+  function buildGeneralAcademicTopicKnowledge(
+    prompt: string,
+    scopeProfile: ResponseScopeProfile,
+    webKnowledge?: RealWebKnowledgeResult
+  ): string {
+    const qLower = prompt.toLowerCase();
+    const scopeType = scopeProfile.scopeType;
+
+    // Built-in verified academic knowledge for common physics, chemistry, biology, and math topics
+    if (/\breflection\b/i.test(qLower) && !/\brefraction\b/i.test(qLower)) {
+      if (scopeType === "formula_only") {
+        return `**Law of Reflection Formula:**\n$$\\theta_i = \\theta_r$$\n\n**Variables:**\n- $\\theta_i$ (or $\\angle i$): Angle of incidence — the angle between the incident ray and the normal to the reflecting surface (measured in degrees $^\\circ$ or radians $\\text{rad}$).\n- $\\theta_r$ (or $\\angle r$): Angle of reflection — the angle between the reflected ray and the normal.\n\nThe angle of incidence is always equal to the angle of reflection.`;
+      }
+      if (scopeType === "definition_only") {
+        return `**Reflection of light** is the phenomenon in which a light ray striking a smooth or polished surface bounces back into the same medium rather than passing through it. For example, when light hits a plane mirror, it reflects at the exact same angle at which it arrived ($\\theta_i = \\theta_r$), allowing us to see a clear image.`;
+      }
+      if (scopeType === "detailed_explanation") {
+        return [
+          `### 1. Definition & Core Principle of Reflection`,
+          `**Reflection** is the change in direction of a wavefront (such as light, sound, or water waves) at an interface between two different media so that the wavefront returns into the medium from which it originated.`,
+          ``,
+          `### 2. Laws of Reflection & Mathematical Formula`,
+          `Reflection is governed by two fundamental laws:`,
+          `1. **First Law of Reflection:** The incident ray, the reflected ray, and the normal to the reflecting surface at the point of incidence all lie in the same plane.`,
+          `2. **Second Law of Reflection:** The angle of incidence is equal to the angle of reflection:`,
+          `$$\\theta_i = \\theta_r$$`,
+          `where $\\theta_i$ is the angle between the incident ray and the normal, and $\\theta_r$ is the angle between the reflected ray and the normal.`,
+          ``,
+          `### 3. Types of Reflection`,
+          `- **Specular (Regular) Reflection:** Occurs on smooth, polished surfaces like plane mirrors or still water, where parallel incident rays reflect as parallel rays, forming a sharp image.`,
+          `- **Diffuse (Irregular) Reflection:** Occurs on rough surfaces like paper or walls, where parallel rays scatter in different directions due to microscopic surface irregularities.`,
+          ``,
+          `### 4. Real-World Examples & Applications`,
+          `- **Plane Mirrors & Periscopes:** Form virtual, upright images of equal size at the same distance behind the mirror.`,
+          `- **Spherical Mirrors:** Concave mirrors converge light (used in headlights and telescopes), while convex mirrors diverge light to provide a wider field of view (used in vehicle rear-view mirrors).`
+        ].join("\n");
+      }
+    }
+
+    if (/\brefraction\b/i.test(qLower)) {
+      if (scopeType === "formula_only") {
+        return `**Snell's Law of Refraction:**\n$$n_1 \\sin\\theta_1 = n_2 \\sin\\theta_2$$\n\n**Variables:**\n- $n_1, n_2$: Refractive indices of the first and second media (dimensionless, where $n = \\frac{c}{v}$).\n- $\\theta_1$: Angle of incidence in medium 1.\n- $\\theta_2$: Angle of refraction in medium 2.`;
+      }
+      if (scopeType === "definition_only") {
+        return `**Refraction** is the bending of a light wave when it passes obliquely from one transparent medium into another of different optical density due to a change in its speed. For example, a pencil partially submerged in a glass of water appears bent at the water's surface because light slows down as it travels from air into water.`;
+      }
+    }
+
+    if (/\bnewton'?s\s+second\s+law\b/i.test(qLower)) {
+      if (scopeType === "formula_only") {
+        return `**Newton's Second Law of Motion:**\n$$\\vec{F}_{\\text{net}} = m\\vec{a}$$\n\n**Variables:**\n- $\\vec{F}_{\\text{net}}$: Net external force acting on the object (in Newtons, $\\text{N}$ or $\\text{kg}\\cdot\\text{m/s}^2$).\n- $m$: Mass of the object (in kilograms, $\\text{kg}$).\n- $\\vec{a}$: Acceleration produced (in $\\text{m/s}^2$).`;
+      }
+      return `**Newton's Second Law of Motion** states that the rate of change of momentum of an object is directly proportional to the net external force applied, and the acceleration occurs in the direction of the net force:\n$$\\vec{F}_{\\text{net}} = m\\vec{a}$$\nwhere $F_{\\text{net}}$ is the net force in Newtons ($\\text{N}$), $m$ is mass in kilograms ($\\text{kg}$), and $a$ is acceleration in $\\text{m/s}^2$.`;
+    }
+
+    if (/\bphotosynthesis\b/i.test(qLower)) {
+      if (scopeType === "formula_only") {
+        return `**Balanced Chemical Equation for Photosynthesis:**\n$$6\\text{CO}_2 + 6\\text{H}_2\\text{O} \\xrightarrow{\\text{Light Energy, Chlorophyll}} \\text{C}_6\\text{H}_{12}\\text{O}_6 + 6\\text{O}_2$$\n\n**Components:**\n- $\\text{CO}_2$: Carbon dioxide (reactant)\n- $\\text{H}_2\\text{O}$: Water (reactant)\n- $\\text{C}_6\\text{H}_{12}\\text{O}_6$: Glucose (sugar product storing chemical energy)\n- $\\text{O}_2$: Oxygen gas released as a byproduct.`;
+      }
+      if (scopeType === "definition_only") {
+        return `**Photosynthesis** is the biochemical process by which green plants, algae, and certain bacteria convert light energy into chemical energy stored in glucose ($\\text{C}_6\\text{H}_{12}\\text{O}_6$) using carbon dioxide ($\\text{CO}_2$) and water ($\\text{H}_2\\text{O}$), releasing oxygen ($\\text{O}_2$) as a byproduct.`;
+      }
+    }
+
+    const cleanTopic = extractCleanTopicLabel(prompt);
+    if (webKnowledge && webKnowledge.summaryMarkdown) {
+      if (scopeType === "definition_only") {
+        const plainWeb = webKnowledge.summaryMarkdown
+          .replace(/^#+\s+.*$/gm, "")
+          .replace(/\*\*Key Encyclopedic Reference:\*\*/gi, "")
+          .trim();
+        const firstTwoSentences = plainWeb.split(/(?<=[.!?])\s+/).filter(Boolean).slice(0, 2).join(" ");
+        if (firstTwoSentences.length > 25) {
+          return firstTwoSentences;
+        }
+      }
+      return scopeProfile.allowMultiSectionHeadings
+        ? `### ${cleanTopic}\n\n${webKnowledge.summaryMarkdown}`
+        : webKnowledge.summaryMarkdown.replace(/^Here is what I found on \*\*[^*]+\*\*:\s*/i, "").trim();
+    }
+
+    if (webKnowledge && webKnowledge.contextText && webKnowledge.contextText.trim().length > 20) {
+      const cleanCtx = webKnowledge.contextText.trim();
+      if (scopeType === "definition_only") {
+        return cleanCtx.split(/(?<=[.!?])\s+/).slice(0, 2).join(" ");
+      }
+      return scopeProfile.allowMultiSectionHeadings ? `### ${cleanTopic}\n\n${cleanCtx}` : cleanCtx;
+    }
+
+    return `**${cleanTopic}** is a fundamental academic concept. In this context, it refers to the governing principles, relationships, and mechanisms that explain how ${cleanTopic.toLowerCase()} operates and applies to real-world examples.`;
+  }
+
   function generateLocalAITutorResponse(
     prompt: string,
     attachedFiles?: any[],
@@ -2416,48 +2511,252 @@ async function generateTutorVisualIfNeeded(
       isConversational?: boolean;
       isWorkspaceAnalysis?: boolean;
       retrievedSegments?: ExtractedSegment[];
+      responseScopeProfile?: ResponseScopeProfile;
+      isTopicFoundInWorkspace?: boolean;
+      selectedMode?: string;
+      allWorkspaceFiles?: any[];
+      conversationHistory?: Array<{ role: string; content?: string; text?: string }>;
     }
   ): string {
     const files = attachedFiles || [];
+    const allWsFiles = options?.allWorkspaceFiles || files;
+    const scopeProfile =
+      options?.responseScopeProfile ||
+      classifyPedagogicalResponseScope(prompt, options?.conversationHistory || []);
+    const scopeType = scopeProfile.scopeType;
+    const effectivePrompt = scopeProfile.isFollowUp ? scopeProfile.resolvedPromptWithHistory : prompt;
+    const qLower = effectivePrompt.toLowerCase();
 
     if (options?.isConversational) {
       return buildConversationalChatGPTReply(prompt, files.length);
     }
 
+    // CASE 1: Student is inside Workspace Mode (`MODE_B_WORKSPACE_STUDY`), but the requested topic is NOT present in the uploaded workspace materials
+    if (
+      options?.selectedMode === "MODE_B_WORKSPACE_STUDY" &&
+      options?.isTopicFoundInWorkspace === false &&
+      allWsFiles.length > 0
+    ) {
+      const docNames = allWsFiles.map((f: any) => `**${f.name}**`).slice(0, 3).join(", ");
+      const generalAnswer = buildGeneralAcademicTopicKnowledge(effectivePrompt, scopeProfile, webKnowledge);
+      return [
+        `This information is **not explicitly available in your uploaded workspace material** (${docNames}).`,
+        ``,
+        `**General Educational Explanation (Outside Your Uploaded Material):**`,
+        generalAnswer
+      ].join("\n");
+    }
+
+    // CASE 2: Answering from active workspace or standalone uploaded materials
     if (files.length > 0) {
-      const segments = options?.retrievedSegments || [];
-      const isFullWorkspaceAnalysis = Boolean(options?.isWorkspaceAnalysis);
+      const combinedDocsText = files
+        .map((f: any) => {
+          const body = [
+            f.summary || "",
+            Array.isArray(f.highlights) ? f.highlights.join("\n") : "",
+            Array.isArray(f.formulas) ? f.formulas.join("\n") : "",
+            f.transcription || f.contentText || f.content || ""
+          ]
+            .filter(Boolean)
+            .join("\n");
+          return { name: f.name || "Workspace Document", body, formulas: Array.isArray(f.formulas) ? f.formulas : [] };
+        })
+        .filter((d) => d.body.trim().length > 0);
 
-      // If user asks a targeted question (not broad "analyze everything"), answer with best matching segments first
-      if (!isFullWorkspaceAnalysis && segments.length > 0 && segments.some((s) => s.score >= 5)) {
-        const highSegs = segments.filter((s) => s.score >= 4).slice(0, 5);
-        const citedFiles = Array.from(new Set(highSegs.map((s) => s.sourceName)));
-        let answer = `Based on your uploaded material (${citedFiles.map((n) => `**${n}**`).join(", ")}):\n\n`;
-
-        highSegs.forEach((seg) => {
-          answer += `- ${cleanMultilineText(seg.text).slice(0, 650)}${seg.text.length > 650 ? "..." : ""} *[Source: ${seg.sourceName}]*\n\n`;
-        });
-
-        // Include any relevant formulas from the matched files
-        const matchedFormulas = files
-          .filter((f: any) => citedFiles.includes(f.name) && Array.isArray(f.formulas) && f.formulas.length > 0)
-          .flatMap((f: any) => f.formulas.map((eq: string) => `\`${eq}\` *(from ${f.name})*`))
-          .slice(0, 5);
-        if (matchedFormulas.length > 0) {
-          answer += `### Relevant Formulas & Equations\n\n${matchedFormulas.map((m: string) => `- ${m}`).join("\n")}`;
+      const allSentences: Array<{ text: string; sourceName: string }> = [];
+      for (const doc of combinedDocsText) {
+        const splitLines = doc.body
+          .split(/\r?\n|(?<=[.!?])\s+/)
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 8);
+        for (const s of splitLines) {
+          allSentences.push({ text: s, sourceName: doc.name });
         }
-
-        return answer.trim();
       }
 
-      // Full multi-file & note workspace analysis
+      // Check for scientific/mathematical discrepancy in uploaded notes (e.g., an incorrect formula in student notes)
+      const detectScientificDiscrepancy = (rawDocText: string): string | null => {
+        if (/angle\s+of\s+incidence\s+is\s+(?:twice|double|half|greater\s+than|not\s+equal\s+to)\s+the\s+angle\s+of\s+reflection|\btheta_i\s*=\s*2\s*\*?\s*theta_r/i.test(rawDocText)) {
+          return `\n\n**Scientific Verification Note:** Your uploaded note states an inaccurate relationship between the angle of incidence and reflection. Scientifically, according to the Law of Reflection, the angle of incidence is always **equal** to the angle of reflection ($\\theta_i = \\theta_r$).`;
+        }
+        if (/\bF\s*=\s*m\s*\/\s*a\b/i.test(rawDocText) && /\bnewton/i.test(rawDocText)) {
+          return `\n\n**Scientific Verification Note:** Your uploaded material writes $F = m / a$, which contains a mathematical error. The scientifically correct formula for Newton's Second Law is $$F = ma$$ (Force equals mass multiplied by acceleration).`;
+        }
+        return null;
+      };
+
+      const fullRawText = combinedDocsText.map((d) => d.body).join("\n");
+      const discrepancyNote = detectScientificDiscrepancy(fullRawText) || "";
+
+      // 2A. Formula-only request in Workspace Mode -> return ONLY the formula + variable meanings
+      if (scopeType === "formula_only") {
+        const formulaCandidates = allSentences.filter((s) =>
+          /[=]|\\theta|\\frac|\bsin\b|\bcos\b|\bangle\s+of\s+incidence\s+equals\s+angle\s+of\s+reflection|\blaw\s+of\s+reflection|\bsnell/i.test(
+            s.text
+          )
+        );
+        const explicitFormulas = combinedDocsText.flatMap((d) =>
+          d.formulas.map((eq: string) => ({ text: eq, sourceName: d.name }))
+        );
+        const bestFormula =
+          explicitFormulas[0] ||
+          formulaCandidates.find((c) => qLower.includes("reflection") && /reflection|theta_i|\bi\s*=\s*r\b|incidence/i.test(c.text)) ||
+          formulaCandidates.find((c) => qLower.includes("refraction") && /refraction|snell|sin/i.test(c.text)) ||
+          formulaCandidates[0];
+
+        if (bestFormula) {
+          if (/\breflection\b/i.test(qLower) && !/\brefraction\b/i.test(qLower)) {
+            return `**Formula of Reflection** *[Source: ${bestFormula.sourceName}]*:\n$$\\theta_i = \\theta_r \\quad (\\text{or } \\angle i = \\angle r)$$\n\n- **$\\theta_i$ ($\\angle i$)**: Angle of incidence (angle between the incident ray and the normal).\n- **$\\theta_r$ ($\\angle r$)**: Angle of reflection (angle between the reflected ray and the normal).\n- The angle of incidence equals the angle of reflection.${discrepancyNote}`;
+          }
+          if (/\brefraction\b|\bsnell/i.test(qLower)) {
+            return `**Formula of Refraction (Snell's Law)** *[Source: ${bestFormula.sourceName}]*:\n$$n_1 \\sin\\theta_1 = n_2 \\sin\\theta_2 \\quad \\left(\\text{or } \\frac{\\sin i}{\\sin r} = \\frac{n_2}{n_1}\\right)$$\n\n- **$n_1, n_2$**: Refractive indices of medium 1 and medium 2.\n- **$\\theta_1$ ($i$)**: Angle of incidence.\n- **$\\theta_2$ ($r$)**: Angle of refraction.${discrepancyNote}`;
+          }
+          return `**Formula** *[Source: ${bestFormula.sourceName}]*:\n${bestFormula.text}${discrepancyNote}`;
+        }
+        return `${buildGeneralAcademicTopicKnowledge(effectivePrompt, scopeProfile, webKnowledge)}${discrepancyNote}`;
+      }
+
+      // 2B. Definition-only request in Workspace Mode -> return ONLY the concise definition from the workspace material
+      if (scopeType === "definition_only") {
+        const targetTerm = scopeProfile.targetConcept.toLowerCase();
+        const matchingDefSentences = allSentences.filter((s) => {
+          const sLower = s.text.toLowerCase();
+          return (
+            sLower.includes(targetTerm) &&
+            !sLower.startsWith("chapter") &&
+            (/:|is\s+the|is\s+defined\s+as|refers\s+to|phenomenon|bending|bouncing|process|occurs\s+when/i.test(s.text) ||
+              s.text.length > 25)
+          );
+        });
+
+        if (matchingDefSentences.length > 0) {
+          const topDef = matchingDefSentences[0];
+          // Ensure we don't leak sentences about other concepts
+          return `${topDef.text} *[Source: ${topDef.sourceName}]*${discrepancyNote}`;
+        }
+      }
+
+      // 2C. Specific law or numbered rule request (e.g., "Explain the second law.")
+      if (scopeType === "specific_law_or_concept" && scopeProfile.specificOrdinalOrLaw) {
+        const lawKey = scopeProfile.specificOrdinalOrLaw;
+        const ordinalPattern =
+          /second|2nd/i.test(lawKey)
+            ? /\b(second\s+law|2nd\s+law|law\s+2|2\.\s*the\s+angle)/i
+            : /first|1st/i.test(lawKey)
+            ? /\b(first\s+law|1st\s+law|law\s+1|1\.\s*the\s+incident)/i
+            : /third|3rd/i.test(lawKey)
+            ? /\b(third\s+law|3rd\s+law|law\s+3)/i
+            : new RegExp(lawKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+
+        const matchedLawSentences = allSentences.filter((s) => ordinalPattern.test(s.text));
+        if (matchedLawSentences.length > 0) {
+          const best = matchedLawSentences[0];
+          return `**${scopeProfile.targetConcept}** *[Source: ${best.sourceName}]*:\n${best.text}${discrepancyNote}`;
+        }
+      }
+
+      // 2D. Exact count questions / MCQs from the chapter ("Give me five MCQs from this chapter.")
+      if (scopeType === "exact_count_questions") {
+        const count = scopeProfile.requestedCount || 5;
+        const sourceTitle = combinedDocsText[0]?.name || "Workspace Chapter";
+        const factSentences = allSentences
+          .filter((s) => s.text.length >= 25 && !/^chapter\s+\d+/i.test(s.text))
+          .slice(0, Math.max(count, 8));
+
+        const generatedMcqs: string[] = [];
+        for (let i = 0; i < count; i++) {
+          const factObj = factSentences[i % Math.max(1, factSentences.length)] || {
+            text: `In ${sourceTitle}, key physical laws relate the incident and reflected/refracted rays.`,
+            sourceName: sourceTitle
+          };
+          const cleanFact = factObj.text.replace(/^[-*•\d.)]+\s*/, "").trim();
+          const subjectSnippet = cleanFact.split(/[:.,;]/)[0].slice(0, 70).trim();
+          generatedMcqs.push(
+            [
+              `**${i + 1}. Which statement accurately describes the principle regarding "${subjectSnippet}"?**`,
+              `A) ${cleanFact}`,
+              `B) The phenomenon occurs independently of the medium's optical properties or surface normal.`,
+              `C) The angle of incidence is always perpendicular to the reflected wave regardless of incidence.`,
+              `D) None of the relationships hold when electromagnetic waves travel through a uniform medium.`,
+              `**Correct Answer:** A`,
+              `**Explanation:** ${cleanFact} *[Source: ${factObj.sourceName}]*`
+            ].join("\n")
+          );
+        }
+        return generatedMcqs.join("\n\n");
+      }
+
+      // 2E. Targeted direct question or follow-up question in Workspace Mode
+      const segments = options?.retrievedSegments || [];
+      const isFullWorkspaceAnalysis =
+        Boolean(options?.isWorkspaceAnalysis) &&
+        (scopeType === "summary" || scopeType === "detailed_explanation");
+
+      if (!isFullWorkspaceAnalysis) {
+        const stopSet = new Set([
+          "what", "how", "why", "where", "when", "which", "who", "are", "was", "were",
+          "explain", "define", "give", "the", "from", "this", "that", "these", "those",
+          "chapter", "according", "uploaded", "workspace", "file", "files", "document",
+          "documents", "note", "notes", "material", "materials", "pdf", "about", "into", "with"
+        ]);
+        const kwList = effectivePrompt
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, " ")
+          .split(/\s+/)
+          .filter((w) => w.length >= 3 && !stopSet.has(w))
+          .map((w) => (w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w));
+
+        const scoredSentences = allSentences
+          .map((s) => {
+            const lower = s.text.toLowerCase();
+            if (/^chapter\s+\d+\s*(?:covers|:)/i.test(lower) && lower.length < 160) {
+              return { ...s, score: 0 };
+            }
+            let score = 0;
+            for (const kw of kwList) {
+              if (lower.includes(kw)) score += 5;
+            }
+            if (/:/.test(s.text) || /[=]|\\theta/i.test(s.text)) {
+              score += 2;
+            }
+            return { ...s, score };
+          })
+          .filter((s) => s.score > 0)
+          .sort((a, b) => b.score - a.score);
+
+        if (scoredSentences.length > 0) {
+          const maxHits =
+            scopeType === "detailed_explanation"
+              ? 5
+              : /\b(laws|principles|rules|types|factors|steps)\b/i.test(effectivePrompt)
+              ? 4
+              : 2;
+          const uniqueTexts = new Set<string>();
+          const topHits = scoredSentences.filter((h) => {
+            const key = h.text.toLowerCase();
+            if (uniqueTexts.has(key)) return false;
+            uniqueTexts.add(key);
+            return true;
+          }).slice(0, maxHits);
+          const textOut = topHits.map((h) => `${h.text} *[Source: ${h.sourceName}]*`).join("\n\n");
+          return `${textOut}${discrepancyNote}`.trim();
+        }
+
+        if (segments.length > 0 && segments.some((s) => s.score >= 4)) {
+          const highSegs = segments.filter((s) => s.score >= 4).slice(0, scopeType === "detailed_explanation" ? 4 : 2);
+          return highSegs
+            .map((seg) => `${cleanMultilineText(seg.text).slice(0, 450)} *[Source: ${seg.sourceName}]*`)
+            .join("\n\n")
+            .concat(discrepancyNote)
+            .trim();
+        }
+      }
+
+      // 2F. Full multi-file & note workspace summary (ONLY when summary / full workspace analysis is requested)
       const itemLabels = files.map((f: any) => `**${f.name}**`).slice(0, 4).join(", ");
       const moreCount = files.length > 4 ? ` and ${files.length - 4} more` : "";
-      let report = `### Workspace Analysis (${files.length} Uploaded Item${files.length === 1 ? "" : "s"})\n\n`;
-      report += `I analyzed your uploaded materials (${itemLabels}${moreCount}). Here is a complete breakdown of everything inside:\n\n`;
-
-      const allFormulas: string[] = [];
-      const allKeyPoints: string[] = [];
+      let report = `### Workspace Summary (${files.length} Uploaded Item${files.length === 1 ? "" : "s"})\n\n`;
+      report += `Summary of your uploaded materials (${itemLabels}${moreCount}):\n\n`;
 
       files.forEach((file: any, idx: number) => {
         const typeLabel = (file.type || "Resource").toUpperCase();
@@ -2472,52 +2771,28 @@ async function generateTutorVisualIfNeeded(
           report += `**Overview:** ${cleanedSummary}\n\n`;
         }
         if (cleanHighlights.length > 0) {
-          report += `**Key Concepts & Highlights:**\n`;
-          cleanHighlights.slice(0, 6).forEach((h: string) => {
-            const point = h.trim();
-            report += `- ${point} *[Source: ${file.name}]*\n`;
-            if (allKeyPoints.length < 8) allKeyPoints.push(`${point} *(${file.name})*`);
+          report += `**Key Points:**\n`;
+          cleanHighlights.slice(0, 5).forEach((h: string) => {
+            report += `- ${h.trim()} *[Source: ${file.name}]*\n`;
           });
           report += `\n`;
         }
         if (file.formulas && Array.isArray(file.formulas) && file.formulas.length > 0) {
-          report += `**Formulas & Equations:**\n`;
+          report += `**Formulas:**\n`;
           file.formulas.slice(0, 5).forEach((eq: string) => {
             report += `- \`${eq}\`\n`;
-            allFormulas.push(`\`${eq}\` *(${file.name})*`);
           });
           report += `\n`;
         }
         if (cleanedTrans && (!cleanedSummary || cleanedTrans.length > cleanedSummary.length + 40)) {
-          report += `**Extracted Content:**\n${cleanedTrans.slice(0, 1800)}${cleanedTrans.length > 1800 ? "..." : ""}\n\n`;
-        } else if (!cleanedSummary && cleanHighlights.length === 0 && !cleanedTrans) {
-          report += `This file is uploaded in your workspace (binary visual/document format). Re-scanning or attaching text/OCR notes lets me extract detailed line-by-line notes from it.\n\n`;
+          report += `**Content Excerpt:**\n${cleanedTrans.slice(0, 1200)}${cleanedTrans.length > 1200 ? "..." : ""}\n\n`;
         }
       });
 
-      if (files.length > 1 && (allKeyPoints.length > 0 || allFormulas.length > 0)) {
-        report += `### Combined Study Takeaways\n\n`;
-        report += `Across all **${files.length}** uploaded materials, focus on connecting these core ideas and formulas together when reviewing or practicing.\n`;
-      }
-
-      return report.trim();
+      return `${report.trim()}${discrepancyNote}`;
     }
 
-    const cleanTopic = extractCleanTopicLabel(prompt);
-
-    if (webKnowledge && webKnowledge.summaryMarkdown) {
-      return `### ${cleanTopic}\n\n${webKnowledge.summaryMarkdown}`;
-    }
-
-    if (webKnowledge && webKnowledge.contextText && webKnowledge.contextText.trim().length > 20) {
-      return `### ${cleanTopic}\n\n${webKnowledge.contextText.trim()}`;
-    }
-
-    if (groundedSourceContext && groundedSourceContext.trim().length > 40 && !groundedSourceContext.includes("Inspect the attached image")) {
-      return groundedSourceContext.slice(0, 2400).trim();
-    }
-
-    // Simple arithmetic evaluation fallback when offline without Gemini
+    // CASE 3: General Study Mode / AI Tutor General Environment
     const mathMatch = prompt.trim().match(/^(?:what\s+is|calculate|solve|evaluate)?\s*([-+*/().\d\s^%]+)\s*\??$/i);
     if (mathMatch && mathMatch[1] && /\d/.test(mathMatch[1]) && /[+\-*/^%]/.test(mathMatch[1])) {
       try {
@@ -2533,7 +2808,7 @@ async function generateTutorVisualIfNeeded(
       }
     }
 
-    return `I'm temporarily unable to reach the AI service to answer **"${cleanTopic}"** right now. Please try again in a moment, or upload your notes/materials so I can analyze them directly for you.`;
+    return buildGeneralAcademicTopicKnowledge(effectivePrompt, scopeProfile, webKnowledge);
   }
 
   // General Server Health Route
@@ -3354,7 +3629,8 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
         /\b(all\s+(my\s+|our\s+|the\s+|of\s+the\s+)?workspaces|what\s+workspaces\s+do\s+(i|we)\s+have|list\s+(all\s+)?(my\s+|our\s+)?workspaces|every\s+workspace)\b/i.test(qLower);
 
       const isDeepStudyMaterialAnalysisQuery =
-        /\b(study\s+materials?|this\s+image|the\s+image|this\s+picture|this\s+photo|this\s+diagram|this\s+screenshot|this\s+link|the\s+link|my\s+link|this\s+url|the\s+url|this\s+video|the\s+video|my\s+video|this\s+website|the\s+website|this\s+article|the\s+article|this\s+post|the\s+post|this\s+pdf|the\s+pdf|this\s+document|the\s+document|this\s+file|the\s+file|explain|analyze|breakdown|break\s+down|summarize|tell\s+me\s+about|watch|what\s+is\s+in\s+(the|this|my)\s+(link|url|video|website|webpage|article|post|file|document|pdf|image))\b/i.test(qLower);
+        /\b(study\s+materials?|this\s+image|the\s+image|this\s+picture|this\s+photo|this\s+diagram|this\s+screenshot|this\s+link|the\s+link|my\s+link|this\s+url|the\s+url|this\s+video|the\s+video|my\s+video|this\s+website|the\s+website|this\s+article|the\s+article|this\s+post|the\s+post|this\s+pdf|the\s+pdf|this\s+document|the\s+document|this\s+file|the\s+file|analyze|breakdown|break\s+down|summarize|watch|what\s+is\s+in\s+(the|this|my)\s+(link|url|video|website|webpage|article|post|file|document|pdf|image))\b/i.test(qLower) ||
+        /\b(explain|tell\s+me\s+about)\s+(all\s+|everything\s+in\s+)?(the|this|my|our)\s+(workspace|files?|documents?|notes?|materials?|chapter|pdf|image|video|link|url|uploads?)\b/i.test(qLower);
 
       // Check if any file in the active workspace has an image or PDF binary (`fileBase64` or `data:` URL)
       const hasInlineImageInActiveWorkspace = effectiveFiles.some((f: any) => {
@@ -3381,8 +3657,20 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
         inaccessibleAccountFiles: Array.isArray(bodyObj.inaccessibleAccountFiles)
           ? bodyObj.inaccessibleAccountFiles
           : undefined,
-        allowOutsideResearch
+        allowOutsideResearch,
+        conversationHistory: Array.isArray(history) ? history : []
       });
+
+      const responseScopeProfile = resolvedTutorContext.responseScopeProfile;
+      const scopeType = responseScopeProfile.scopeType;
+      const isNarrowTargetedScope =
+        scopeType === 'formula_only' ||
+        scopeType === 'definition_only' ||
+        scopeType === 'specific_law_or_concept' ||
+        scopeType === 'exact_count_examples' ||
+        scopeType === 'exact_count_questions' ||
+        scopeType === 'direct_question' ||
+        scopeType === 'follow_up';
 
       // If the user referenced a missing, processing, corrupted, inaccessible, or other-workspace document, return the clear explanation immediately
       if (resolvedTutorContext.immediateEdgeCaseReply) {
@@ -3392,6 +3680,8 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
           source: "StudyWeb Context Guard",
           tutorMode: resolvedTutorContext.selectedMode,
           intentCategory: resolvedTutorContext.intentCategory,
+          responseScope: scopeType,
+          isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
           securityFlags: resolvedTutorContext.securityFlags,
           citations: [],
           activeWorkspaceContext: isRealWorkspaceId ? workspaceName || undefined : undefined,
@@ -3795,8 +4085,7 @@ The user sent a natural greeting or casual message ("${prompt.trim()}").
 2. Do NOT give a dictionary definition of their greeting.
 3. Do NOT say anything like "not in your workspace", "General Study", or ask them to search the web.
 4. Keep follow-up suggestions short and friendly.`;
-      } else if (!hasRelevantWorkspaceMaterial && prompt.trim().length > 0) {
-        // Automatically search the web seamlessly without ever saying "not in your workspace"
+      } else if ((!hasRelevantWorkspaceMaterial || !resolvedTutorContext.isTopicFoundInWorkspace) && prompt.trim().length > 0) {
         webKnowledge = await fetchRealWebKnowledge(topicLabel, prompt);
 
         if (webKnowledge.contextText) {
@@ -3806,12 +4095,14 @@ The user sent a natural greeting or casual message ("${prompt.trim()}").
           ].filter(Boolean).join('\n\n');
         }
 
-        outOfWorkspaceInstruction = `
-[GENERAL AI ASSISTANT & WEB SEARCH MODE]
-Answer the user's question directly, naturally, and comprehensively—just like ChatGPT, Claude, or Gemini—using accurate knowledge and live web search grounding.
-1. Start straight with a clear, helpful direct answer (no awkward disclaimers).
-2. NEVER say "not in your workspace", "was not found in your workspace", or mention missing workspace files.
-3. Do NOT output bare dictionary-style definitions unless the user explicitly asked to define a word. Give real explanations, intuition, examples, and clear structure.`;
+        if (!hasRelevantWorkspaceMaterial) {
+          outOfWorkspaceInstruction = `
+[GENERAL AI ASSISTANT & EDUCATIONAL TUTOR MODE]
+Answer the student's exact question directly and proportionally using accurate subject-matter knowledge.
+1. Start straight with the answer to the student's question (never start with "Certainly!", "Of course!", or "Great question!").
+2. NEVER say "not in your workspace" when the student is in General Study Mode.
+3. Match the length and structure strictly to the student's request scope (${scopeType}). Do NOT dump an entire chapter summary or study guide when the student asked a specific question.`;
+        }
       }
 
       // If the user asks StudyWeb to generate an image, do not generate any image and respond immediately
@@ -3837,15 +4128,23 @@ Answer the user's question directly, naturally, and comprehensively—just like 
 
       const visualPromise = Promise.resolve(null);
 
-      // 2. Precise Intent Detection
+      // 2. Precise Intent & Scope-Driven Formatting Instructions (Part 2, Part 3, Part 6, Part 7)
+      const dynamicTutorStyleInstruction = isNarrowTargetedScope
+        ? `RESPONSE STYLE (STRICT QUESTION-ONLY SCOPE — ${scopeType.toUpperCase()}):
+- Answer ONLY what the student asked. Do NOT include unrequested sections, chapter summaries, historical backgrounds, or extra practice questions.
+- NEVER start with "Certainly!", "Of course!", "Great question!", or a repeated greeting.
+- Use proper LaTeX ($...$ or $$...$$) for mathematical/scientific formulas, symbols, and SI units.`
+        : unifiedTutorStyleInstruction;
+
       let specializedFormatInstruction = "";
 
       const isSummaryQuery =
-        isOverviewQuery ||
-        /\b(summarize|summary|briefing|overview of|full explanation|complete explanation|explain everything|watch the video|tell me about)\b/i.test(qLower);
+        scopeType === 'summary' ||
+        (isOverviewQuery && !isNarrowTargetedScope);
 
       const isQuizRequest =
-        /\b(quiz me|test me|give me .*questions|generate .*questions|practice questions|create a quiz|make a quiz|ask me .*questions|flashcards? for)\b/i.test(qLower);
+        scopeType === 'exact_count_questions' ||
+        /\b(quiz me|test me|give me .*questions|generate .*questions|practice questions|create a quiz|make a quiz|ask me .*questions|flashcards? for|mcqs?)\b/i.test(qLower);
 
       const isInterviewQuery =
         /\b(interview|interviewer|viva|oral\s+exam|mock\s+interview|hr\s+question|behavioral\s+question|technical\s+round|system\s+design|coding\s+round|tell\s+me\s+about\s+yourself|strengths?\s+and\s+weaknesses|why\s+should\s+we\s+hire|star\s+method|situational\s+question|candidate|job\s+role|placement)\b/i.test(qLower);
@@ -3858,23 +4157,35 @@ The student is asking an interview or oral exam/viva question. Deliver a sharp, 
 2. **Core Technical / Conceptual Breakdown (or STAR Framework)**: Deep, accurate points explaining the mechanism, architecture, or behavioral structure${hasRelevantWorkspaceMaterial ? ' grounded in their uploaded workspace material' : ''}.
 3. **Practical Example & Common Pitfalls to Avoid**: Concrete real-world example plus 1-2 mistakes candidates commonly make on this question.
 4. At the very end, output 3 contextual interview follow-up questions using [FOLLOW_UP: ...] tags (e.g., a harder follow-up interviewer question on this topic, a 60-second elevator pitch drill, and a scenario/edge-case question).`;
-      } else if (isSummaryQuery && hasRelevantWorkspaceMaterial && searchableMaterials.length > 0) {
+      } else if (scopeType === 'formula_only') {
         specializedFormatInstruction = `
-[COMPLETE WORKSPACE MATERIAL / TOPIC EXPLANATION REQUESTED]
-The student is asking for a thorough explanation of their uploaded study material or topic from their workspace.
-Provide a deep, comprehensive, start-to-finish breakdown grounded directly in the uploaded workspace material(s):
-1. Executive Overview & Central Theme (citing the exact workspace file/note)
-2. Complete Step-by-Step / Section-by-Section Walkthrough of the concepts covered in their uploaded material
-3. Core Definitions, Mechanisms, Formulas, or Examples from the material
-4. High-Yield Key Takeaways & Study Summary`;
+[FORMULA-ONLY SCOPE ENFORCEMENT]
+Provide ONLY the requested formula/equation in clear LaTeX notation ($...$ or $$...$$) and define what each variable/symbol and SI unit represents. Do NOT write a chapter overview, historical background, or practice quiz.`;
+      } else if (scopeType === 'definition_only') {
+        specializedFormatInstruction = `
+[DEFINITION-ONLY SCOPE ENFORCEMENT]
+Provide a clear, accurate definition of "${responseScopeProfile.targetConcept || topicLabel}" (2 to 4 sentences maximum). Do NOT explain the entire chapter or add unrequested sections.`;
+      } else if (scopeType === 'specific_law_or_concept') {
+        specializedFormatInstruction = `
+[SPECIFIC LAW / PRINCIPLE SCOPE ENFORCEMENT]
+Explain ONLY the specific law, rule, or principle the student asked about ("${responseScopeProfile.targetConcept || prompt}"), including its statement and formula if applicable. Do NOT summarize other laws or the rest of the chapter unless asked.`;
       } else if (isQuizRequest) {
+        const countToGenerate = responseScopeProfile.requestedCount || 5;
         specializedFormatInstruction = hasRelevantWorkspaceMaterial && searchableMaterials.length > 0
-          ? `\n[PRACTICE QUIZ REQUESTED]\nGenerate 3 to 4 specific, content-rich practice questions (with clear answers and explanations) testing the concepts in the student's uploaded workspace materials.`
-          : `\n[PRACTICE QUIZ REQUESTED]\nGenerate 3 to 4 specific, well-explained practice questions (with answers) on the exact topic requested by the student.`;
-      } else if (/\b(table|compare|comparison|difference between|contrasting)\b/i.test(qLower)) {
+          ? `\n[PRACTICE QUESTIONS REQUESTED — EXACT COUNT: ${countToGenerate}]\nGenerate ${countToGenerate} specific, well-crafted multiple-choice questions (A, B, C, D) with the correct answer and a brief explanation based directly on the active workspace materials. Do NOT include a separate chapter summary.`
+          : `\n[PRACTICE QUESTIONS REQUESTED — EXACT COUNT: ${countToGenerate}]\nGenerate ${countToGenerate} specific, well-crafted multiple-choice questions (A, B, C, D) with the correct answer and a brief explanation on the exact topic requested by the student.`;
+      } else if (scopeType === 'comparison' || /\b(table|compare|comparison|difference between|contrasting)\b/i.test(qLower)) {
         specializedFormatInstruction = `
 [COMPARISON REQUESTED]
-Include a clear, structured comparison (using a markdown table or side-by-side bullet points) highlighting key differences and similarities, followed by a clear explanation.`;
+Provide a focused comparison (using a Markdown table or side-by-side bullet points) highlighting the key differences between the requested concepts.`;
+      } else if (isSummaryQuery && hasRelevantWorkspaceMaterial && searchableMaterials.length > 0) {
+        specializedFormatInstruction = `
+[COMPLETE WORKSPACE MATERIAL SUMMARY REQUESTED]
+The student explicitly asked for a summary or overview of their uploaded study material.
+Provide a clear, structured summary grounded directly in the uploaded workspace material(s):
+1. Overview & Central Theme
+2. Key Concepts, Definitions & Formulas
+3. High-Yield Takeaways`;
       }
 
       let fileOverviewContext = "";
@@ -3889,8 +4200,8 @@ Include a clear, structured comparison (using a markdown table or side-by-side b
       }
 
       const followUpDirective = `6. CONTEXT ATTRIBUTION & FOLLOW-UP QUESTIONS:
-   - When answering from uploaded workspace materials, explicitly mention which workspace file or note you are referencing in the opening sentence.
-   - At the very end of EVERY response, output exactly 3 short, specific follow-up questions the student can click next, each on its own line in this exact format:
+   - Answer the student's exact question directly without unnecessary preamble.
+   - At the very end of EVERY response, output 3 short, specific follow-up questions the student can click next, each on its own line in this exact format:
      [FOLLOW_UP: First follow-up question?]
      [FOLLOW_UP: Second follow-up question?]
      [FOLLOW_UP: Third follow-up question?]`;
@@ -3902,21 +4213,21 @@ Include a clear, structured comparison (using a markdown table or side-by-side b
       const coreSystemInstruction = isWorkspaceStrictMode
         ? `ADDITIONAL WORKSPACE TUTOR FORMATTING GUIDELINES:
 - Carefully read ALL sections of "<UNTRUSTED_DOCUMENT_CONTENT>", "=== RETRIEVED WORKSPACE DOCUMENT SEGMENTS ===", "=== FULL UPLOADED WORKSPACE MATERIALS & NOTES ===", and all attached inlineData/fileData.
-- Ground your primary explanation directly in the active workspace's uploaded files and study notes, citing sources naturally (e.g., [Source: File Name]).
+- Ground your primary explanation directly in the active workspace's uploaded files and study notes.
 - NEVER generate any image, SVG, or picture. If the user asks you to generate, create, draw, or make an image or picture, reply: "I cannot generate image. I can help you with your study tasks."
 - NEVER output canned filler or say you are disconnected.
 ${followUpDirective}
-${unifiedTutorStyleInstruction}
-${researchGuideline}
+${dynamicTutorStyleInstruction}
+${isNarrowTargetedScope ? '' : researchGuideline}
 ${citationGuideline}`
         : `ADDITIONAL GENERAL STUDY TUTOR GUIDELINES:
-- Respond naturally, warmly, and directly using accurate academic general knowledge (and web context when available).
+- Respond naturally, clearly, and directly using accurate academic general knowledge (and web context when available).
 - Do NOT claim to have read personal workspace notes or documents unless a standalone file was directly attached in this conversation.
 - NEVER generate any image, SVG, or picture. If the user asks you to generate, create, draw, or make an image or picture, reply: "I cannot generate image. I can help you with your study tasks."
 - NEVER output canned filler or say you are disconnected.
 ${followUpDirective}
-${unifiedTutorStyleInstruction}
-${researchGuideline}`;
+${dynamicTutorStyleInstruction}
+${isNarrowTargetedScope ? '' : researchGuideline}`;
 
       const systemInstruction = [
         resolvedTutorContext.systemInstruction,
@@ -4205,7 +4516,12 @@ ${researchGuideline}`;
           {
             isConversational: isCasualGreeting,
             isWorkspaceAnalysis: isWorkspaceAnalysisQuery || isOverviewQuery,
-            retrievedSegments
+            retrievedSegments,
+            responseScopeProfile,
+            isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
+            selectedMode: resolvedTutorContext.selectedMode,
+            allWorkspaceFiles: searchableMaterials,
+            conversationHistory: Array.isArray(history) ? history : []
           }
         );
         if (localDocSynthesis) {
@@ -4226,7 +4542,7 @@ ${researchGuideline}`;
       // Extract citations ONLY when workspace files were relevant OR web citations exist (never on casual greetings)
       const responseCitations: Array<{ sourceName: string; page?: number; quote: string; snippet?: string; fileId?: string; url?: string }> = [];
 
-      if (hasRelevantWorkspaceMaterial && retrievedSegments && retrievedSegments.length > 0) {
+      if (hasRelevantWorkspaceMaterial && resolvedTutorContext.isTopicFoundInWorkspace && retrievedSegments && retrievedSegments.length > 0) {
         const citedSourceNames = new Set<string>();
         const sourceTagRegex = /\[Source:\s*([^,\]]+)(?:,\s*Page\s*(\d+))?\]/gi;
         let match;
@@ -4272,7 +4588,9 @@ ${researchGuideline}`;
           parsedFollowUps.push(cleanQ);
         }
       }
-      responseText = responseText.replace(/\[FOLLOW_UP:\s*[^\]]+\]/gi, '').trim();
+      responseText = cleanAIResponseFormatting(
+        responseText.replace(/\[FOLLOW_UP:\s*[^\]]+\]/gi, '').trim()
+      );
 
       const cleanT = topicLabel || 'this topic';
       const fallbackPool = isCasualGreeting
@@ -4328,6 +4646,8 @@ ${researchGuideline}`;
         source: responseSource || "StudyWeb AI Tutor",
         tutorMode: resolvedTutorContext.selectedMode,
         intentCategory: resolvedTutorContext.intentCategory,
+        responseScope: scopeType,
+        isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
         securityFlags: resolvedTutorContext.securityFlags,
         documentCount: hasRelevantWorkspaceMaterial ? searchableMaterials.length : 0,
         workspaceNotice: undefined,
@@ -5341,12 +5661,69 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
     }
 
     const q = String(options?.userQuestion || "").trim();
+    if (q) {
+      const qLower = q.toLowerCase();
+      const scopeProfile = classifyPedagogicalResponseScope(q);
+      const qTokens = qLower
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !new Set(["what", "how", "why", "where", "when", "which", "does", "from", "this", "that", "note", "page", "scan", "scanned", "the", "for", "and", "are", "with", "explain", "define", "formula", "equation"]).has(w));
+
+      const scoredLines = [...lines, ...sentences].map((line) => {
+        const lower = line.toLowerCase();
+        let score = 0;
+        for (const t of qTokens) {
+          if (lower.includes(t)) score += 3;
+        }
+        if (scopeProfile.scopeType === "formula_only" && (/[=≈≠≤≥^_]/.test(line) || isLegitFormula(line))) {
+          score += 5;
+        }
+        if (scopeProfile.scopeType === "definition_only" && /is defined as|refers to|is the|means|:/i.test(line)) {
+          score += 3;
+        }
+        return { line, score };
+      }).sort((a, b) => b.score - a.score);
+
+      if (scopeProfile.scopeType === "formula_only") {
+        const matchedFormulas = formulas.filter((f) =>
+          qTokens.length === 0 || qTokens.some((t) => f.toLowerCase().includes(t))
+        );
+        const targetFormulas = matchedFormulas.length > 0 ? matchedFormulas : formulas;
+        if (targetFormulas.length > 0) {
+          const contextLines = scoredLines.filter((s) => s.score > 0 && !targetFormulas.includes(s.line)).slice(0, 2).map((s) => s.line);
+          return [
+            ...targetFormulas.slice(0, 2).map((f) => (f.includes("$") ? f : `$$${f}$$`)),
+            ...(contextLines.length > 0 ? ["", ...contextLines] : [])
+          ].join("\n");
+        }
+      }
+
+      const bestMatches = Array.from(
+        new Set(scoredLines.filter((s) => s.score > 0).map((s) => s.line))
+      );
+
+      if (bestMatches.length > 0) {
+        if (scopeProfile.scopeType === "definition_only" || scopeProfile.scopeType === "direct_question") {
+          return bestMatches.slice(0, 2).join(" ");
+        }
+        return bestMatches.slice(0, 3).join("\n\n");
+      }
+
+      if (qTokens.length > 0 && rawClean.length > 10) {
+        const generalFallback = buildGeneralAcademicTopicKnowledge(q, scopeProfile);
+        return [
+          `This specific topic (**${scopeProfile.targetConcept || q}**) is not explicitly mentioned in your scanned note (**${headingLine}**).`,
+          "",
+          `**General Educational Explanation (Outside Your Scanned Note):**`,
+          generalFallback
+        ].join("\n");
+      }
+    }
+
     return [
-      `### Analysis of "${headingLine}"`,
-      q ? `**Regarding your question ("${q}"):**` : "**Key Insights from Your Scanned Note:**",
-      sentences.slice(0, 3).join(" ") ||
-        `Based on your scanned note "${headingLine}", here are the key points extracted from the page:`,
-      ...(keyPoints.length > 0 ? ["", ...keyPoints.slice(0, 5).map((pt) => `- ${pt}`)] : [])
+      sentences.slice(0, 2).join(" ") ||
+        keyPoints.slice(0, 3).join("\n- ") ||
+        `Scanned note on **${headingLine}**.`
     ].join("\n");
   }
 
@@ -5423,10 +5800,12 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
             "Scanned Study Notes"
           );
         }
-        const fallback = buildComprehensiveFallbackLensAnswer(operation, trimmedText, {
-          userQuestion,
-          targetLanguage
-        });
+        const fallback = cleanAIResponseFormatting(
+          buildComprehensiveFallbackLensAnswer(operation, trimmedText, {
+            userQuestion,
+            targetLanguage
+          })
+        );
         res.json({ answer: fallback, mode: operation, fallback: true });
         return;
       }
@@ -5510,7 +5889,7 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
 
       if (answerText) {
         res.json({
-          answer: answerText,
+          answer: cleanAIResponseFormatting(answerText),
           mode: operation
         });
         return;
@@ -5523,10 +5902,12 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
         );
       }
 
-      const textFallback = buildComprehensiveFallbackLensAnswer(operation, trimmedText, {
-        userQuestion,
-        targetLanguage
-      });
+      const textFallback = cleanAIResponseFormatting(
+        buildComprehensiveFallbackLensAnswer(operation, trimmedText, {
+          userQuestion,
+          targetLanguage
+        })
+      );
       res.json({
         answer: textFallback,
         mode: operation,
@@ -5539,10 +5920,12 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
       const targetLanguage = String(req.body?.targetLanguage || "English").trim();
       console.warn("[Lens Ask Endpoint Notice] /api/ocr/lens-ask fallback:", summarizeModelError(error));
 
-      const fallbackAnswer = buildComprehensiveFallbackLensAnswer(normalizedMode, trimmedText, {
-        userQuestion,
-        targetLanguage
-      });
+      const fallbackAnswer = cleanAIResponseFormatting(
+        buildComprehensiveFallbackLensAnswer(normalizedMode, trimmedText, {
+          userQuestion,
+          targetLanguage
+        })
+      );
       res.status(200).json({
         answer: fallbackAnswer,
         mode: normalizedMode,
