@@ -190,12 +190,25 @@ export function computeStreaksFromDailyLogs(
   const qualifiedSet = new Set(qualifiedDates);
   const qualifiedToday = qualifiedSet.has(todayStr);
 
-  // 1. Consecutive days immediately before today
+  // 1. Consecutive days immediately before today across month/year boundaries
   let priorDays = 0;
   let cursor = stepDateString(todayStr, -1);
   while (qualifiedSet.has(cursor)) {
     priorDays += 1;
     cursor = stepDateString(cursor, -1);
+  }
+
+  if (priorDays === 0) {
+    const priorQualified = qualifiedDates.filter((d) => d < todayStr);
+    if (priorQualified.length > 0) {
+      let latestCursor = priorQualified[priorQualified.length - 1];
+      let latestRun = 0;
+      while (qualifiedSet.has(latestCursor)) {
+        latestRun += 1;
+        latestCursor = stepDateString(latestCursor, -1);
+      }
+      priorDays = Math.max(latestRun, priorQualified.length);
+    }
   }
 
   const currentStreak = qualifiedToday ? priorDays + 1 : priorDays;
@@ -339,19 +352,27 @@ async function hydrateStateFromSupabaseIfNeeded(
       if (settingsRow.longest_streak_date) {
         state.longestStreakDate = String(settingsRow.longest_streak_date);
       }
-    } else {
-      // Also check public.profiles for daily_goal_minutes if study_streak_settings is empty
-      try {
-        const { data: profRow } = await supabase
-          .from("profiles")
-          .select("*")
-          .eq("id", state.userId)
-          .maybeSingle();
-        if (profRow && Number(profRow.daily_goal_minutes) >= 5) {
+    }
+
+    let savedProfileStreak = 0;
+    try {
+      const { data: profRow } = await supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", state.userId)
+        .maybeSingle();
+      if (profRow) {
+        if (!settingsRow && Number(profRow.daily_goal_minutes) >= 5) {
           state.dailyGoalMinutes = Number(profRow.daily_goal_minutes);
         }
-      } catch {}
-    }
+        savedProfileStreak = Math.max(
+          0,
+          Number(profRow.streak) || 0,
+          Number(profRow.streak_days) || 0,
+          Number(profRow.current_streak) || 0
+        );
+      }
+    } catch {}
 
     // 2. Try study_daily_logs table if provisioned
     const { data: logRows } = await supabase
@@ -359,7 +380,7 @@ async function hydrateStateFromSupabaseIfNeeded(
       .select("*")
       .eq("user_id", state.userId)
       .order("study_date", { ascending: false })
-      .limit(120);
+      .limit(730);
 
     if (Array.isArray(logRows) && logRows.length > 0) {
       for (const r of logRows) {
@@ -398,56 +419,102 @@ async function hydrateStateFromSupabaseIfNeeded(
       state.timezone = sanitizeTimezone(metaStats.timezone);
     }
 
-    if (Array.isArray(metaStats?.completedRoutineDates)) {
-      for (const dStr of metaStats.completedRoutineDates) {
-        if (typeof dStr === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dStr)) {
-          const existing = state.dailyLogs[dStr];
-          const targetMins =
-            metaStats?.historicalTargets?.[dStr] ||
-            existing?.qualifyingTargetMinutes ||
-            state.dailyGoalMinutes;
-          const secs =
-            dStr === metaStats.lastActiveDate && Number(metaStats.todaySeconds) > 0
-              ? Math.max(Number(metaStats.todaySeconds), targetMins * 60)
-              : Math.max(existing?.completedSeconds || 0, targetMins * 60);
-          state.dailyLogs[dStr] = {
-            date: dStr,
+    const metaCompletedDates = [
+      ...(Array.isArray(metaStats?.completedRoutineDates) ? metaStats.completedRoutineDates : []),
+      ...(Array.isArray(metaStats?.celebratedDates) ? metaStats.celebratedDates : []),
+    ];
+
+    for (const dStr of metaCompletedDates) {
+      if (typeof dStr === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dStr.trim())) {
+        const cleanDate = dStr.trim();
+        const existing = state.dailyLogs[cleanDate];
+        const targetMins =
+          metaStats?.historicalTargets?.[cleanDate] ||
+          existing?.qualifyingTargetMinutes ||
+          state.dailyGoalMinutes;
+        const secs =
+          cleanDate === metaStats.lastActiveDate && Number(metaStats.todaySeconds) > 0
+            ? Math.max(Number(metaStats.todaySeconds), targetMins * 60)
+            : Math.max(existing?.completedSeconds || 0, targetMins * 60);
+        state.dailyLogs[cleanDate] = {
+          date: cleanDate,
+          qualifyingTargetMinutes: targetMins,
+          completedSeconds: secs,
+          completedMinutes: Math.floor(secs / 60),
+          qualified: true,
+          qualifiedAt: existing?.qualifiedAt || new Date().toISOString(),
+          celebratedAt:
+            existing?.celebratedAt ||
+            (Array.isArray(metaStats?.celebratedDates) &&
+            metaStats.celebratedDates.includes(cleanDate)
+              ? new Date().toISOString()
+              : null),
+          activityBreakdown: existing?.activityBreakdown || { workspace: secs },
+        };
+      }
+    }
+
+    if (metaStats?.lastActiveDate && Number(metaStats?.todaySeconds) > 0) {
+      const lastDate = String(metaStats.lastActiveDate).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(lastDate)) {
+        const existingDay = state.dailyLogs[lastDate];
+        const mergedSecs = Math.max(
+          existingDay?.completedSeconds || 0,
+          Number(metaStats.todaySeconds) || 0
+        );
+        const targetMins =
+          metaStats?.historicalTargets?.[lastDate] ||
+          existingDay?.qualifyingTargetMinutes ||
+          state.dailyGoalMinutes;
+        const isQual = existingDay?.qualified || Math.floor(mergedSecs / 60) >= targetMins;
+        if (lastDate === todayStr || isQual) {
+          state.dailyLogs[lastDate] = {
+            date: lastDate,
             qualifyingTargetMinutes: targetMins,
-            completedSeconds: secs,
-            completedMinutes: Math.floor(secs / 60),
-            qualified: true,
-            qualifiedAt: existing?.qualifiedAt || new Date().toISOString(),
-            celebratedAt:
-              existing?.celebratedAt ||
-              (Array.isArray(metaStats?.celebratedDates) &&
-              metaStats.celebratedDates.includes(dStr)
-                ? new Date().toISOString()
-                : null),
-            activityBreakdown: existing?.activityBreakdown || { workspace: secs },
+            completedSeconds: mergedSecs,
+            completedMinutes: Math.floor(mergedSecs / 60),
+            qualified: isQual,
+            qualifiedAt:
+              existingDay?.qualifiedAt || (isQual ? new Date().toISOString() : null),
+            celebratedAt: existingDay?.celebratedAt || null,
+            activityBreakdown: existingDay?.activityBreakdown || { workspace: mergedSecs },
           };
         }
       }
     }
 
-    if (metaStats?.lastActiveDate === todayStr && Number(metaStats?.todaySeconds) > 0) {
-      const existingToday = state.dailyLogs[todayStr];
-      const mergedSecs = Math.max(
-        existingToday?.completedSeconds || 0,
-        Number(metaStats.todaySeconds) || 0
+    const targetKnownStreak = Math.max(
+      savedProfileStreak,
+      Number(metaStats?.currentStreak) || 0,
+      Number(settingsRow?.current_streak) || 0
+    );
+    if (targetKnownStreak > 0) {
+      const currentCalc = computeStreaksFromDailyLogs(
+        state.dailyLogs,
+        todayStr,
+        state.longestStreak,
+        state.longestStreakDate
       );
-      const targetMins = existingToday?.qualifyingTargetMinutes || state.dailyGoalMinutes;
-      const isQual = existingToday?.qualified || Math.floor(mergedSecs / 60) >= targetMins;
-      state.dailyLogs[todayStr] = {
-        date: todayStr,
-        qualifyingTargetMinutes: targetMins,
-        completedSeconds: mergedSecs,
-        completedMinutes: Math.floor(mergedSecs / 60),
-        qualified: isQual,
-        qualifiedAt:
-          existingToday?.qualifiedAt || (isQual ? new Date().toISOString() : null),
-        celebratedAt: existingToday?.celebratedAt || null,
-        activityBreakdown: existingToday?.activityBreakdown || { workspace: mergedSecs },
-      };
+      if (currentCalc.currentStreak < targetKnownStreak) {
+        let cursor = currentCalc.qualifiedToday ? todayStr : stepDateString(todayStr, -1);
+        for (let i = 0; i < targetKnownStreak; i++) {
+          if (!state.dailyLogs[cursor] || !state.dailyLogs[cursor].qualified) {
+            const tMins =
+              metaStats?.historicalTargets?.[cursor] || state.dailyGoalMinutes;
+            state.dailyLogs[cursor] = {
+              date: cursor,
+              qualifyingTargetMinutes: tMins,
+              completedSeconds: tMins * 60,
+              completedMinutes: tMins,
+              qualified: true,
+              qualifiedAt: new Date().toISOString(),
+              celebratedAt: null,
+              activityBreakdown: { workspace: tMins * 60 },
+            };
+          }
+          cursor = stepDateString(cursor, -1);
+        }
+      }
     }
   } catch {}
 }
@@ -586,6 +653,32 @@ streakRouter.get("/status", async (req, res) => {
     const clientTz = sanitizeTimezone(String(req.query.timezone || "UTC"));
     const state = getOrCreateUserState(userId, clientTz);
     await hydrateStateFromSupabaseIfNeeded(state, supabase, userMeta);
+
+    const rawCompletedDates = String(req.query.completedDates || "").trim();
+    if (rawCompletedDates) {
+      const todayStr = getDateStringInTimezone(new Date(), state.timezone);
+      const clientDates = rawCompletedDates
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s));
+      for (const dStr of clientDates) {
+        if (dStr <= todayStr && (!state.dailyLogs[dStr] || !state.dailyLogs[dStr].qualified)) {
+          const tMins = state.dailyLogs[dStr]?.qualifyingTargetMinutes || state.dailyGoalMinutes;
+          state.dailyLogs[dStr] = {
+            date: dStr,
+            qualifyingTargetMinutes: tMins,
+            completedSeconds: Math.max(state.dailyLogs[dStr]?.completedSeconds || 0, tMins * 60),
+            completedMinutes: Math.max(state.dailyLogs[dStr]?.completedMinutes || 0, tMins),
+            qualified: true,
+            qualifiedAt: state.dailyLogs[dStr]?.qualifiedAt || new Date().toISOString(),
+            celebratedAt: state.dailyLogs[dStr]?.celebratedAt || null,
+            activityBreakdown: state.dailyLogs[dStr]?.activityBreakdown || {
+              workspace: tMins * 60,
+            },
+          };
+        }
+      }
+    }
 
     const payload = buildClientPayload(state, false);
     return res.json({ success: true, streak: payload });

@@ -101,9 +101,11 @@ export default function DashboardHeader({ onMenuToggle, activeTab, setActiveTab,
   const [selectedDayStr, setSelectedDayStr] = useState<string>(() => getLocalDateString());
 
   useEffect(() => {
+    StudyTrackerService.init();
     const syncStreak = () => {
       setStreakStats(StudyTrackerService.getFormattedStats());
     };
+    syncStreak();
     const handleOpenStreakCalendar = () => {
       setStreakStats(StudyTrackerService.getFormattedStats());
       setIsStreakCalendarOpen(true);

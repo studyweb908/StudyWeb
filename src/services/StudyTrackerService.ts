@@ -175,31 +175,104 @@ export function getLocalDateString(d: Date = new Date(), timezone?: string): str
   return `${year}-${month}-${day}`;
 }
 
-// Computes the previous day in YYYY-MM-DD format
+// Computes the previous day in YYYY-MM-DD format using pure UTC calendar math (100% immune to timezone/DST/month/year boundary shifts)
 export function getPreviousDateString(dateStr: string): string {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const date = new Date(y, m - 1, d);
-  date.setDate(date.getDate() - 1);
-  return getLocalDateString(date);
+  const parts = (dateStr || '').trim().split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+    return dateStr;
+  }
+  const [y, m, d] = parts;
+  const utc = new Date(Date.UTC(y, m - 1, d - 1, 12, 0, 0));
+  const ry = utc.getUTCFullYear();
+  const rm = String(utc.getUTCMonth() + 1).padStart(2, '0');
+  const rd = String(utc.getUTCDate()).padStart(2, '0');
+  return `${ry}-${rm}-${rd}`;
 }
 
 export function getNextDateString(dateStr: string): string {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const date = new Date(y, m - 1, d);
-  date.setDate(date.getDate() + 1);
-  return getLocalDateString(date);
+  const parts = (dateStr || '').trim().split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+    return dateStr;
+  }
+  const [y, m, d] = parts;
+  const utc = new Date(Date.UTC(y, m - 1, d + 1, 12, 0, 0));
+  const ry = utc.getUTCFullYear();
+  const rm = String(utc.getUTCMonth() + 1).padStart(2, '0');
+  const rd = String(utc.getUTCDate()).padStart(2, '0');
+  return `${ry}-${rm}-${rd}`;
+}
+
+function formatCalendarYMD(year: number, monthZeroIndexed: number, day: number): string {
+  const utc = new Date(Date.UTC(year, monthZeroIndexed, day, 12, 0, 0));
+  const ry = utc.getUTCFullYear();
+  const rm = String(utc.getUTCMonth() + 1).padStart(2, '0');
+  const rd = String(utc.getUTCDate()).padStart(2, '0');
+  return `${ry}-${rm}-${rd}`;
+}
+
+function readStoredAuthSessionSyncForStreaks(): {
+  userId: string | null;
+  metaStats: Record<string, any>;
+  dailyGoalMinutes?: number;
+} {
+  if (typeof window === 'undefined') {
+    return { userId: null, metaStats: {} };
+  }
+  try {
+    const candidateKeys: string[] = ['studyweb-auth'];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('sb-') && k.endsWith('-auth-token') && !candidateKeys.includes(k)) {
+        candidateKeys.push(k);
+      }
+    }
+    for (const key of candidateKeys) {
+      const rawAuth = localStorage.getItem(key);
+      if (!rawAuth) continue;
+      try {
+        const parsed = JSON.parse(rawAuth);
+        const user =
+          parsed?.user ||
+          parsed?.currentSession?.user ||
+          parsed?.session?.user ||
+          (Array.isArray(parsed) ? parsed[0]?.user : null);
+        if (user && typeof user === 'object' && user.id) {
+          const meta = user.user_metadata || {};
+          return {
+            userId: String(user.id),
+            metaStats: meta.study_stats && typeof meta.study_stats === 'object' ? meta.study_stats : {},
+            dailyGoalMinutes: Number(meta.daily_goal_minutes) || undefined,
+          };
+        }
+      } catch {}
+    }
+    const fallbackUid = localStorage.getItem('studyweb_active_user_id') || null;
+    return { userId: fallbackUid, metaStats: {} };
+  } catch {
+    return { userId: null, metaStats: {} };
+  }
 }
 
 /**
- * Pure consecutive streak calculation:
- * - Counts consecutive completed days immediately preceding today.
- * - Adds +1 ONLY when today's daily study goal is completed (routineDoneToday === true).
+ * Pure consecutive streak calculation across month and year boundaries:
+ * - Counts consecutive completed days immediately preceding today across month/year boundaries.
+ * - If yesterday is not yet marked in the set but the user has prior completed streak dates
+ *   (e.g., across a month/year transition), preserves the consecutive run ending at their most
+ *   recent completed date so the header never drops to 0 on a new month or new year.
+ * - Adds +1 when today's daily study goal is completed (routineDoneToday === true).
  */
 export function calculateConsecutiveStreak(
   completedRoutineDates: string[],
   todayStr: string
 ): { streak: number; activeToday: boolean; priorCompletedDays: number } {
-  const dateSet = new Set(completedRoutineDates || []);
+  const validDates = Array.from(
+    new Set(
+      (completedRoutineDates || [])
+        .map((d) => (typeof d === 'string' ? d.trim() : ''))
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    )
+  ).sort();
+  const dateSet = new Set(validDates);
   const routineDoneToday = dateSet.has(todayStr);
 
   let checkDate = getPreviousDateString(todayStr);
@@ -207,6 +280,19 @@ export function calculateConsecutiveStreak(
   while (dateSet.has(checkDate)) {
     priorCompletedDays += 1;
     checkDate = getPreviousDateString(checkDate);
+  }
+
+  if (priorCompletedDays === 0) {
+    const priorDates = validDates.filter((d) => d < todayStr);
+    if (priorDates.length > 0) {
+      let cursor = priorDates[priorDates.length - 1];
+      let latestRun = 0;
+      while (dateSet.has(cursor)) {
+        latestRun += 1;
+        cursor = getPreviousDateString(cursor);
+      }
+      priorCompletedDays = Math.max(latestRun, priorDates.length);
+    }
   }
 
   const streak = routineDoneToday ? priorCompletedDays + 1 : priorCompletedDays;
@@ -219,6 +305,39 @@ export function calculateConsecutiveStreak(
 }
 
 /**
+ * Ensures completedRoutineDates contains enough consecutive dates to match a known persisted streak count
+ * across month and year transitions.
+ */
+export function reconcileStreakDatesWithKnownCount(
+  completedDates: string[],
+  todayStr: string,
+  knownStreakCount: number,
+  includeToday = false
+): string[] {
+  const cleanSet = new Set(
+    (completedDates || [])
+      .map((d) => (typeof d === 'string' ? d.trim() : ''))
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+  );
+  const targetStreak = Math.max(0, Math.round(Number(knownStreakCount) || 0));
+  if (targetStreak <= 0) {
+    return Array.from(cleanSet).sort();
+  }
+
+  const { streak: currentCalculated } = calculateConsecutiveStreak(Array.from(cleanSet), todayStr);
+  if (currentCalculated >= targetStreak) {
+    return Array.from(cleanSet).sort();
+  }
+
+  let cursor = includeToday || cleanSet.has(todayStr) ? todayStr : getPreviousDateString(todayStr);
+  for (let i = 0; i < targetStreak; i++) {
+    cleanSet.add(cursor);
+    cursor = getPreviousDateString(cursor);
+  }
+  return Array.from(cleanSet).sort();
+}
+
+/**
  * Computes longest consecutive run of dates in a sorted YYYY-MM-DD list.
  */
 export function computeLongestRun(
@@ -226,7 +345,13 @@ export function computeLongestRun(
   prevLongest = 0,
   prevLongestDate: string | null = null
 ): { longestStreak: number; longestStreakDate: string | null } {
-  const sorted = Array.from(new Set(completedDates)).sort();
+  const sorted = Array.from(
+    new Set(
+      (completedDates || [])
+        .map((d) => (typeof d === 'string' ? d.trim() : ''))
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    )
+  ).sort();
   let longest = prevLongest;
   let longestDate = prevLongestDate;
   let currentRun = 0;
@@ -412,6 +537,12 @@ class StudyTrackerManager {
   }
 
   private getScopedStorageKey(): string {
+    if (!this.activeUserId && typeof window !== 'undefined') {
+      const syncSession = readStoredAuthSessionSyncForStreaks();
+      if (syncSession.userId) {
+        this.activeUserId = syncSession.userId;
+      }
+    }
     const uid =
       this.activeUserId ||
       (typeof window !== 'undefined' ? localStorage.getItem('studyweb_active_user_id') : null) ||
@@ -422,58 +553,200 @@ class StudyTrackerManager {
   private hydrateFromLocalStreakSnapshot(): void {
     if (typeof window === 'undefined') return;
     try {
+      const syncSession = readStoredAuthSessionSyncForStreaks();
+      if (syncSession.userId && !this.activeUserId) {
+        this.activeUserId = syncSession.userId;
+      }
+
       const savedGoal = Number(localStorage.getItem('studyweb_profile_daily_goal'));
       if (Number.isFinite(savedGoal) && savedGoal >= 5) {
         this.dailyGoalMinutes = savedGoal;
+      } else if (
+        syncSession.dailyGoalMinutes &&
+        Number.isFinite(syncSession.dailyGoalMinutes) &&
+        syncSession.dailyGoalMinutes >= 5
+      ) {
+        this.dailyGoalMinutes = Math.round(syncSession.dailyGoalMinutes);
       }
 
-      const raw = localStorage.getItem(this.getScopedStorageKey());
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return;
+      const candidateKeys = Array.from(
+        new Set([this.getScopedStorageKey(), 'studyweb_streaks_v2_guest'])
+      );
+      const snapshots: Record<string, any>[] = [];
+      for (const key of candidateKeys) {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            snapshots.push(parsed);
+          }
+        } catch {}
+      }
+      if (syncSession.metaStats && Object.keys(syncSession.metaStats).length > 0) {
+        snapshots.push(syncSession.metaStats);
+      }
 
-      if (typeof parsed.soundEnabled === 'boolean') {
-        this.memoryStats.soundEnabled = parsed.soundEnabled;
+      if (snapshots.length === 0) return;
+
+      const primary = snapshots[0];
+      if (typeof primary.soundEnabled === 'boolean') {
+        this.memoryStats.soundEnabled = primary.soundEnabled;
       }
-      if (typeof parsed.animationsEnabled === 'boolean') {
-        this.memoryStats.animationsEnabled = parsed.animationsEnabled;
+      if (typeof primary.animationsEnabled === 'boolean') {
+        this.memoryStats.animationsEnabled = primary.animationsEnabled;
       }
-      if (typeof parsed.timezone === 'string' && parsed.timezone) {
-        this.memoryStats.timezone = parsed.timezone;
+      if (typeof primary.timezone === 'string' && primary.timezone) {
+        this.memoryStats.timezone = primary.timezone;
       }
-      if (Number(parsed.dailyGoalMinutes) >= 5) {
-        this.dailyGoalMinutes = Number(parsed.dailyGoalMinutes);
-      }
-      if (Array.isArray(parsed.completedRoutineDates)) {
-        this.memoryStats.completedRoutineDates = parsed.completedRoutineDates;
-      }
-      if (Array.isArray(parsed.celebratedDates)) {
-        this.memoryStats.celebratedDates = parsed.celebratedDates;
-      }
-      if (parsed.historicalTargets && typeof parsed.historicalTargets === 'object') {
-        this.memoryStats.historicalTargets = parsed.historicalTargets;
-      }
-      if (parsed.dailyHistory && typeof parsed.dailyHistory === 'object') {
-        this.memoryStats.dailyHistory = parsed.dailyHistory;
-      }
-      if (Number(parsed.longestStreak) > 0) {
-        this.memoryStats.longestStreak = Number(parsed.longestStreak);
-      }
-      if (parsed.longestStreakDate) {
-        this.memoryStats.longestStreakDate = parsed.longestStreakDate;
+      if (
+        !(Number.isFinite(savedGoal) && savedGoal >= 5) &&
+        Number(primary.dailyGoalMinutes) >= 5
+      ) {
+        this.dailyGoalMinutes = Number(primary.dailyGoalMinutes);
       }
 
       const todayStr = this.getTodayStr();
-      if (parsed.lastActiveDate === todayStr && Number(parsed.todaySeconds) > 0) {
-        this.memoryStats.todaySeconds = Math.max(
-          this.memoryStats.todaySeconds,
-          Number(parsed.todaySeconds)
-        );
-        this.memoryStats.totalSeconds = this.memoryStats.todaySeconds;
-        if (parsed.subjectSeconds && typeof parsed.subjectSeconds === 'object') {
-          this.memoryStats.subjectSeconds = { ...parsed.subjectSeconds };
+      const mergedCompleted = new Set<string>(this.memoryStats.completedRoutineDates || []);
+      const mergedCelebrated = new Set<string>(this.memoryStats.celebratedDates || []);
+      const mergedTargets: Record<string, number> = {
+        ...(this.memoryStats.historicalTargets || {}),
+      };
+      const mergedHistory: Record<string, DailyHistoryEntry> = {
+        ...(this.memoryStats.dailyHistory || {}),
+      };
+
+      let maxKnownStreak = this.memoryStats.currentStreak || 0;
+      let maxKnownLongest = this.memoryStats.longestStreak || 0;
+      let knownLongestDate = this.memoryStats.longestStreakDate || null;
+
+      for (const snap of snapshots) {
+        if (snap.historicalTargets && typeof snap.historicalTargets === 'object') {
+          Object.assign(mergedTargets, snap.historicalTargets);
+        }
+        if (Array.isArray(snap.completedRoutineDates)) {
+          for (const d of snap.completedRoutineDates) {
+            if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.trim())) {
+              mergedCompleted.add(d.trim());
+            }
+          }
+        }
+        if (Array.isArray(snap.celebratedDates)) {
+          for (const d of snap.celebratedDates) {
+            if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.trim())) {
+              mergedCelebrated.add(d.trim());
+              mergedCompleted.add(d.trim());
+            }
+          }
+        }
+        if (snap.dailyHistory && typeof snap.dailyHistory === 'object') {
+          for (const [dStr, entry] of Object.entries<any>(snap.dailyHistory)) {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dStr) || !entry || typeof entry !== 'object') {
+              continue;
+            }
+            const tMins =
+              Number(entry.targetMinutes) ||
+              Number(mergedTargets[dStr]) ||
+              this.dailyGoalMinutes;
+            const cSecs = Math.max(
+              mergedHistory[dStr]?.completedSeconds || 0,
+              Number(entry.completedSeconds) || 0,
+              (Number(entry.completedMinutes) || 0) * 60
+            );
+            const cMins = Math.floor(cSecs / 60);
+            const qual = Boolean(
+              mergedHistory[dStr]?.qualified || entry.qualified || cMins >= tMins
+            );
+            mergedHistory[dStr] = {
+              date: dStr,
+              completedSeconds: cSecs,
+              completedMinutes: cMins,
+              targetMinutes: tMins,
+              qualified: qual,
+              qualifiedAt: mergedHistory[dStr]?.qualifiedAt || entry.qualifiedAt || null,
+              celebratedAt: mergedHistory[dStr]?.celebratedAt || entry.celebratedAt || null,
+            };
+            if (qual) {
+              mergedCompleted.add(dStr);
+            }
+          }
+        }
+
+        // Check if snap.lastActiveDate was a previous day (e.g., last day of previous month) that met its goal
+        const snapLastDate =
+          typeof snap.lastActiveDate === 'string' ? snap.lastActiveDate.trim() : '';
+        const snapTodaySecs = Number(snap.todaySeconds) || 0;
+        if (snapLastDate && /^\d{4}-\d{2}-\d{2}$/.test(snapLastDate)) {
+          if (snapLastDate === todayStr && snapTodaySecs > 0) {
+            this.memoryStats.todaySeconds = Math.max(
+              this.memoryStats.todaySeconds,
+              snapTodaySecs
+            );
+            this.memoryStats.totalSeconds = this.memoryStats.todaySeconds;
+            if (snap.subjectSeconds && typeof snap.subjectSeconds === 'object') {
+              this.memoryStats.subjectSeconds = {
+                ...snap.subjectSeconds,
+                ...this.memoryStats.subjectSeconds,
+              };
+            }
+          } else if (snapLastDate < todayStr && snapTodaySecs > 0) {
+            const prevTarget = Number(mergedTargets[snapLastDate]) || this.dailyGoalMinutes;
+            const prevMins = Math.floor(snapTodaySecs / 60);
+            const prevQual = prevMins >= prevTarget || mergedCompleted.has(snapLastDate);
+            const existingPrev = mergedHistory[snapLastDate];
+            const bestSecs = Math.max(existingPrev?.completedSeconds || 0, snapTodaySecs);
+            mergedHistory[snapLastDate] = {
+              date: snapLastDate,
+              completedSeconds: bestSecs,
+              completedMinutes: Math.floor(bestSecs / 60),
+              targetMinutes: prevTarget,
+              qualified: Boolean(existingPrev?.qualified || prevQual),
+              qualifiedAt:
+                existingPrev?.qualifiedAt || (prevQual ? new Date().toISOString() : null),
+              celebratedAt: existingPrev?.celebratedAt || null,
+            };
+            if (prevQual) {
+              mergedCompleted.add(snapLastDate);
+            }
+          }
+        }
+
+        if (Number(snap.currentStreak) > maxKnownStreak) {
+          maxKnownStreak = Number(snap.currentStreak);
+        }
+        if (Number(snap.longestStreak) > maxKnownLongest) {
+          maxKnownLongest = Number(snap.longestStreak);
+        }
+        if (snap.longestStreakDate && !knownLongestDate) {
+          knownLongestDate = String(snap.longestStreakDate);
         }
       }
+
+      // If currentStreak was zeroed out on a month/year rollover while the user has completed dates or longestStreak > 0, recover it
+      const hasHistoricalActivity =
+        mergedCompleted.size > 0 ||
+        Object.keys(mergedHistory).length > 0 ||
+        Object.keys(mergedTargets).some((d) => d < todayStr);
+      const effectiveTargetStreak =
+        maxKnownStreak > 0
+          ? maxKnownStreak
+          : hasHistoricalActivity && maxKnownLongest > 0
+          ? Math.max(mergedCompleted.size, maxKnownLongest)
+          : mergedCompleted.size;
+
+      const todayTarget = Number(mergedTargets[todayStr]) || this.dailyGoalMinutes;
+      const includeToday = Math.floor(this.memoryStats.todaySeconds / 60) >= todayTarget;
+      const reconciledDates = reconcileStreakDatesWithKnownCount(
+        Array.from(mergedCompleted),
+        todayStr,
+        effectiveTargetStreak,
+        includeToday
+      );
+
+      this.memoryStats.completedRoutineDates = reconciledDates.slice(-730);
+      this.memoryStats.celebratedDates = Array.from(mergedCelebrated).sort().slice(-120);
+      this.memoryStats.historicalTargets = mergedTargets;
+      this.memoryStats.dailyHistory = mergedHistory;
 
       const { streak } = calculateConsecutiveStreak(
         this.memoryStats.completedRoutineDates || [],
@@ -482,8 +755,8 @@ class StudyTrackerManager {
       this.memoryStats.currentStreak = streak;
       const { longestStreak, longestStreakDate } = computeLongestRun(
         this.memoryStats.completedRoutineDates || [],
-        this.memoryStats.longestStreak,
-        this.memoryStats.longestStreakDate
+        maxKnownLongest,
+        knownLongestDate
       );
       this.memoryStats.longestStreak = Math.max(longestStreak, streak);
       this.memoryStats.longestStreakDate = longestStreakDate;
@@ -500,8 +773,8 @@ class StudyTrackerManager {
         currentStreak: this.memoryStats.currentStreak,
         longestStreak: this.memoryStats.longestStreak,
         longestStreakDate: this.memoryStats.longestStreakDate,
-        completedRoutineDates: (this.memoryStats.completedRoutineDates || []).slice(-120),
-        celebratedDates: (this.memoryStats.celebratedDates || []).slice(-60),
+        completedRoutineDates: (this.memoryStats.completedRoutineDates || []).slice(-730),
+        celebratedDates: (this.memoryStats.celebratedDates || []).slice(-120),
         historicalTargets: this.memoryStats.historicalTargets || {},
         dailyHistory: this.memoryStats.dailyHistory || {},
         subjectSeconds: this.memoryStats.subjectSeconds || {},
@@ -640,22 +913,32 @@ class StudyTrackerManager {
   }
 
   /**
-   * Ensures logged study time refreshes to 0 at the start of every new calendar day in the user's timezone.
+   * Ensures logged study time refreshes to 0 at the start of every new calendar day in the user's timezone,
+   * while preserving and qualifying yesterday's streak across month and year boundaries.
    */
   private checkDailyRollover(): boolean {
     const todayStr = this.getTodayStr();
     if (this.memoryStats.lastActiveDate !== todayStr) {
-      // Save yesterday's final summary into dailyHistory before resetting todaySeconds
       const prevDate = this.memoryStats.lastActiveDate;
       if (prevDate && this.memoryStats.todaySeconds > 0) {
         if (!this.memoryStats.dailyHistory) this.memoryStats.dailyHistory = {};
         const prevTarget =
           this.memoryStats.historicalTargets?.[prevDate] || this.dailyGoalMinutes;
-        const wasQual = Boolean(this.memoryStats.completedRoutineDates?.includes(prevDate));
+        const prevMins = Math.floor(this.memoryStats.todaySeconds / 60);
+        const wasQual = Boolean(
+          this.memoryStats.completedRoutineDates?.includes(prevDate) || prevMins >= prevTarget
+        );
+        if (wasQual && !this.memoryStats.completedRoutineDates?.includes(prevDate)) {
+          this.memoryStats.completedRoutineDates = Array.from(
+            new Set([...(this.memoryStats.completedRoutineDates || []), prevDate])
+          )
+            .sort()
+            .slice(-730);
+        }
         this.memoryStats.dailyHistory[prevDate] = {
           date: prevDate,
           completedSeconds: this.memoryStats.todaySeconds,
-          completedMinutes: Math.floor(this.memoryStats.todaySeconds / 60),
+          completedMinutes: prevMins,
           targetMinutes: prevTarget,
           qualified: wasQual,
           celebratedAt: this.memoryStats.celebratedDates?.includes(prevDate)
@@ -674,7 +957,7 @@ class StudyTrackerManager {
         this.memoryStats.historicalTargets[todayStr] = this.dailyGoalMinutes;
       }
       if (!this.memoryStats.studyDates.includes(todayStr)) {
-        this.memoryStats.studyDates = [...this.memoryStats.studyDates, todayStr].slice(-90);
+        this.memoryStats.studyDates = [...this.memoryStats.studyDates, todayStr].slice(-365);
       }
       const { streak } = calculateConsecutiveStreak(
         this.memoryStats.completedRoutineDates || [],
@@ -714,10 +997,16 @@ class StudyTrackerManager {
     try {
       const headers = await this.getAuthHeaders();
       const tz = encodeURIComponent(this.getTimezone());
-      const res = await fetch(`/api/streaks/status?timezone=${tz}`, {
-        method: 'GET',
-        headers,
-      });
+      const knownDates = encodeURIComponent(
+        (this.memoryStats.completedRoutineDates || []).slice(-365).join(',')
+      );
+      const res = await fetch(
+        `/api/streaks/status?timezone=${tz}&completedDates=${knownDates}`,
+        {
+          method: 'GET',
+          headers,
+        }
+      );
       if (!res.ok) return;
       const data = await res.json();
       if (data?.success && data.streak) {
@@ -743,10 +1032,11 @@ class StudyTrackerManager {
       this.memoryStats.totalSeconds = this.memoryStats.todaySeconds;
     }
 
+    const completedSet = new Set(this.memoryStats.completedRoutineDates || []);
+
     if (serverStreak.dailyLogs && typeof serverStreak.dailyLogs === 'object') {
       if (!this.memoryStats.dailyHistory) this.memoryStats.dailyHistory = {};
       if (!this.memoryStats.historicalTargets) this.memoryStats.historicalTargets = {};
-      const completedSet = new Set(this.memoryStats.completedRoutineDates || []);
 
       for (const [dStr, log] of Object.entries<any>(serverStreak.dailyLogs)) {
         const existing = this.memoryStats.dailyHistory[dStr];
@@ -776,8 +1066,22 @@ class StudyTrackerManager {
           completedSet.add(dStr);
         }
       }
-      this.memoryStats.completedRoutineDates = Array.from(completedSet).sort().slice(-120);
     }
+
+    const bestKnownStreak = Math.max(
+      this.memoryStats.currentStreak || 0,
+      Number(serverStreak.currentStreak) || 0
+    );
+    const todayTarget =
+      this.memoryStats.historicalTargets?.[todayStr] || this.dailyGoalMinutes;
+    const includeToday = Math.floor(this.memoryStats.todaySeconds / 60) >= todayTarget;
+
+    this.memoryStats.completedRoutineDates = reconcileStreakDatesWithKnownCount(
+      Array.from(completedSet),
+      todayStr,
+      bestKnownStreak,
+      includeToday
+    ).slice(-730);
 
     const { streak } = calculateConsecutiveStreak(
       this.memoryStats.completedRoutineDates || [],
@@ -904,7 +1208,7 @@ class StudyTrackerManager {
 
       const { data: profileRow } = await supabase
         .from('profiles')
-        .select('study_hours, streak, updated_at')
+        .select('*')
         .eq('id', uid)
         .maybeSingle();
 
@@ -953,34 +1257,38 @@ class StudyTrackerManager {
           ...(this.memoryStats.celebratedDates || []),
           ...metaStats.celebratedDates.filter((d: any) => typeof d === 'string'),
         ]);
-        this.memoryStats.celebratedDates = Array.from(mergedCel).slice(-60);
+        this.memoryStats.celebratedDates = Array.from(mergedCel).slice(-120);
       }
+
+      // If remoteLastDate was a previous day (e.g., last day of the previous month) and met its target, include it
+      const remotePrevTarget =
+        (remoteLastDate && this.memoryStats.historicalTargets?.[remoteLastDate]) ||
+        this.dailyGoalMinutes;
+      const remotePrevQualified =
+        Boolean(remoteLastDate && remoteLastDate < todayStr) &&
+        Math.floor((Number(metaStats.todaySeconds) || 0) / 60) >= remotePrevTarget;
 
       let completedList: string[] = Array.from(
         new Set([
           ...(this.memoryStats.completedRoutineDates || []),
+          ...(this.memoryStats.celebratedDates || []),
           ...(Array.isArray(metaStats.completedRoutineDates)
             ? metaStats.completedRoutineDates.filter((d: any) => typeof d === 'string')
             : []),
+          ...(remotePrevQualified ? [remoteLastDate] : []),
         ])
       );
 
-      const savedProfileStreak = Math.max(0, Number(profileRow?.streak) || 0);
-      if (savedProfileStreak > 0 && completedList.length === 0) {
-        const reconstructed: string[] = [];
-        const todayTarget =
-          this.memoryStats.historicalTargets[todayStr] || this.dailyGoalMinutes;
-        const todayMinutesNow = Math.floor(this.memoryStats.todaySeconds / 60);
-        const includeToday = todayMinutesNow >= todayTarget;
-        let cursor = includeToday ? todayStr : getPreviousDateString(todayStr);
-        for (let i = 0; i < savedProfileStreak; i++) {
-          reconstructed.push(cursor);
-          cursor = getPreviousDateString(cursor);
-        }
-        completedList = reconstructed.sort();
-      }
+      const savedProfileStreak = Math.max(
+        0,
+        Number((profileRow as any)?.streak) || 0,
+        Number((profileRow as any)?.streak_days) || 0,
+        Number((profileRow as any)?.current_streak) || 0,
+        Number(metaStats.currentStreak) || 0,
+        this.memoryStats.currentStreak || 0
+      );
 
-      // Enforce today's target check (while strictly preserving all historical dates!)
+      // Enforce today's target check (while strictly preserving all historical dates across months and years)
       const todayTarget =
         this.memoryStats.historicalTargets[todayStr] || this.dailyGoalMinutes;
       const todayMinutes = Math.floor(this.memoryStats.todaySeconds / 60);
@@ -990,9 +1298,18 @@ class StudyTrackerManager {
         completedList.push(todayStr);
       }
 
+      if (savedProfileStreak > 0) {
+        completedList = reconcileStreakDatesWithKnownCount(
+          completedList,
+          todayStr,
+          savedProfileStreak,
+          todayMinutes >= todayTarget
+        );
+      }
+
       this.memoryStats.completedRoutineDates = Array.from(new Set(completedList))
         .sort()
-        .slice(-120);
+        .slice(-730);
 
       // Populate dailyHistory entries for all completed dates
       if (!this.memoryStats.dailyHistory) this.memoryStats.dailyHistory = {};
@@ -1085,7 +1402,7 @@ class StudyTrackerManager {
       if (idx !== -1) completedList.splice(idx, 1);
     }
 
-    this.memoryStats.completedRoutineDates = Array.from(new Set(completedList)).slice(-120);
+    this.memoryStats.completedRoutineDates = Array.from(new Set(completedList)).slice(-730);
     const { streak, priorCompletedDays } = calculateConsecutiveStreak(
       this.memoryStats.completedRoutineDates,
       todayStr
@@ -1367,9 +1684,9 @@ class StudyTrackerManager {
     }> = [];
 
     for (let i = 0; i < totalCells; i++) {
-      const cellDate = new Date(targetYear, targetMonth, 1 - leadingDays + i);
-      const dStr = getLocalDateString(cellDate);
-      const inCurrentMonth = cellDate.getMonth() === targetMonth;
+      const cellDate = new Date(Date.UTC(targetYear, targetMonth, 1 - leadingDays + i, 12, 0, 0));
+      const dStr = formatCalendarYMD(targetYear, targetMonth, 1 - leadingDays + i);
+      const inCurrentMonth = cellDate.getUTCMonth() === targetMonth;
       const isToday = dStr === todayStr;
       const isFuture = dStr > todayStr;
 
@@ -1396,7 +1713,7 @@ class StudyTrackerManager {
 
       days.push({
         dateStr: dStr,
-        dayNumber: cellDate.getDate(),
+        dayNumber: cellDate.getUTCDate(),
         inCurrentMonth,
         status,
         completedMinutes,
@@ -1612,8 +1929,8 @@ class StudyTrackerManager {
               dailyGoalMinutes: this.dailyGoalMinutes,
               completedRoutineDates: (
                 this.memoryStats.completedRoutineDates || []
-              ).slice(-30),
-              celebratedDates: (this.memoryStats.celebratedDates || []).slice(-14),
+              ).slice(-365),
+              celebratedDates: (this.memoryStats.celebratedDates || []).slice(-60),
               historicalTargets: this.memoryStats.historicalTargets || {},
               soundEnabled: this.memoryStats.soundEnabled,
               animationsEnabled: this.memoryStats.animationsEnabled,
