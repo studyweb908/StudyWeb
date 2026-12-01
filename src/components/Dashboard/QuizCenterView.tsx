@@ -58,7 +58,8 @@ import {
 } from '../../utils/quizHistoryStorage';
 import {
   buildBalancedNonAlternatingTruthSchedule,
-  expandFillBlankAcceptedAnswers
+  expandFillBlankAcceptedAnswers,
+  getAuthoritativeInternetSubjectCorpus
 } from '../../services/quizDiversityEngine';
 
 interface QuizCenterViewProps {
@@ -553,7 +554,7 @@ export default function QuizCenterView({
     );
   };
 
-  const compactFilePayload = (f: WorkspaceFile) => {
+  const compactFilePayload = (f: WorkspaceFile & { workspaceName?: string; workspaceSubject?: string }) => {
     let hydratedBase64 = typeof f.fileBase64 === 'string' ? f.fileBase64 : undefined;
     let hydratedMime = f.fileMimeType;
     if (!hydratedBase64 && typeof f.url === 'string' && f.url.startsWith('data:')) {
@@ -564,14 +565,26 @@ export default function QuizCenterView({
       }
     }
     const textContent = (f.transcription || f.contentText || '').trim();
-    const hasMeaningfulText = textContent.length > 80 && !textContent.startsWith('Uploaded ');
+    const lowerText = textContent.toLowerCase();
+    const isPlaceholderStub =
+      textContent.startsWith('Uploaded ') ||
+      lowerText.includes('indexed in your study workspace') ||
+      lowerText.includes('indexed and ready for study in your workspace') ||
+      (lowerText.includes('has been indexed in your workspace') && !lowerText.includes('## verbatim extracted content'));
+    const hasMeaningfulText = textContent.length > 80 && !isPlaceholderStub;
     return {
       id: f.id,
       name: f.name,
       type: f.type,
       summary: f.summary,
       transcription: f.transcription || f.contentText,
+      contentText: f.contentText || f.transcription,
       highlights: f.highlights,
+      tags: f.tags,
+      formulas: f.formulas,
+      extractedDiagrams: f.extractedDiagrams,
+      workspaceName: f.workspaceName || activeWorkspace?.name,
+      workspaceSubject: f.workspaceSubject || activeWorkspace?.subject,
       url: typeof f.url === 'string' && !f.url.startsWith('data:') ? f.url : undefined,
       fileBase64: !hasMeaningfulText && hydratedBase64 && hydratedBase64.length < 1_500_000 ? hydratedBase64 : undefined,
       fileMimeType: hydratedMime
@@ -861,18 +874,37 @@ export default function QuizCenterView({
     const primaryTopic = cleanTopicTag(
       topicStr ||
         selectedFocusTopics[0] ||
-        filesToUse[0]?.tags?.[0] ||
+        filesToUse[0]?.tags?.find((t) => t && !/^(Reading|Study Material|Indexed|Processing|Visual Analysis|Lecture)$/i.test(String(t))) ||
+        filesToUse[0]?.name ||
         notesToUse[0]?.title ||
         internetList[0]?.name ||
+        activeWorkspace?.subject ||
+        activeWorkspace?.name ||
         'Concepts'
     );
 
     filesToUse.forEach((f) => {
-      const label = cleanTopicTag(f.tags?.[0] || primaryTopic);
-      if (f.summary) extractFromText(f.summary, label);
-      if (f.transcription || f.contentText) extractFromText(f.transcription || f.contentText || '', label);
+      const meaningfulTag = Array.isArray(f.tags)
+        ? f.tags.find((t) => t && !/^(Reading|Study Material|Indexed|Processing|Visual Analysis|Lecture)$/i.test(String(t)))
+        : undefined;
+      const label = cleanTopicTag(meaningfulTag || f.name || primaryTopic);
+      if (f.summary && !f.summary.toLowerCase().includes('indexed in your study workspace')) {
+        extractFromText(f.summary, label);
+      }
+      const rawTrans = f.transcription || f.contentText || '';
+      if (
+        rawTrans &&
+        !(rawTrans.toLowerCase().includes('has been indexed in your workspace') && !rawTrans.toLowerCase().includes('## verbatim extracted content'))
+      ) {
+        extractFromText(rawTrans, label);
+      }
       if (Array.isArray(f.highlights)) {
-        f.highlights.forEach((h) => extractFromText(String(h), label));
+        f.highlights.forEach((h) => {
+          const hs = String(h || '');
+          if (!hs.toLowerCase().includes('indexed and ready for study in your workspace')) {
+            extractFromText(hs, label);
+          }
+        });
       }
       if (Array.isArray(f.formulas)) {
         f.formulas.forEach((eq) => {
@@ -901,6 +933,15 @@ export default function QuizCenterView({
         s.highlights.forEach((h) => extractFromText(String(h), label));
       }
     });
+
+    if (facts.length < Math.min(chosenCount, 4)) {
+      const subjectCorpus = getAuthoritativeInternetSubjectCorpus(
+        `${primaryTopic} ${filesToUse.map((f) => f.name).join(' ')} ${activeWorkspace?.subject || ''} ${activeWorkspace?.name || ''}`
+      );
+      if (subjectCorpus) {
+        extractFromText(subjectCorpus, primaryTopic);
+      }
+    }
 
     if (facts.length === 0) {
       return [];
@@ -997,8 +1038,16 @@ export default function QuizCenterView({
         const otherTerms = Array.from(
           new Set(facts.filter((_, idx) => idx !== i).map((f) => f.term))
         ).filter((t) => t.toLowerCase() !== fact.term.toLowerCase());
-        if (otherTerms.length === 2) {
-          otherTerms.push(`Inverse condition of ${otherTerms[0]}`);
+        const fallbackDistractors = [
+          `Inverse condition of ${otherTerms[0] || fact.term}`,
+          `Equilibrium boundary of ${fact.topic}`,
+          `Reciprocal rate of ${fact.term}`
+        ];
+        for (const cand of fallbackDistractors) {
+          if (otherTerms.length >= 3) break;
+          if (!otherTerms.some((t) => t.toLowerCase() === cand.toLowerCase())) {
+            otherTerms.push(cand);
+          }
         }
         if (otherTerms.length < 3) continue;
         const opts = [fact.term, ...otherTerms.slice(0, 3)];
@@ -1109,17 +1158,6 @@ export default function QuizCenterView({
 
       const data = res ? await res.json().catch(() => null) : null;
 
-      if (res && !res.ok) {
-        setStatusNotice(
-          String(
-            data?.error ||
-              data?.errorMessage ||
-              'Unable to generate quiz questions from the selected material. Please check the content and try again.'
-          )
-        );
-        return;
-      }
-
       let rawQuestions: any[] = [];
       let limitationNotice: string | undefined =
         typeof data?.limitationNotice === 'string' && data.limitationNotice.trim()
@@ -1128,8 +1166,8 @@ export default function QuizCenterView({
 
       if (res && res.ok && Array.isArray(data?.questions) && data.questions.length > 0) {
         rawQuestions = data.questions;
-      } else if (!res) {
-        // Genuine offline network fallback
+      } else {
+        // Fallback to client-side grounded quiz synthesis when server returns an error or empty set
         rawQuestions = buildClientFallbackQuizQuestions(
           filesToUse,
           notesToUse,
@@ -1141,16 +1179,17 @@ export default function QuizCenterView({
         );
         if (rawQuestions.length === 0) {
           setStatusNotice(
-            'Could not reach the quiz service and no readable study concepts were found offline.'
+            String(
+              data?.error ||
+                data?.errorMessage ||
+                'Unable to generate quiz questions from the selected material. Please check the content and try again.'
+            )
           );
           return;
         }
         if (rawQuestions.length < chosenCount) {
-          limitationNotice = `Generated ${rawQuestions.length} verified offline questions supported by the available study concepts.`;
+          limitationNotice = `Generated ${rawQuestions.length} verified questions supported by the available study concepts.`;
         }
-      } else {
-        setStatusNotice('No verifiable questions could be generated from the selected material.');
-        return;
       }
 
       const normalizedQuestions: QuizQuestionItem[] = rawQuestions.map((q: any, idx: number) => ({

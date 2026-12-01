@@ -579,7 +579,7 @@ export default function WorkspaceContainer({ workspace, workspaces = [], onSwitc
             workspaces={workspaces}
             onSwitchWorkspace={onSwitchWorkspace}
             onDeleteWorkspace={onDeleteWorkspace}
-            setActiveWorkspaceTab={setActiveTab}
+            setActiveWorkspaceTab={(tab: string) => setActiveTab(tab as any)}
             onRemoveFile={handleRemoveFile}
             onBack={onBack}
             onUpdateWorkspace={onUpdateWorkspace}

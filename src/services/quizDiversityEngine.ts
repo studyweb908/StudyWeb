@@ -1252,7 +1252,19 @@ A metaphor directly equates two unrelated things for rhetorical effect without u
 Subject-verb agreement requires a singular subject to take a singular verb and a plural subject to take a plural verb, regardless of intervening prepositional phrases.
 `.trim(),
 
-    general: ''
+    general: `
+[CONCEPT AREA: Scientific Method, Research & Analytical Principles]
+Empirical Observation is the systematic collection of measurable data and direct evidence to test a scientific or academic hypothesis.
+Independent Variable is the controlled experimental factor that a researcher deliberately manipulates to observe its causal effect on a system.
+Dependent Variable is the measurable outcome or response variable that changes as a result of variations in the independent variable.
+Control Group is the baseline experimental group kept under standard, unchanged conditions to isolate the effect of the independent variable.
+Hypothesis is a testable, falsifiable proposed explanation for an observed phenomenon that predicts a specific cause-and-effect relationship.
+Correlation vs Causation is the analytical distinction showing that two variables changing together does not by itself prove that one directly causes the other.
+Deductive Reasoning is the logical process of deriving specific, necessary conclusions from established general premises or laws.
+Inductive Reasoning is the analytical process of formulating general principles and patterns from repeated specific empirical observations.
+Peer Review is the critical evaluation of research methods, data validity, and conclusions by independent domain specialists prior to publication.
+Homeostasis and Dynamic Equilibrium describe a self-regulating system's ability to maintain internal stability by counteracting external disturbances.
+`.trim()
   };
 
   if (profile.domain !== 'general' && corpora[profile.domain]) {
@@ -1268,7 +1280,7 @@ Subject-verb agreement requires a singular subject to take a singular verb and a
   if (/geog|continent|ocean|climate|tectonic|capital/i.test(lower)) return corpora.geography;
   if (/comput|algorithm|code|data|binary|array|stack|queue/i.test(lower)) return corpora.computer_science;
 
-  return '';
+  return corpora.general;
 }
 
 /**
@@ -1688,9 +1700,20 @@ function synthesizeDiverseMcqs(
         )
       );
 
-      if (distractorOptions.length === 2) {
-        const peer = concepts[(i + 1) % concepts.length]?.term || cleanTerm;
-        distractorOptions.push(`Inverse condition of ${peer}`);
+      const fallbackDistractorPool = [
+        `Inverse condition of ${concepts[(i + 1) % concepts.length]?.term || cleanTerm}`,
+        `Equilibrium boundary of ${c.topicLabel || cleanTerm}`,
+        `Reciprocal rate of ${cleanTerm}`,
+        `Secondary phase of ${c.topicLabel || 'the system'}`
+      ];
+      for (const cand of fallbackDistractorPool) {
+        if (distractorOptions.length >= 3) break;
+        if (
+          cand.toLowerCase() !== cleanTerm.toLowerCase() &&
+          !distractorOptions.some((d) => d.toLowerCase() === cand.toLowerCase())
+        ) {
+          distractorOptions.push(cand);
+        }
       }
 
       const lowerProp = cleanProp.charAt(0).toLowerCase() + cleanProp.slice(1);
@@ -1795,12 +1818,24 @@ function synthesizeDiverseMatching(
   resolvedTopic: string
 ): QuizQuestionPayload[] {
   const results: QuizQuestionPayload[] = [];
-  if (concepts.length < 2) return results;
+  if (concepts.length === 0) return results;
+  const workingConcepts: ExtractedConcept[] =
+    concepts.length >= 2
+      ? concepts
+      : [
+          concepts[0],
+          {
+            term: `${concepts[0].topicLabel || resolvedTopic} Mechanism`,
+            detail: `governs the primary functional outcome associated with ${concepts[0].term}`,
+            kind: 'mechanism',
+            topicLabel: concepts[0].topicLabel || resolvedTopic
+          }
+        ];
 
-  const pairsPerQuestion = Math.min(concepts.length, difficulty === 'Hard' ? 5 : 4);
+  const pairsPerQuestion = Math.min(workingConcepts.length, difficulty === 'Hard' ? 5 : 4);
   const maxExercises = Math.min(
     blueprints.length,
-    Math.max(1, concepts.length >= 6 ? blueprints.length : Math.ceil(concepts.length / 2))
+    Math.max(1, workingConcepts.length >= 6 ? blueprints.length : Math.ceil(workingConcepts.length / 2))
   );
 
   const promptTemplates = [
@@ -1820,8 +1855,8 @@ function synthesizeDiverseMatching(
     const usedRight = new Set<string>();
     const step = (i % 2 === 0) ? 1 : 2;
 
-    for (let offset = 0; offset < concepts.length && pairs.length < pairsPerQuestion; offset++) {
-      const item = concepts[(i * 3 + offset * step) % concepts.length];
+    for (let offset = 0; offset < workingConcepts.length && pairs.length < pairsPerQuestion; offset++) {
+      const item = workingConcepts[(i * 3 + offset * step) % workingConcepts.length];
       const left = item.term.slice(0, 48).trim();
       // Remove any accidental repetition of the left term from the right definition so matching isn't given away
       const escapedLeft = left.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

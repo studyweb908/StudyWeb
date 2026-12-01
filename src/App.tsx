@@ -216,9 +216,9 @@ export default function App() {
       saveStoredWorkspaces(next, currentUserId);
       return next;
     });
-    setActiveWorkspace(prev =>
-      prev && (prev.id === normalizedWs.id || prev.id === updated.id) ? normalizedWs : prev
-    );
+    if (activeWorkspace && (activeWorkspace.id === normalizedWs.id || activeWorkspace.id === updated.id)) {
+      setActiveWorkspace(normalizedWs);
+    }
     // Synchronize updates directly to Supabase with user_id attached
     WorkspaceSyncService.saveWorkspace(normalizedWs, currentUserId || undefined);
   };
@@ -431,13 +431,14 @@ export default function App() {
           const authoritativeWorkspaces = Array.isArray(remoteWorkspaces) ? remoteWorkspaces : [];
           setWorkspaces(authoritativeWorkspaces);
           saveStoredWorkspaces(authoritativeWorkspaces, userId);
-          setActiveWorkspace(prev => {
-            if (!prev) return null;
+          if (activeWorkspace) {
             const match = authoritativeWorkspaces.find(
-              w => w.id === prev.id || toValidUuid(w.id) === toValidUuid(prev.id)
+              w => w.id === activeWorkspace.id || toValidUuid(w.id) === toValidUuid(activeWorkspace.id)
             );
-            return match || null;
-          });
+            setActiveWorkspace(match || null);
+          } else {
+            setActiveWorkspace(null);
+          }
         } else {
           setWorkspaces([]);
           setActiveWorkspace(null);

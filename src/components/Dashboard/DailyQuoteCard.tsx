@@ -429,8 +429,8 @@ export const DailyQuoteCard: React.FC<DailyQuoteCardProps> = ({
                     <Award className="w-3.5 h-3.5" />
                     <span className="text-[10px] uppercase font-bold tracking-wider">Notable Work</span>
                   </div>
-                  <p className="font-semibold text-slate-800 dark:text-slate-200 truncate" title={activeQuote.notableWork}>
-                    {activeQuote.notableWork}
+                  <p className="font-semibold text-slate-800 dark:text-slate-200 truncate" title={(activeQuote as any).notableWork || (activeQuote as any).field || ''}>
+                    {(activeQuote as any).notableWork || (activeQuote as any).field || ''}
                   </p>
                 </div>
               </div>

@@ -18,7 +18,6 @@ import {
   Search,
   Check,
   X,
-  Zap,
   FileText,
   CheckSquare,
   Square,
@@ -38,7 +37,6 @@ import { supabase } from '../../lib/supabase';
 import { toValidUuid } from '../../utils/uuid';
 import { StudyTrackerService } from '../../services/StudyTrackerService';
 import { getActiveUserIdSync, recordUserActivity } from '../../utils/userActivity';
-import { addXp, useXpStats } from '../../utils/xpStorage';
 import {
   playCardFlipSound,
   playCardSuccessSound,
@@ -166,9 +164,6 @@ export default function FlashcardStudySession({
   onUpdateWorkspace,
   scopedToWorkspace = false
 }: FlashcardStudySessionProps) {
-  const xpStats = useXpStats();
-  const [recentXpGain, setRecentXpGain] = useState<{ id: number; amount: number; label: string } | null>(null);
-
   // Saved Internet Flashcard Decks
   const [internetDecks, setInternetDecks] = useState<SavedInternetDeck[]>(() => loadSavedInternetDecks());
 
@@ -232,16 +227,6 @@ export default function FlashcardStudySession({
   const [cardBackInput, setCardBackInput] = useState('');
   const [cardTopicInput, setCardTopicInput] = useState('');
   const [cardDiffInput, setCardDiffInput] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
-
-  // Helper to show animated XP award toast & add real XP
-  const awardXp = useCallback((amount: number, label: string) => {
-    if (amount <= 0) return;
-    addXp(amount, label);
-    setRecentXpGain({ id: Date.now(), amount, label });
-    setTimeout(() => {
-      setRecentXpGain((prev) => (prev && Date.now() - prev.id >= 2200 ? null : prev));
-    }, 2400);
-  }, []);
 
   // Build visible uploaded files & notes from selected workspace(s)
   const { visibleFiles, visibleNotes } = useMemo(() => {
@@ -461,38 +446,25 @@ export default function FlashcardStudySession({
     setIsFlipped((prev) => !prev);
   }, [currentCard]);
 
-  // Leitner Box Rating — Updates XP immediately + updates Mastery Progress Bar accurately
+  // Leitner Box Rating — Updates Mastery Progress Bar accurately
   const handleRateCard = useCallback(
     (rating: 'again' | 'hard' | 'good' | 'easy') => {
       if (!currentCard || !activeDeck) return;
 
       let nextBox: 1 | 2 | 3 = 1;
-      let earnedXp = 0;
-      let xpLabel = '';
 
       if (rating === 'again') {
         playCardAgainSound();
         nextBox = 1;
-        earnedXp = 0;
       } else if (rating === 'hard') {
         playCardAgainSound();
         nextBox = 1;
-        earnedXp = 5;
-        xpLabel = 'Hard Card Practice';
       } else if (rating === 'good') {
         playCardSuccessSound();
         nextBox = 2;
-        earnedXp = 15;
-        xpLabel = 'Box 2 Familiar Mastery';
       } else if (rating === 'easy') {
         playCardSuccessSound();
         nextBox = 3;
-        earnedXp = 25;
-        xpLabel = 'Box 3 Full Mastery';
-      }
-
-      if (earnedXp > 0) {
-        awardXp(earnedXp, xpLabel);
       }
 
       const nextCards = deckCards.map((c) =>
@@ -531,7 +503,7 @@ export default function FlashcardStudySession({
         setStatusMessage(`100% Mastery reached on "${activeDeck.title}"!`);
       }
     },
-    [currentCard, activeDeck, deckCards, saveCardsToDeck, awardXp, activeBoxFilter, currentIndex]
+    [currentCard, activeDeck, deckCards, saveCardsToDeck, activeBoxFilter, currentIndex]
   );
 
   // Keyboard shortcuts during active card review
@@ -1136,13 +1108,12 @@ export default function FlashcardStudySession({
     }
   };
 
-  // Clicking "I have read it" -> Awards XP + Saves Deck + Reveals Interactive 3D Flashcards!
+  // Clicking "I have read it" -> Saves Deck + Reveals Interactive 3D Flashcards!
   const handleConfirmOverviewRead = () => {
     if (!pendingOverview) return;
     const overviewNotice = pendingOverview.limitationNotice;
 
     playCardSuccessSound();
-    awardXp(15, `Read Overview: ${pendingOverview.topic}`);
 
     if (pendingOverview.sourceMode === 'uploaded' && pendingOverview.targetWorkspaceId) {
       const targetWs =
@@ -1316,36 +1287,8 @@ export default function FlashcardStudySession({
           </div>
         </div>
 
-        {/* Right Toolbar: Live XP + Builder Toggle + Manual Add */}
+        {/* Right Toolbar: Builder Toggle + Manual Add */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Live Persistent XP & Level Pill */}
-          <div className="relative flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/70">
-            <Zap className="w-4 h-4 text-amber-500 fill-amber-500 shrink-0" />
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-xs sm:text-sm font-black font-mono tabular-nums text-amber-800 dark:text-amber-200">
-                {xpStats.totalXp} XP
-              </span>
-              <span className="text-[10px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
-                · Lvl {xpStats.level}
-              </span>
-            </div>
-
-            <AnimatePresence>
-              {recentXpGain && (
-                <motion.span
-                  key={recentXpGain.id}
-                  initial={{ opacity: 0, y: 6, scale: 0.85 }}
-                  animate={{ opacity: 1, y: -26, scale: 1 }}
-                  exit={{ opacity: 0, y: -36 }}
-                  transition={{ duration: 0.35 }}
-                  className="absolute right-0 top-0 px-2 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-black shadow-md whitespace-nowrap pointer-events-none"
-                >
-                  +{recentXpGain.amount} XP!
-                </motion.span>
-              )}
-            </AnimatePresence>
-          </div>
-
           <button
             type="button"
             onClick={() => setIsBuilderOpen((v) => !v)}
@@ -1932,7 +1875,7 @@ export default function FlashcardStudySession({
             <div className="flex items-center justify-between text-xs font-bold">
               <span className="text-slate-500 dark:text-slate-400">
                 {hasFinishedReading
-                  ? 'Synthesis reviewed — ready to earn your bonus XP and begin study!'
+                  ? 'Synthesis reviewed — ready to begin study!'
                   : 'Scroll through and read the synthesis above to unlock the flashcards...'}
               </span>
               <span className="text-indigo-600 dark:text-indigo-400 font-mono">{readProgressPct}%</span>
@@ -1958,7 +1901,7 @@ export default function FlashcardStudySession({
                     className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-gradient-to-r from-[#5145F5] to-indigo-700 hover:from-indigo-600 hover:to-indigo-800 text-white font-black text-sm shadow-lg shadow-indigo-600/25 cursor-pointer transition-all active:scale-97"
                   >
                     <Check className="w-4 h-4 stroke-[3]" />
-                    <span>I have read it (+15 XP)</span>
+                    <span>I have read it</span>
                   </button>
                 </motion.div>
               )}
@@ -2327,13 +2270,13 @@ export default function FlashcardStudySession({
                     </div>
 
                     <div className="flex items-center justify-center text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
-                      <span>Choose a Box below to earn XP and update mastery</span>
+                      <span>Choose a Box below to update mastery</span>
                     </div>
                   </div>
                 </motion.div>
               </div>
 
-              {/* LEITNER BOX + XP RATING BUTTONS (Standard Brand & Status Colors) */}
+              {/* LEITNER BOX RATING BUTTONS (Standard Brand & Status Colors) */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <button
                   type="button"
@@ -2341,7 +2284,7 @@ export default function FlashcardStudySession({
                   className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900/60 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 shadow-xs cursor-pointer transition-all active:scale-97"
                 >
                   <span className="text-xs font-black">1 · Again</span>
-                  <span className="text-[10px] text-slate-400 font-semibold">Box 1 (0 XP)</span>
+                  <span className="text-[10px] text-slate-400 font-semibold">Box 1</span>
                 </button>
 
                 <button
@@ -2350,7 +2293,7 @@ export default function FlashcardStudySession({
                   className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900/60 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-amber-700 dark:text-amber-400 shadow-xs cursor-pointer transition-all active:scale-97"
                 >
                   <span className="text-xs font-black">2 · Hard</span>
-                  <span className="text-[10px] text-amber-600/80 font-bold">Box 1 (+5 XP)</span>
+                  <span className="text-[10px] text-amber-600/80 font-bold">Box 1</span>
                 </button>
 
                 <button
@@ -2359,7 +2302,7 @@ export default function FlashcardStudySession({
                   className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/60 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 shadow-xs cursor-pointer transition-all active:scale-97"
                 >
                   <span className="text-xs font-black">3 · Good</span>
-                  <span className="text-[10px] text-amber-600 dark:text-amber-400 font-extrabold">Box 2 (+15 XP)</span>
+                  <span className="text-[10px] text-amber-600 dark:text-amber-400 font-extrabold">Box 2</span>
                 </button>
 
                 <button
@@ -2368,7 +2311,7 @@ export default function FlashcardStudySession({
                   className="flex flex-col items-center justify-center p-3 rounded-2xl bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800/60 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-blue-700 dark:text-blue-300 shadow-xs cursor-pointer transition-all active:scale-97"
                 >
                   <span className="text-xs font-black">4 · Easy</span>
-                  <span className="text-[10px] text-blue-600 dark:text-blue-400 font-extrabold">Box 3 (+25 XP)</span>
+                  <span className="text-[10px] text-blue-600 dark:text-blue-400 font-extrabold">Box 3</span>
                 </button>
               </div>
 
@@ -2390,7 +2333,7 @@ export default function FlashcardStudySession({
                 </button>
 
                 <span className="text-[11px] hidden sm:inline">
-                  Space: Flip · Keys 1-4: Rate & Earn XP
+                  Space: Flip · Keys 1-4: Rate Mastery
                 </span>
 
                 <button

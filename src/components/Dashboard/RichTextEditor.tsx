@@ -772,7 +772,7 @@ export default function RichTextEditor({ initialValue, onChange, noteId, placeho
         onKeyUp={checkActiveFormats}
         onMouseUp={checkActiveFormats}
         onFocus={checkActiveFormats}
-        placeholder={placeholder}
+        data-placeholder={placeholder}
         className="rich-editor-content flex-1 w-full text-xs sm:text-sm text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900/50 p-4 leading-relaxed focus:outline-none overflow-y-auto custom-scrollbar text-left min-h-[250px] rounded-b-xl"
       />
     </div>

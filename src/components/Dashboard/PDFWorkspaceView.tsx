@@ -877,7 +877,7 @@ ${selectedHighlights}`;
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
                           <p className={`truncate font-extrabold text-xs tracking-tight ${isViewing ? 'text-slate-900 dark:text-white font-black' : 'text-slate-800 dark:text-slate-200'}`}>{doc.name}</p>
-                          <Eye className="w-3 h-3 text-indigo-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" title="Hover for quick page & text preview" />
+                          <Eye className="w-3 h-3 text-indigo-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" aria-label="Hover for quick page & text preview" />
                         </div>
                         <div className="flex items-center gap-2 mt-1 flex-wrap">
                           <span className="text-[9px] text-slate-400 font-semibold">{doc.pages} Pages</span>

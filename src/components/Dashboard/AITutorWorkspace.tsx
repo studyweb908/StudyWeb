@@ -424,7 +424,7 @@ export default function AITutorWorkspace() {
         // Push tutor notification message
         const congratMsg = {
           id: Date.now().toString(),
-          sender: 'ai',
+          sender: 'ai' as const,
           text: `🎉 **Awesome study sprint, Alex!** You have completed Focus Cycle #${nextCycles}. Take a quick rest now. The brain processes complex memory during break periods!`,
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         };
@@ -445,7 +445,7 @@ export default function AITutorWorkspace() {
         
         const focusRestartMsg = {
           id: Date.now().toString(),
-          sender: 'ai',
+          sender: 'ai' as const,
           text: `💪 **Break period finished!** Let's lock back in for another 25-minute deep focus sprint. What concept should we break down first?`,
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         };
@@ -683,7 +683,7 @@ export default function AITutorWorkspace() {
 
     const userMsg = {
       id: Date.now().toString(),
-      sender: 'user',
+      sender: 'user' as const,
       text: textToSend || `Analyzed uploaded attachments: ${attachedFiles.map(f => f.name).join(', ')}`,
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
@@ -1030,7 +1030,7 @@ export default function AITutorWorkspace() {
       });
       saveStoredWorkspaces(updatedWorkspaces, activeUserId);
       if (activeUserId && targetWsId) {
-        await WorkspaceSyncService.saveWorkspaceFile(activeUserId, targetWsId, uploadedFileRecord);
+        await WorkspaceSyncService.saveWorkspaceFile(targetWsId, uploadedFileRecord, activeUserId);
       }
     } catch (syncErr) {
       console.error('[Supabase Error][AITutorWorkspace File Persist]', syncErr);
