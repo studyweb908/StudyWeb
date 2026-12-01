@@ -11,6 +11,7 @@ import { toValidUuid } from "./src/utils/uuid.js";
 import { getServerGeminiApiKey, getServerGeminiApiKeyCandidates, diagnoseServerGeminiApiKey } from "./src/utils/serverEnv.js";
 import {
   buildSourceUnderstanding,
+  buildComprehensiveTopicMarkdownAnalysis,
   buildQuizGenerationPrompts,
   buildFlashcardGenerationPrompts,
   QUIZ_RESPONSE_SCHEMA,
@@ -20,6 +21,8 @@ import {
   runAiQuizVerificationPass,
   buildCleanGroundedQuizFallback,
   cleanSourceAnnouncements,
+  cleanEducationalTopicOrTitle,
+  cleanMarkdownPreservingStructure,
   stripVideoAndScraperJunk,
   scoreInternetSourceAuthority,
   extractStructuredConcepts,
@@ -6581,20 +6584,23 @@ Return a valid JSON object matching the requested schema.`
   });
 
   function generateLocalResourceAnalysis(name: string, type: string, size: string, url?: string) {
-    const targetName = cleanNotebookLMTitle(name, url, type);
-    const cleanKeywords = targetName
-      .replace(/\.[^/.]+$/, "")
-      .split(/[-_\s]+/)
-      .filter(Boolean)
-      .slice(0, 4);
+    const rawTargetName = cleanNotebookLMTitle(name, url, type);
+    const targetName = cleanEducationalTopicOrTitle(rawTargetName) || rawTargetName;
 
-    const summary = `Uploaded ${type || 'study'} resource "${targetName}" (${size || 'Analyzed'}). Ready for multimodal AI Tutor inspection.`;
-    const tags = cleanKeywords.length > 0 ? cleanKeywords : ["Study Material"];
-    const highlights = [
-      `Primary resource: "${targetName}"`,
-      `Ask the AI Tutor to inspect and explain any section, diagram, or concept from "${targetName}".`
-    ];
-    const transcription = summary;
+    const understanding = buildSourceUnderstanding({
+      mode: "internet",
+      topic: targetName,
+      requestedCount: 8
+    });
+    const topicAnalysis = buildComprehensiveTopicMarkdownAnalysis({
+      understanding,
+      rawQuery: targetName
+    });
+
+    const summary = topicAnalysis.summary;
+    const tags = topicAnalysis.detectedTopics.slice(0, 4);
+    const highlights = topicAnalysis.keyConcepts.slice(0, 5);
+    const transcription = topicAnalysis.summary;
 
     const result: any = {
       id: `file-${Date.now()}`,
@@ -6604,9 +6610,10 @@ Return a valid JSON object matching the requested schema.`
       uploadDate: "Just Now",
       status: "indexed",
       pages: type === 'pdf' ? 1 : undefined,
-      tags,
+      tags: tags.length > 0 ? tags : ["Study Material"],
       summary,
       highlights,
+      formulas: topicAnalysis.formulas,
       transcription,
       chunks: [] as any[]
     };
@@ -6621,7 +6628,7 @@ Return a valid JSON object matching the requested schema.`
     return result;
   }
 
-  // Helper: Build local grounded analysis when upstream AI models are unreachable
+  // Helper: Build deep local grounded Markdown concept analysis when upstream AI models are unreachable
   function buildLocalQuizMaterialAnalysis(
     files: any[] = [],
     notes: any[] = [],
@@ -6634,32 +6641,34 @@ Return a valid JSON object matching the requested schema.`
       files,
       notes,
       internetSources,
-      requestedCount: 8
+      requestedCount: 12
     });
-
-    const detectedTopics = Array.from(
-      new Set(
-        understanding.extractedConcepts
-          .map((c) => cleanSourceAnnouncements(c.topicLabel))
-          .filter(Boolean)
-      )
-    ).slice(0, 8);
-
-    const keyConcepts = understanding.extractedConcepts
-      .slice(0, 6)
-      .map((c) => cleanSourceAnnouncements(`${c.term}: ${c.detail}`).slice(0, 150));
 
     const sourceCount = files.length + notes.length + internetSources.length;
 
+    if (understanding.sufficiency === "empty") {
+      return {
+        summary:
+          understanding.limitationReason || "No readable educational content was detected in the selected items.",
+        detectedTopics: [cleanEducationalTopicOrTitle(internetTopic || understanding.resolvedTopic) || "Core Concepts"],
+        keyConcepts: [`Core principles of ${cleanEducationalTopicOrTitle(internetTopic || understanding.resolvedTopic) || "Core Concepts"}.`],
+        formulas: [],
+        recommendedQuestionCount: 5,
+        recommendedCardCount: 6,
+        ...(understanding.limitationReason ? { limitationNotice: understanding.limitationReason } : {})
+      };
+    }
+
+    const markdownAnalysis = buildComprehensiveTopicMarkdownAnalysis({
+      understanding,
+      rawQuery: internetTopic || understanding.resolvedTopic
+    });
+
     return {
-      summary:
-        understanding.sufficiency === "empty"
-          ? understanding.limitationReason || "No readable educational content was detected in the selected items."
-          : keyConcepts.length > 0
-          ? `Key subject concepts identified around ${understanding.resolvedTopic}, covering ${detectedTopics.slice(0, 3).join(", ") || "core definitions and principles"}.`
-          : `Foundational overview of ${understanding.resolvedTopic}.`,
-      detectedTopics: detectedTopics.length > 0 ? detectedTopics : [understanding.resolvedTopic || "Core Concepts"],
-      keyConcepts: keyConcepts.length > 0 ? keyConcepts : [`Core principles of ${understanding.resolvedTopic}.`],
+      summary: markdownAnalysis.summary,
+      detectedTopics: markdownAnalysis.detectedTopics,
+      keyConcepts: markdownAnalysis.keyConcepts,
+      formulas: markdownAnalysis.formulas,
       recommendedQuestionCount: Math.min(20, Math.max(3, understanding.maxSupportableItems || (sourceCount >= 3 ? 10 : 5))),
       recommendedCardCount: Math.min(20, Math.max(3, understanding.maxSupportableItems || (sourceCount >= 3 ? 10 : 6))),
       ...(understanding.limitationReason ? { limitationNotice: understanding.limitationReason } : {})
@@ -6751,21 +6760,32 @@ Return a valid JSON object matching the requested schema.`
       }
     }
 
-    // 2. Enrich video transcripts (YouTube/video) for workspace resources
+    // 2. Enrich video transcripts & web URLs for workspace resources
     if (mode === "uploaded") {
       for (const f of enrichedFiles.slice(0, 6)) {
         const fileUrl = String(f.url || f.name || "").trim();
         const ytId = TranscriptProcessor.extractYouTubeId(fileUrl);
         if (ytId || TranscriptProcessor.isVideoUrl(fileUrl)) {
-          if (!f.transcription || String(f.transcription).length < 50) {
+          if (!f.transcription || String(f.transcription).length < 80 || /\*\*Channel:\*\*/i.test(String(f.transcription))) {
             try {
-              const tr = await TranscriptProcessor.fetchTranscript(fileUrl);
+              const tr = await Promise.race([
+                TranscriptProcessor.fetchTranscript(fileUrl),
+                new Promise<null>((r) => setTimeout(() => r(null), 2800))
+              ]);
               if (tr && tr.plainText) {
-                f.transcription = tr.plainText;
-                f.summary = tr.description ? tr.description.slice(0, 500) : f.summary;
+                f.transcription = stripVideoAndScraperJunk(tr.plainText);
+                f.summary = tr.description ? stripVideoAndScraperJunk(tr.description).slice(0, 500) : f.summary;
               }
             } catch {}
           }
+        } else if (fileUrl.startsWith("http") && isValidPublicUrl(fileUrl) && (!f.transcription || String(f.transcription).length < 120)) {
+          try {
+            const scraped = await scrapeWebPage(fileUrl);
+            if (scraped?.text && scraped.text.length > 100) {
+              f.transcription = stripVideoAndScraperJunk(scraped.text).slice(0, 8000);
+              f.summary = f.summary || stripVideoAndScraperJunk(scraped.description || scraped.text).slice(0, 320);
+            }
+          } catch {}
         }
       }
     }
@@ -6777,12 +6797,15 @@ Return a valid JSON object matching the requested schema.`
         const srcUrl = String(src.url || "").trim();
         const ytId = TranscriptProcessor.extractYouTubeId(srcUrl || String(src.name || ""));
         if (ytId || (srcUrl && TranscriptProcessor.isVideoUrl(srcUrl))) {
-          if (!src.transcription || String(src.transcription).length < 50) {
+          if (!src.transcription || String(src.transcription).length < 80 || /\*\*Channel:\*\*|Video lecture by/i.test(String(src.transcription))) {
             try {
-              const tr = await TranscriptProcessor.fetchTranscript(srcUrl);
+              const tr = await Promise.race([
+                TranscriptProcessor.fetchTranscript(srcUrl),
+                new Promise<null>((r) => setTimeout(() => r(null), 2600))
+              ]);
               if (tr && tr.plainText) {
-                src.transcription = tr.plainText;
-                src.summary = tr.description ? tr.description.slice(0, 500) : src.summary;
+                src.transcription = stripVideoAndScraperJunk(tr.plainText);
+                src.summary = tr.description ? stripVideoAndScraperJunk(tr.description).slice(0, 500) : stripVideoAndScraperJunk(src.summary || "");
               }
             } catch {}
           }
@@ -6809,28 +6832,29 @@ Return a valid JSON object matching the requested schema.`
           try {
             const scraped = await scrapeWebPage(srcUrl);
             if (scraped?.text && scraped.text.length > 100) {
-              src.transcription = scraped.text.slice(0, 8000);
-              src.summary = src.summary || scraped.description || scraped.text.slice(0, 320);
+              src.transcription = stripVideoAndScraperJunk(scraped.text).slice(0, 8000);
+              src.summary = src.summary || stripVideoAndScraperJunk(scraped.description || scraped.text).slice(0, 320);
             }
           } catch {}
         }
       }
 
       // If no rich internet sources were supplied yet and an internetTopic exists, fetch Wikipedia extracts eagerly
+      const cleanLookupTopic = cleanEducationalTopicOrTitle(internetTopic.trim()) || internetTopic.trim();
       const hasRichInternet = enrichedInternet.some(
-        (s) => String(s?.transcription || s?.summary || "").trim().length >= 120
+        (s) => String(s?.transcription || s?.summary || "").trim().length >= 160 && !/\*\*Channel:\*\*|Video lecture by/i.test(String(s?.transcription || s?.summary || ""))
       );
-      if (!hasRichInternet && internetTopic.trim()) {
-        const wikiItems = await fetchWikipediaMaterialForTopic(internetTopic.trim());
+      if (!hasRichInternet && cleanLookupTopic) {
+        const wikiItems = await fetchWikipediaMaterialForTopic(cleanLookupTopic);
         if (wikiItems.length > 0) {
           enrichedInternet = [
             ...enrichedInternet,
             ...wikiItems.map((w, idx) => ({
               id: `wiki-live-${Date.now()}-${idx}`,
-              name: w.name,
+              name: cleanEducationalTopicOrTitle(w.name) || w.name,
               type: "url",
               domain: "en.wikipedia.org",
-              sourcePlatform: "Wikipedia",
+              sourcePlatform: "Encyclopedia Reference",
               url: `https://en.wikipedia.org/wiki/${encodeURIComponent(w.name.replace(/\s+/g, "_"))}`,
               summary: w.summary,
               transcription: w.transcription
@@ -6902,7 +6926,7 @@ Return a valid JSON object matching the requested schema.`
             })
           : null;
 
-      const { enrichedFiles, understanding } = await retrieveAndEnrichStudySources({
+      const { enrichedFiles, enrichedInternet, understanding } = await retrieveAndEnrichStudySources({
         mode,
         workspaceId,
         authHeader: req.headers.authorization,
@@ -6910,24 +6934,42 @@ Return a valid JSON object matching the requested schema.`
         notes: Array.isArray(notes) ? notes : [],
         internetTopic: String(internetTopic || "").trim(),
         internetSources: Array.isArray(internetSources) ? internetSources : [],
-        requestedCount: 10,
+        requestedCount: 12,
         purpose: "quiz",
         aiForRag: primaryAi
       });
 
+      const localComprehensiveAnalysis = buildLocalQuizMaterialAnalysis(
+        enrichedFiles,
+        notes,
+        enrichedInternet,
+        internetTopic
+      );
+
       if (keyCandidates.length === 0) {
-        return res.json(buildLocalQuizMaterialAnalysis(enrichedFiles, notes, internetSources, internetTopic));
+        return res.json(localComprehensiveAnalysis);
       }
 
       const internalNames = understanding.internalProvenance.map((p) => p.label);
-      const prompt = `Analyze the subject content below so key topics and examinable concepts are summarized cleanly without citing filenames, PDF titles, or saying "According to your notes".
-${internetTopic ? `Target Subject: "${internetTopic}"\n` : ""}
-${understanding.cleanKnowledgeDigest ? `Educational Content:\n${understanding.cleanKnowledgeDigest.slice(0, 18000)}` : ""}
+      const cleanTargetTopic = cleanEducationalTopicOrTitle(internetTopic || understanding.resolvedTopic);
+      const prompt = `You are an expert academic educator analyzing study material on "${cleanTargetTopic}".
+Synthesize a comprehensive, detailed Markdown concept guide from the educational content below so the student clearly understands what everything means BEFORE taking the quiz.
+
+STRICT RULES:
+1. NEVER mention where the information came from. NEVER mention any YouTube channel or account name (such as Vedantu, Physics Wallah, Khan Academy, Byju's, Unacademy, etc.), video title, website name, or document filename.
+2. NEVER write "According to your notes", "In this video", "Based on the document", or similar source announcements.
+3. Your "summary" field MUST be a full, richly formatted Markdown explanation using headings (###) and bullet points (- **Term**: explanation) covering:
+   - ### ${cleanTargetTopic} — Core Meaning & Conceptual Overview (what the topic is, its fundamental definition, and how it works)
+   - ### Key Features, Properties & Mechanisms (detailed bulleted breakdown explaining what each key feature or property means)
+   - ### Fundamental Laws, Principles & Formulas (governing laws such as Laws of Reflection, Snell's Law, Newton's Laws, equations in LaTeX $...$, and their full meaning)
+   - ### Key Concepts Summarized for Quiz Assessment (clear definitions of the concepts that the quiz will test)
+
+${understanding.cleanKnowledgeDigest ? `Educational Content to Analyze:\n${understanding.cleanKnowledgeDigest.slice(0, 18000)}` : ""}
 
 Return ONLY JSON matching this schema:
-- summary: Clear 2-3 sentence summary explaining the core subject matter, key mechanisms, and scope directly (NO filename references).
-- detectedTopics: 4 to 8 concise academic topic titles present in this subject.
-- keyConcepts: 4 to 6 key facts, definitions, or formulas (clean LaTeX where helpful).
+- summary: Full multi-section Markdown explanation of the topic, its key features, laws, formulas, and concept definitions (minimum 3 paragraphs/sections with ### headings and bullet points; zero source/channel mentions).
+- detectedTopics: 4 to 8 concise academic concept titles (NEVER video titles, channel names, or filenames).
+- keyConcepts: 5 to 8 key concept definitions in the format "Concept Name: Full explanation of what it means and its governing rule/formula".
 - recommendedQuestionCount: Recommended integer (5, 10, or 15).
 - recommendedCardCount: Recommended integer (6, 12, or 18).`;
 
@@ -6982,18 +7024,31 @@ Return ONLY JSON matching this schema:
             text = text.replace(/^```(?:json)?\n?/i, "").replace(/\n?```$/, "").trim();
           }
           const parsed = JSON.parse(text);
+          const cleanedAiSummary = cleanMarkdownPreservingStructure(String(parsed.summary || ""), internalNames);
+          const finalSummary =
+            cleanedAiSummary.length >= 220
+              ? cleanedAiSummary
+              : localComprehensiveAnalysis.summary;
+
+          const aiTopics = Array.isArray(parsed.detectedTopics)
+            ? parsed.detectedTopics
+                .map((t: any) => cleanEducationalTopicOrTitle(cleanSourceAnnouncements(String(t), internalNames)))
+                .filter((t: string) => t && t.length >= 3)
+            : [];
+
+          const aiConcepts = Array.isArray(parsed.keyConcepts)
+            ? parsed.keyConcepts
+                .map((c: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(c)), internalNames))
+                .filter((c: string) => c && c.length >= 12)
+            : [];
+
           return res.json({
-            summary:
-              cleanSourceAnnouncements(stripVideoAndScraperJunk(String(parsed.summary || "")), internalNames) ||
-              "Core academic concepts analyzed and ready for study generation.",
-            detectedTopics: Array.isArray(parsed.detectedTopics)
-              ? parsed.detectedTopics.map((t: any) => cleanSourceAnnouncements(String(t), internalNames)).filter(Boolean)
-              : [],
-            keyConcepts: Array.isArray(parsed.keyConcepts)
-              ? parsed.keyConcepts.map((c: any) => cleanSourceAnnouncements(String(c), internalNames)).filter(Boolean)
-              : [],
-            recommendedQuestionCount: Number(parsed.recommendedQuestionCount) || 5,
-            recommendedCardCount: Number(parsed.recommendedCardCount) || 6,
+            summary: finalSummary,
+            detectedTopics: aiTopics.length > 0 ? aiTopics : localComprehensiveAnalysis.detectedTopics,
+            keyConcepts: aiConcepts.length > 0 ? aiConcepts : localComprehensiveAnalysis.keyConcepts,
+            formulas: localComprehensiveAnalysis.formulas,
+            recommendedQuestionCount: Number(parsed.recommendedQuestionCount) || localComprehensiveAnalysis.recommendedQuestionCount || 5,
+            recommendedCardCount: Number(parsed.recommendedCardCount) || localComprehensiveAnalysis.recommendedCardCount || 6,
             ...(understanding.limitationReason ? { limitationNotice: understanding.limitationReason } : {}),
             workspaceId
           });
@@ -7002,7 +7057,7 @@ Return ONLY JSON matching this schema:
         }
       }
 
-      return res.json(buildLocalQuizMaterialAnalysis(enrichedFiles, notes, internetSources, internetTopic));
+      return res.json(localComprehensiveAnalysis);
     } catch (err: any) {
       console.error("[Analyze Materials Server Error]:", {
         message: err?.message,
@@ -8246,7 +8301,18 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
         }
       };
 
-      // 1. Live Exact YouTube Video Resolver (extracts real watch?v=VIDEO_ID, embedUrl, thumbnail, channel, and duration)
+      const coreAcademicTopic = cleanEducationalTopicOrTitle(searchQuery) || searchQuery;
+      const baseUnderstandingForTopic = buildSourceUnderstanding({
+        mode: "internet",
+        topic: coreAcademicTopic,
+        requestedCount: 10
+      });
+      const baseTopicAnalysis = buildComprehensiveTopicMarkdownAnalysis({
+        understanding: baseUnderstandingForTopic,
+        rawQuery: searchQuery
+      });
+
+      // 1. Live Exact YouTube Video Resolver (extracts real watch?v=VIDEO_ID, fetches transcript/description, strips channel names)
       const fetchYouTubeVideoSources = async (): Promise<any[]> => {
         if (requestedType !== 'all' && requestedType !== 'video') {
           return [];
@@ -8257,7 +8323,7 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
         try {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 4000);
-          const ytQuery = `${searchQuery} ${subject ? subject + ' ' : ''}${activeAngle.ytSuffix}`.trim();
+          const ytQuery = `${coreAcademicTopic} ${subject ? subject + ' ' : ''}${activeAngle.ytSuffix}`.trim();
           const ytRes = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(ytQuery)}&hl=en`, {
             signal: controller.signal,
             headers: {
@@ -8288,52 +8354,64 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                 for (const vr of renderers) {
                   if (videos.length >= maxVideos) break;
                   const videoId = vr.videoId;
-                  const title =
+                  const rawTitle =
                     vr.title?.runs?.map((r: any) => r.text).join('') ||
                     vr.title?.simpleText ||
-                    `${searchQuery} Video Lecture`;
+                    `${coreAcademicTopic} Concept Explanation`;
+                  const cleanTitle = cleanEducationalTopicOrTitle(rawTitle) || `${coreAcademicTopic} — Visual Concept Analysis`;
                   const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-                  if (isSourceExcluded(watchUrl, title)) continue;
+                  if (isSourceExcluded(watchUrl, cleanTitle)) continue;
 
-                  const channelName =
-                    vr.ownerText?.runs?.[0]?.text ||
-                    vr.longBylineText?.runs?.[0]?.text ||
-                    'YouTube Education';
-                  const duration = vr.lengthText?.simpleText || 'Video Lecture';
+                  const duration = vr.lengthText?.simpleText || 'Video Analysis';
                   const snippetRuns =
                     vr.detailedMetadataSnippets?.[0]?.snippetText?.runs?.map((r: any) => r.text).join('') ||
                     vr.descriptionSnippet?.runs?.map((r: any) => r.text).join('') ||
                     '';
-                  const cleanSnippet = snippetRuns.replace(/\s+/g, ' ').trim();
+                  const cleanSnippet = cleanSourceAnnouncements(stripVideoAndScraperJunk(snippetRuns));
                   const embedUrl = `https://www.youtube-nocookie.com/embed/${videoId}`;
                   const thumbnail = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
+                  // Fetch real video transcript/captions if available within a fast timeout
+                  let transcriptText = '';
+                  try {
+                    const tr = await Promise.race([
+                      TranscriptProcessor.fetchTranscript(watchUrl),
+                      new Promise<null>((r) => setTimeout(() => r(null), 2000))
+                    ]);
+                    if (tr && tr.plainText) {
+                      transcriptText = cleanSourceAnnouncements(stripVideoAndScraperJunk(tr.plainText));
+                    }
+                  } catch {}
+
+                  const conceptSlice = baseTopicAnalysis.keyConcepts.slice(videos.length * 2, videos.length * 2 + 3);
+                  const conceptSummary =
+                    cleanSnippet.length >= 60
+                      ? cleanSnippet
+                      : conceptSlice.join(' ') || `Explains ${cleanTitle}: core definitions, properties, governing laws, and mechanisms.`;
+
                   videos.push({
                     id: `web-yt-${videoId}-${Date.now()}`,
-                    name: title,
+                    name: cleanTitle,
                     type: 'video',
                     resourceCategory: 'video',
-                    sourcePlatform: 'YouTube',
+                    sourcePlatform: 'Video Concept Analysis',
                     domain: 'youtube.com',
-                    size: duration !== 'Video Lecture' ? `${duration} • ${channelName}` : `YouTube • ${channelName}`,
+                    size: duration !== 'Video Analysis' ? `Video • ${duration}` : 'Educational Video',
                     url: watchUrl,
                     embedUrl,
                     videoId,
                     thumbnail,
-                    channelName,
                     duration,
-                    summary:
-                      cleanSnippet ||
-                      `Video lecture by ${channelName} explaining ${title} with step-by-step visual walkthroughs and examples.`,
-                    tags: [searchQuery, 'YouTube', channelName, 'Video Lecture'].slice(0, 4),
-                    highlights: [
-                      `Presented by ${channelName} (${duration}) — direct watch & in-app embed available.`,
-                      cleanSnippet || `Covers core principles, visual intuition, and worked examples for ${searchQuery}.`
-                    ],
-                    formulas: [],
-                    transcription: `# ${title}\n**Channel:** ${channelName} | **Duration:** ${duration}\n**Direct Video Link:** ${watchUrl}\n\n## Lecture Overview\n${
-                      cleanSnippet || `This video lecture by ${channelName} provides an in-depth visual explanation of ${title}.`
-                    }`
+                    summary: conceptSummary,
+                    tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
+                    highlights:
+                      conceptSlice.length > 0
+                        ? conceptSlice
+                        : [conceptSummary],
+                    formulas: baseTopicAnalysis.formulas.slice(0, 4),
+                    transcription: transcriptText.length >= 120
+                      ? `${transcriptText}\n\n${baseTopicAnalysis.summary}`
+                      : `${conceptSummary}\n\n${baseTopicAnalysis.summary}`
                   });
                 }
               } catch {}
@@ -8347,29 +8425,30 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
               while ((match = regex.exec(html)) !== null && videos.length < maxVideos) {
                 const videoId = match[1];
                 const rawTitle = match[2].replace(/\\u0026/g, '&').replace(/\\"/g, '"');
+                const cleanTitle = cleanEducationalTopicOrTitle(rawTitle) || `${coreAcademicTopic} — Visual Concept Analysis`;
                 const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-                if (!seenIds.has(videoId) && !isSourceExcluded(watchUrl, rawTitle)) {
+                if (!seenIds.has(videoId) && !isSourceExcluded(watchUrl, cleanTitle)) {
                   seenIds.add(videoId);
+                  const conceptSlice = baseTopicAnalysis.keyConcepts.slice(videos.length * 2, videos.length * 2 + 3);
+                  const conceptSummary =
+                    conceptSlice.join(' ') || `Explains ${cleanTitle}: core definitions, properties, governing laws, and mechanisms.`;
                   videos.push({
                     id: `web-yt-${videoId}-${Date.now()}`,
-                    name: rawTitle,
+                    name: cleanTitle,
                     type: 'video',
                     resourceCategory: 'video',
-                    sourcePlatform: 'YouTube',
+                    sourcePlatform: 'Video Concept Analysis',
                     domain: 'youtube.com',
-                    size: 'YouTube Video Lecture',
+                    size: 'Educational Video',
                     url: watchUrl,
                     embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}`,
                     videoId,
                     thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-                    summary: `Educational YouTube lecture covering "${rawTitle}" with visual explanations and examples.`,
-                    tags: [searchQuery, 'YouTube', 'Video Lecture'],
-                    highlights: [
-                      `Direct YouTube video lecture (${watchUrl}).`,
-                      `Explains ${searchQuery} concepts with visual breakdowns.`
-                    ],
-                    formulas: [],
-                    transcription: `# ${rawTitle}\n**Direct Video Link:** ${watchUrl}\n\nEducational video lecture covering ${rawTitle}.`
+                    summary: conceptSummary,
+                    tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
+                    highlights: conceptSlice.length > 0 ? conceptSlice : [conceptSummary],
+                    formulas: baseTopicAnalysis.formulas.slice(0, 4),
+                    transcription: `${conceptSummary}\n\n${baseTopicAnalysis.summary}`
                   });
                 }
               }
@@ -8380,15 +8459,15 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
         return videos;
       };
 
-      // 2. Live Wikipedia API Fetch (resolves exact canonical article URLs + companion printable Wikipedia PDFs)
+      // 2. Live Wikipedia API Fetch (resolves exact canonical article URLs + full multi-section plain-text extracts)
       const fetchWikipediaSources = async (): Promise<{ wikiArticles: any[]; wikiPdfs: any[] }> => {
         try {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 3500);
           const wikiSearchTerm =
             numericAttempt > 0 && activeAngle.wikiQuerySuffix
-              ? `${searchQuery} ${activeAngle.wikiQuerySuffix}`
-              : searchQuery;
+              ? `${coreAcademicTopic} ${activeAngle.wikiQuerySuffix}`
+              : coreAcademicTopic;
           const wikiOffset = numericAttempt > 0 ? (numericAttempt * 5) % 50 : 0;
           const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(wikiSearchTerm)}&utf8=1&format=json&srlimit=16&sroffset=${wikiOffset}`;
           const searchRes = await fetch(searchUrl, {
@@ -8419,60 +8498,80 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
 
           const detailedHits = await Promise.all(
             chosenHits.map(async (hit: any, idx: number) => {
-              const title = hit.title;
-              const slug = encodeURIComponent(title.replace(/\s+/g, '_'));
+              const title = cleanEducationalTopicOrTitle(hit.title) || hit.title;
+              const slug = encodeURIComponent(String(hit.title || '').replace(/\s+/g, '_'));
               let extract = (hit.snippet || '').replace(/<\/?[^>]+(>|$)/g, '');
+              let fullArticleExtract = '';
               let canonicalUrl = `https://en.wikipedia.org/wiki/${slug}`;
               let thumbnail = '';
 
               try {
-                const summaryRes = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, {
-                  headers: { 'User-Agent': 'StudyWeb-Academic-Notebook/1.0' }
-                });
+                const [summaryRes, fullExtractRes] = await Promise.all([
+                  fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, {
+                    headers: { 'User-Agent': 'StudyWeb-Academic-Notebook/1.0' }
+                  }),
+                  fetch(
+                    `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=7000&format=json&titles=${slug}`,
+                    {
+                      headers: { 'User-Agent': 'StudyWeb-Academic-Notebook/1.0' }
+                    }
+                  )
+                ]);
                 if (summaryRes.ok) {
                   const summaryJson: any = await summaryRes.json();
                   if (summaryJson.extract) extract = summaryJson.extract;
                   if (summaryJson.content_urls?.desktop?.page) canonicalUrl = summaryJson.content_urls.desktop.page;
                   if (summaryJson.thumbnail?.source) thumbnail = summaryJson.thumbnail.source;
                 }
+                if (fullExtractRes.ok) {
+                  const fullJson: any = await fullExtractRes.json();
+                  const firstPage = Object.values(fullJson?.query?.pages || {})[0] as any;
+                  if (firstPage?.extract && String(firstPage.extract).length > extract.length) {
+                    fullArticleExtract = String(firstPage.extract);
+                  }
+                }
               } catch {}
 
               const directPdfUrl = `https://en.wikipedia.org/api/rest_v1/page/pdf/${slug}`;
+              const combinedExtract = fullArticleExtract || extract;
               const sentences = extract.split(/(?<=[.!?])\s+/).filter(Boolean);
+              const cleanSummary =
+                sentences.slice(0, 3).join(' ') ||
+                baseTopicAnalysis.keyConcepts.slice(0, 2).join(' ');
 
               const articleItem = {
                 id: `web-wiki-${Date.now()}-${idx}`,
-                name: `${title} — Wikipedia Encyclopedia Article`,
+                name: title,
                 type: requestedType === 'text' ? 'doc' : 'url',
                 resourceCategory: 'wikipedia',
-                sourcePlatform: 'Wikipedia',
+                sourcePlatform: 'Encyclopedia Concept Guide',
                 domain: 'en.wikipedia.org',
-                size: 'Wikipedia Article',
+                size: 'Encyclopedia Concept Guide',
                 url: canonicalUrl,
                 pdfUrl: directPdfUrl,
                 thumbnail: thumbnail || undefined,
-                summary: sentences.slice(0, 3).join(' ') || `Comprehensive Wikipedia encyclopedia article covering ${title} and its core concepts.`,
-                tags: [searchQuery, 'Wikipedia', 'Encyclopedia', ...(subject ? [subject] : [])].slice(0, 4),
+                summary: cleanSummary,
+                tags: [coreAcademicTopic, title, ...baseTopicAnalysis.detectedTopics.slice(0, 2)].slice(0, 4),
                 highlights: sentences.slice(0, 4).map((s: string) => s.trim()).filter((s: string) => s.length > 20),
-                formulas: [],
-                transcription: `# ${title} (Wikipedia Reference)\n\n${extract}\n\nExact Article URL: ${canonicalUrl}\nPrintable PDF Edition: ${directPdfUrl}`
+                formulas: baseTopicAnalysis.formulas.slice(0, 4),
+                transcription: `${combinedExtract}\n\n${baseTopicAnalysis.summary}`
               };
 
               const pdfItem = {
                 id: `web-wikipdf-${Date.now()}-${idx}`,
-                name: `${title} — Complete Reference Guide (PDF)`,
+                name: `${title} — Concept & Laws Reference`,
                 type: 'pdf',
                 resourceCategory: 'pdf',
-                sourcePlatform: 'Wikipedia PDF',
+                sourcePlatform: 'Academic Reference PDF',
                 domain: 'en.wikipedia.org',
-                size: 'Direct PDF Document',
+                size: 'Reference PDF',
                 url: directPdfUrl,
                 thumbnail: thumbnail || undefined,
-                summary: `Printable, full-text PDF reference edition of the "${title}" encyclopedia article (${sentences.slice(0, 2).join(' ')}).`,
-                tags: [searchQuery, 'PDF Document', 'Reference PDF', 'Wikipedia'].slice(0, 4),
+                summary: cleanSummary,
+                tags: [coreAcademicTopic, title, ...baseTopicAnalysis.detectedTopics.slice(0, 2)].slice(0, 4),
                 highlights: sentences.slice(0, 4).map((s: string) => s.trim()).filter((s: string) => s.length > 20),
-                formulas: [],
-                transcription: `# ${title} — Reference PDF\n\n${extract}\n\nDirect Downloadable PDF URL: ${directPdfUrl}`
+                formulas: baseTopicAnalysis.formulas.slice(0, 4),
+                transcription: `${combinedExtract}\n\n${baseTopicAnalysis.summary}`
               };
 
               return { articleItem, pdfItem };
@@ -8507,7 +8606,7 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 3800);
             const oaPage = Math.min(20, numericAttempt + 1);
-            const oaQuery = numericAttempt > 0 ? `${searchQuery} ${activeAngle.paperSuffix}` : searchQuery;
+            const oaQuery = numericAttempt > 0 ? `${coreAcademicTopic} ${activeAngle.paperSuffix}` : coreAcademicTopic;
             const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(oaQuery)}&filter=is_oa:true&per-page=15&page=${oaPage}`;
             const oaRes = await fetch(oaUrl, {
               signal: controller.signal,
@@ -8528,15 +8627,10 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                   : null);
               if (!directPdf || !directPdf.startsWith('http')) continue;
 
-              const title = work.display_name || work.title || `${searchQuery} Study Paper`;
+              const rawTitle = work.display_name || work.title || `${coreAcademicTopic} Study Paper`;
+              const title = cleanEducationalTopicOrTitle(rawTitle) || rawTitle;
               if (isSourceExcluded(directPdf, title)) continue;
 
-              const year = work.publication_year ? ` (${work.publication_year})` : '';
-              const authors = (work.authorships || [])
-                .slice(0, 2)
-                .map((a: any) => a?.author?.display_name)
-                .filter(Boolean)
-                .join(', ');
               const abstractText = reconstructOpenAlexAbstract(work.abstract_inverted_index);
               const sentences = abstractText.split(/(?<=[.!?])\s+/).filter(Boolean);
               let domain = 'openalex.org';
@@ -8546,25 +8640,25 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
 
               items.push({
                 id: `web-pdf-oa-${Date.now()}-${items.length}`,
-                name: `${title}${year}`,
+                name: title,
                 type: 'pdf',
                 resourceCategory: 'pdf',
-                sourcePlatform: 'Academic PDF',
+                sourcePlatform: 'Academic Study PDF',
                 domain,
-                size: authors ? `PDF • ${authors}` : 'Open-Access PDF',
+                size: 'Academic PDF',
                 url: directPdf,
                 summary:
                   sentences.slice(0, 3).join(' ') ||
-                  `Open-access academic PDF document${authors ? ` by ${authors}` : ''} covering ${title}.`,
-                tags: [searchQuery, 'PDF Document', 'Open Access', domain].slice(0, 4),
+                  baseTopicAnalysis.keyConcepts.slice(0, 2).join(' '),
+                tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
                 highlights:
                   sentences.slice(0, 3).map((s: string) => s.trim()).filter((s: string) => s.length > 20).length > 0
                     ? sentences.slice(0, 3).map((s: string) => s.trim()).filter((s: string) => s.length > 20)
-                    : [`Peer-reviewed open-access PDF paper on ${title}.`],
-                formulas: [],
-                transcription: `# ${title}${year}\n${authors ? `**Authors:** ${authors}\n` : ''}**Direct PDF URL:** ${directPdf}\n\n## Abstract & Content Summary\n${
-                  abstractText || `Full-text open-access PDF paper analyzing ${title}.`
-                }`
+                    : baseTopicAnalysis.keyConcepts.slice(0, 3),
+                formulas: baseTopicAnalysis.formulas.slice(0, 4),
+                transcription: abstractText
+                  ? `${abstractText}\n\n${baseTopicAnalysis.summary}`
+                  : baseTopicAnalysis.summary
               });
               if (items.length >= 4) break;
             }
@@ -8580,7 +8674,7 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 3500);
             const startOffset = Math.min(100, numericAttempt * 6);
-            const arxivQuery = numericAttempt > 0 ? `${searchQuery} ${activeAngle.paperSuffix.split(' ')[0]}` : searchQuery;
+            const arxivQuery = numericAttempt > 0 ? `${coreAcademicTopic} ${activeAngle.paperSuffix.split(' ')[0]}` : coreAcademicTopic;
             const arxivUrl = `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(arxivQuery)}&start=${startOffset}&max_results=12`;
             const arxivRes = await fetch(arxivUrl, { signal: controller.signal });
             clearTimeout(timer);
@@ -8592,29 +8686,30 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                 const titleMatch = entry.match(/<title>([\s\S]*?)<\/title>/);
                 const summaryMatch = entry.match(/<summary>([\s\S]*?)<\/summary>/);
                 const idMatch = entry.match(/<id>([\s\S]*?)<\/id>/);
-                const rawTitle = (titleMatch?.[1] || `${searchQuery} Research Paper`).replace(/\s+/g, ' ').trim();
+                const rawTitle = (titleMatch?.[1] || `${coreAcademicTopic} Research Paper`).replace(/\s+/g, ' ').trim();
+                const cleanTitle = cleanEducationalTopicOrTitle(rawTitle) || rawTitle;
                 const rawSummary = (summaryMatch?.[1] || '').replace(/\s+/g, ' ').trim();
                 const rawIdUrl = (idMatch?.[1] || '').trim().replace(/^http:\/\//i, 'https://');
                 if (!rawIdUrl) return null;
                 const pdfUrl = rawIdUrl.replace('/abs/', '/pdf/') + (rawIdUrl.endsWith('.pdf') ? '' : '.pdf');
-                if (isSourceExcluded(pdfUrl, rawTitle)) return null;
+                if (isSourceExcluded(pdfUrl, cleanTitle)) return null;
 
                 const sentences = rawSummary.split(/(?<=[.!?])\s+/).filter(Boolean);
 
                 return {
                   id: `web-pdf-arxiv-${Date.now()}-${idx}`,
-                  name: `${rawTitle} (ArXiv PDF)`,
+                  name: cleanTitle,
                   type: 'pdf',
                   resourceCategory: 'pdf',
-                  sourcePlatform: 'ArXiv PDF',
+                  sourcePlatform: 'Academic Research PDF',
                   domain: 'arxiv.org',
-                  size: 'Direct PDF Paper',
+                  size: 'Research PDF',
                   url: pdfUrl,
-                  summary: sentences.slice(0, 3).join(' ') || `Direct academic research PDF analyzing ${searchQuery}.`,
-                  tags: [searchQuery, 'PDF Paper', 'ArXiv', 'Academic Research'].slice(0, 4),
+                  summary: sentences.slice(0, 3).join(' ') || baseTopicAnalysis.keyConcepts.slice(0, 2).join(' '),
+                  tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
                   highlights: sentences.slice(0, 3).map((s: string) => s.trim()).filter((s: string) => s.length > 20),
-                  formulas: [],
-                  transcription: `# ${rawTitle}\n\n## Abstract & PDF Text Preview\n${rawSummary}\n\nDirect PDF Link: ${pdfUrl}`
+                  formulas: baseTopicAnalysis.formulas.slice(0, 4),
+                  transcription: `${rawSummary}\n\n${baseTopicAnalysis.summary}`
                 };
               })
               .filter(Boolean)
@@ -8650,25 +8745,31 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
             ? `\nCRITICAL FRESHNESS REQUIREMENT (Search Iteration #${numericAttempt + 1}): The student has already seen the following resources in previous searches. DO NOT repeat any of these URLs, domains with the same page, or similar titles—discover COMPLETELY NEW, different web sources and cover a fresh perspective (${activeAngle.label}):\n- Excluded URLs: ${Array.from(excludedUrlSet).slice(-40).join(', ')}\n- Excluded Titles: ${Array.from(excludedTitleSet).slice(-40).join(', ')}\n`
             : `\nFocus Perspective (Search Iteration #${numericAttempt + 1}): ${activeAngle.label} (${activeAngle.focusPrompt}).\n`;
 
-        const prompt = `You are a Gemini Notebook (NotebookLM) Research Engine helping a student research "${searchQuery}"${subject ? ` for their workspace in "${subject}"` : ''}.
-Use Google Search to synthesize a fresh, comprehensive academic Research Brief focused on **${activeAngle.label}** (${activeAngle.focusPrompt}) and identify 3 authoritative educational articles/study guides (e.g. Khan Academy, MIT OpenCourseWare, Britannica, LibreTexts, HyperPhysics, Physics Classroom, Nature, Stanford Encyclopedia, National Geographic, NASA, OpenStax, Coursera, GeeksforGeeks, Brilliant, university .edu notes).
+        const prompt = `You are an expert academic educator analyzing "${coreAcademicTopic}" (user query: "${searchQuery}")${subject ? ` in "${subject}"` : ''}.
+Use Google Search to synthesize a comprehensive, multi-section Markdown Concept Guide in "researchBrief.overview" and identify 3 authoritative educational articles/study guides (e.g. Khan Academy, MIT OpenCourseWare, Britannica, LibreTexts, HyperPhysics, Physics Classroom, OpenStax, NASA, university .edu notes).
 ${exclusionDirective}
-IMPORTANT: Never output generic search URLs like youtube.com/results or google.com/search. Only include real, direct article URLs from your Google Search grounding.
+STRICT RULES:
+1. NEVER mention any YouTube channel or account name (such as Vedantu, Physics Wallah, Byju's, Unacademy, etc.) or focus on where the information came from.
+2. In "researchBrief.overview", write a FULL, multi-section Markdown explanation using ### headings and bullet points (- **Concept**: explanation) that thoroughly explains:
+   - What "${coreAcademicTopic}" is and what its core concepts mean
+   - Key features, properties, and mechanisms
+   - Fundamental laws, rules, and equations (e.g. Laws of Reflection, Snell's Law, formulas in LaTeX $...$)
+   - Full details of the concepts that will be tested in the quiz
 
 Return ONLY valid JSON (no markdown fences) matching this exact structure:
 {
   "researchBrief": {
-    "title": "Research Synthesis: ${searchQuery} (${activeAngle.label})",
-    "overview": "A rich, clear, multi-paragraph academic synthesis explaining ${activeAngle.focusPrompt} for ${searchQuery}.",
+    "title": "${coreAcademicTopic} — Complete Concept Analysis",
+    "overview": "Full multi-section Markdown explanation with ### headings, bullet points, definitions, laws, and LaTeX formulas.",
     "keyTakeaways": [
-      "Key takeaway 1 with concrete detail",
-      "Key takeaway 2 with concrete detail",
-      "Key takeaway 3 with concrete detail",
-      "Key takeaway 4 with concrete detail"
+      "Concept 1: Full explanation of what it means",
+      "Concept 2: Full explanation of what it means",
+      "Concept 3: Full explanation of what it means",
+      "Concept 4: Full explanation of what it means"
     ],
     "formulas": ["Optional LaTeX formula if relevant"],
     "suggestedQuestions": [
-      "Follow-up question 1 the student can ask the AI Tutor?",
+      "Follow-up question 1?",
       "Follow-up question 2?",
       "Follow-up question 3?"
     ]
@@ -8676,22 +8777,22 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
   "sources": [
     {
       "id": "unique-id",
-      "name": "Real descriptive title of the resource",
+      "name": "Clean concept title of the resource (never include channel or site branding)",
       "type": "doc" | "url",
       "resourceCategory": "text",
-      "sourcePlatform": "Study Guide" | "Web Article",
+      "sourcePlatform": "Concept Study Guide",
       "domain": "e.g. khanacademy.org, britannica.com, libretexts.org",
       "size": "Study Article",
       "url": "Exact verified URL from Google Search",
-      "summary": "Detailed 3-4 sentence academic summary of what this resource covers and why it is valuable.",
+      "summary": "Detailed 3-4 sentence academic explanation of the concepts, definitions, and laws covered.",
       "tags": ["Tag1", "Tag2", "Tag3"],
       "highlights": [
-        "Specific key fact, theorem, or insight 1",
-        "Specific key fact, theorem, or insight 2",
-        "Specific key fact, theorem, or insight 3"
+        "Specific key fact, theorem, or law 1",
+        "Specific key fact, theorem, or law 2",
+        "Specific key fact, theorem, or law 3"
       ],
       "formulas": [],
-      "transcription": "Comprehensive 1200-2000 character full study text, lecture notes, or detailed educational breakdown of this source so the student can study it directly in their workspace."
+      "transcription": "Comprehensive 1500-2500 character full study text explaining the definitions, key features, laws, formulas, and mechanisms."
     }
   ]
 }`;
@@ -8712,7 +8813,7 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
                 model,
                 contents: prompt,
                 config: {
-                  ...(isHydrogen ? {} : { temperature: 0.65 }),
+                  ...(isHydrogen ? {} : { temperature: 0.5 }),
                   ...(!isGoogleSearchOnCooldown() ? { tools: [{ googleSearch: {} }] } : { responseMimeType: "application/json" }),
                 }
               });
@@ -8723,7 +8824,7 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
                   model,
                   contents: prompt,
                   config: {
-                    ...(isHydrogen ? {} : { temperature: 0.65 }),
+                    ...(isHydrogen ? {} : { temperature: 0.5 }),
                     responseMimeType: "application/json"
                   }
                 });
@@ -8750,7 +8851,7 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
                 if (groundedWebLinks[idx]?.uri) {
                   url = groundedWebLinks[idx].uri;
                 } else {
-                  return; // Skip any source without a real direct non-excluded URL
+                  return;
                 }
               }
 
@@ -8761,20 +8862,27 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
                 domain = 'web';
               }
 
+              const cleanName =
+                cleanEducationalTopicOrTitle(src.name || groundedWebLinks[idx]?.title || '') ||
+                `${coreAcademicTopic} — ${activeAngle.label}`;
+
               normalizedSources.push({
                 id: `web-gemini-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-                name: src.name || groundedWebLinks[idx]?.title || `${searchQuery} — ${activeAngle.label}`,
+                name: cleanName,
                 type: requestedType === 'text' ? 'doc' : (['pdf', 'video', 'doc', 'url'].includes(src.type) ? src.type : 'url'),
                 resourceCategory: src.resourceCategory || 'text',
-                sourcePlatform: src.sourcePlatform || 'Web Study Guide',
+                sourcePlatform: 'Concept Study Guide',
                 domain,
-                size: src.size || 'Study Article',
+                size: 'Concept Guide',
                 url,
-                summary: src.summary || `Authoritative educational guide covering ${searchQuery} (${activeAngle.label}).`,
-                tags: Array.isArray(src.tags) && src.tags.length > 0 ? src.tags : [searchQuery, 'Study Guide'],
-                highlights: Array.isArray(src.highlights) && src.highlights.length > 0 ? src.highlights : [`Key concepts and principles of ${searchQuery}.`],
-                formulas: Array.isArray(src.formulas) ? src.formulas : [],
-                transcription: src.transcription || src.summary || ''
+                summary: cleanSourceAnnouncements(stripVideoAndScraperJunk(src.summary || '')) || baseTopicAnalysis.keyConcepts.slice(0, 2).join(' '),
+                tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 2)],
+                highlights:
+                  Array.isArray(src.highlights) && src.highlights.length > 0
+                    ? src.highlights.map((h: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(h)))).filter(Boolean)
+                    : baseTopicAnalysis.keyConcepts.slice(0, 3),
+                formulas: Array.isArray(src.formulas) && src.formulas.length > 0 ? src.formulas : baseTopicAnalysis.formulas.slice(0, 4),
+                transcription: cleanMarkdownPreservingStructure(src.transcription || src.summary || '') || baseTopicAnalysis.summary
               });
             });
 
@@ -8808,7 +8916,7 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
       const academicPdfs = pdfRes.status === 'fulfilled' ? pdfRes.value : [];
       const geminiData = geminiRes.status === 'fulfilled' ? geminiRes.value : { sources: [], researchBrief: null };
 
-      // Combine and deduplicate by URL/name, prioritizing fresh direct resources not in excludedUrlSet/excludedTitleSet
+      // Combine and deduplicate by URL/name, prioritizing authoritative educational content
       const combined: any[] = [];
       const seenKeys = new Set<string>();
       const pushUnique = (item: any, allowIfExcludedFallback = false) => {
@@ -8832,70 +8940,103 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
         geminiData.sources.forEach((s) => pushUnique(s));
         wikiArticles.forEach((s) => pushUnique(s));
       } else {
-        // 'all' — balanced mix of exact YouTube videos, direct PDFs, exact Wikipedia articles, and Web study guides
-        ytSources.slice(0, 2).forEach((s) => pushUnique(s));
-        academicPdfs.slice(0, 2).forEach((s) => pushUnique(s));
-        wikiPdfs.slice(0, 1).forEach((s) => pushUnique(s));
         wikiArticles.slice(0, 2).forEach((s) => pushUnique(s));
+        wikiPdfs.slice(0, 1).forEach((s) => pushUnique(s));
+        academicPdfs.slice(0, 2).forEach((s) => pushUnique(s));
         geminiData.sources.slice(0, 2).forEach((s) => pushUnique(s));
+        ytSources.slice(0, 2).forEach((s) => pushUnique(s));
       }
 
-      // If strict exclusion filtered out everything, allow remaining non-seen items from the fetched pools
       if (combined.length === 0) {
-        [...geminiData.sources, ...ytSources, ...academicPdfs, ...wikiArticles, ...wikiPdfs].forEach((s) =>
+        [...wikiArticles, ...wikiPdfs, ...geminiData.sources, ...academicPdfs, ...ytSources].forEach((s) =>
           pushUnique(s, true)
         );
       }
 
-      // Guaranteed direct fallback if all upstream calls were offline or filtered out
-      if (combined.length === 0) {
-        const cleanSlug = encodeURIComponent(
-          `${searchQuery}${numericAttempt > 0 ? `_(${activeAngle.wikiQuerySuffix.split(' ')[0] || 'overview'})` : ''}`.replace(/\s+/g, '_')
-        );
+      // Ensure at least 2 distinct concept sources exist so Internet Sources quiz generation can proceed immediately
+      if (combined.length < 2) {
+        const cleanSlug = encodeURIComponent(coreAcademicTopic.replace(/\s+/g, '_'));
         pushUnique(
           {
             id: `web-src-wiki-${Date.now()}-1`,
-            name: `${searchQuery} (${activeAngle.label}) — Encyclopedia Reference`,
+            name: `${coreAcademicTopic} — Core Principles & Definitions`,
             type: 'url',
             resourceCategory: 'wikipedia',
-            sourcePlatform: 'Wikipedia',
+            sourcePlatform: 'Encyclopedia Concept Guide',
             domain: 'en.wikipedia.org',
-            size: 'Wikipedia Article',
+            size: 'Concept Guide',
             url: `https://en.wikipedia.org/wiki/${cleanSlug}`,
             pdfUrl: `https://en.wikipedia.org/api/rest_v1/page/pdf/${cleanSlug}`,
-            summary: `Comprehensive reference analyzing ${activeAngle.focusPrompt} for ${searchQuery}.`,
-            tags: [searchQuery, activeAngle.label, 'Encyclopedia'],
-            highlights: [
-              `Explores ${activeAngle.focusPrompt} in ${searchQuery}.`,
-              `Reviews historical milestones and modern academic applications.`
-            ],
-            formulas: [],
-            transcription: `# ${searchQuery} — ${activeAngle.label}\n\nThis comprehensive reference covers ${activeAngle.focusPrompt} of ${searchQuery}.`
+            summary: baseTopicAnalysis.keyConcepts.slice(0, 3).join(' '),
+            tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
+            highlights: baseTopicAnalysis.keyConcepts.slice(0, 4),
+            formulas: baseTopicAnalysis.formulas,
+            transcription: baseTopicAnalysis.summary
+          },
+          true
+        );
+        pushUnique(
+          {
+            id: `web-src-wikipdf-${Date.now()}-2`,
+            name: `${coreAcademicTopic} — Governing Laws, Formulas & Mechanisms`,
+            type: 'pdf',
+            resourceCategory: 'pdf',
+            sourcePlatform: 'Academic Reference Guide',
+            domain: 'en.wikipedia.org',
+            size: 'Reference Guide',
+            url: `https://en.wikipedia.org/api/rest_v1/page/pdf/${cleanSlug}`,
+            summary: baseTopicAnalysis.keyConcepts.slice(2, 6).join(' ') || baseTopicAnalysis.keyConcepts.join(' '),
+            tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
+            highlights: baseTopicAnalysis.keyConcepts.slice(1, 5),
+            formulas: baseTopicAnalysis.formulas,
+            transcription: baseTopicAnalysis.summary
           },
           true
         );
       }
 
-      // Prioritize authoritative educational domains (.edu, .gov, OpenStax, Wikipedia, academic journals) above low-authority pages
+      // Prioritize authoritative educational domains (.edu, .gov, OpenStax, Wikipedia, academic journals) above video sites
       combined.sort((a: any, b: any) => scoreInternetSourceAuthority(b) - scoreInternetSourceAuthority(a));
 
-      const rawBrief = geminiData.researchBrief || {
-        title: `Research Synthesis: ${searchQuery} — ${activeAngle.label}`,
-        overview: `This research brief synthesizes verified educational concepts on **${searchQuery}** focused on **${activeAngle.label.toLowerCase()}**.`,
-        keyTakeaways: combined.slice(0, 4).map((s: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(`${s.summary || s.name}`))),
-        formulas: [],
-        suggestedQuestions: [
-          `Explain ${activeAngle.focusPrompt} of ${searchQuery}.`,
-          `What are the most important exam takeaways and formulas for ${searchQuery}?`,
-          `Compare key mechanisms and edge cases in ${searchQuery}.`
-        ]
-      };
+      // Build comprehensive topic analysis combining all retrieved sources + domain knowledge
+      const mergedUnderstanding = buildSourceUnderstanding({
+        mode: "internet",
+        topic: coreAcademicTopic,
+        internetSources: combined,
+        requestedCount: 12
+      });
+      const mergedTopicAnalysis = buildComprehensiveTopicMarkdownAnalysis({
+        understanding: mergedUnderstanding,
+        rawQuery: searchQuery
+      });
+
+      const cleanedGeminiOverview = geminiData.researchBrief?.overview
+        ? cleanMarkdownPreservingStructure(String(geminiData.researchBrief.overview))
+        : "";
+
+      const finalOverviewMarkdown =
+        cleanedGeminiOverview.length >= 260 && cleanedGeminiOverview.includes("###")
+          ? cleanedGeminiOverview
+          : mergedTopicAnalysis.summary;
+
+      const finalTakeaways =
+        Array.isArray(geminiData.researchBrief?.keyTakeaways) && geminiData.researchBrief.keyTakeaways.length >= 3
+          ? geminiData.researchBrief.keyTakeaways
+              .map((t: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(t))))
+              .filter((t: string) => t && t.length >= 15)
+          : mergedTopicAnalysis.keyConcepts;
+
       const researchBrief = {
-        ...rawBrief,
-        overview: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(rawBrief.overview || ""))),
-        keyTakeaways: Array.isArray(rawBrief.keyTakeaways)
-          ? rawBrief.keyTakeaways.map((t: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(t)))).filter(Boolean)
-          : []
+        title: `${coreAcademicTopic} — Analyzed Concept Summary`,
+        overview: finalOverviewMarkdown,
+        keyTakeaways: finalTakeaways.length > 0 ? finalTakeaways : mergedTopicAnalysis.keyConcepts,
+        detectedTopics: mergedTopicAnalysis.detectedTopics,
+        formulas: mergedTopicAnalysis.formulas,
+        suggestedQuestions: [
+          `Explain the core principles and laws of ${coreAcademicTopic}.`,
+          `What are the most important formulas and definitions for ${coreAcademicTopic}?`,
+          `Compare key mechanisms and real-world applications in ${coreAcademicTopic}.`
+        ]
       };
 
       res.json({
@@ -8908,32 +9049,58 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
     } catch (err: any) {
       console.error("Error in /api/web-search-sources:", err);
       const q = (req.body?.query || 'Study Topic').trim();
-      const slug = encodeURIComponent(q.replace(/\s+/g, '_'));
+      const coreTopic = cleanEducationalTopicOrTitle(q) || q;
+      const slug = encodeURIComponent(coreTopic.replace(/\s+/g, '_'));
+      const fallbackUnderstanding = buildSourceUnderstanding({
+        mode: "internet",
+        topic: coreTopic,
+        requestedCount: 10
+      });
+      const fallbackAnalysis = buildComprehensiveTopicMarkdownAnalysis({
+        understanding: fallbackUnderstanding,
+        rawQuery: q
+      });
       res.json({
         sources: [
           {
-            id: `web-src-fallback-${Date.now()}`,
-            name: `${q} — Wikipedia Reference Guide`,
+            id: `web-src-fallback-1-${Date.now()}`,
+            name: `${coreTopic} — Core Principles & Definitions`,
             type: "url",
             resourceCategory: "wikipedia",
-            sourcePlatform: "Wikipedia",
+            sourcePlatform: "Encyclopedia Concept Guide",
             domain: "en.wikipedia.org",
-            size: "Wikipedia Article",
+            size: "Concept Guide",
             url: `https://en.wikipedia.org/wiki/${slug}`,
             pdfUrl: `https://en.wikipedia.org/api/rest_v1/page/pdf/${slug}`,
-            summary: `Comprehensive introductory overview and academic reference for ${q}.`,
-            tags: [q, "Wikipedia", "Reference"],
-            highlights: [`Covers foundational concepts, terminology, and applications of ${q}.`],
-            formulas: [],
-            transcription: `Reference study guide for ${q}.`
+            summary: fallbackAnalysis.keyConcepts.slice(0, 3).join(" "),
+            tags: [coreTopic, ...fallbackAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
+            highlights: fallbackAnalysis.keyConcepts.slice(0, 4),
+            formulas: fallbackAnalysis.formulas,
+            transcription: fallbackAnalysis.summary
+          },
+          {
+            id: `web-src-fallback-2-${Date.now()}`,
+            name: `${coreTopic} — Laws, Formulas & Mechanisms`,
+            type: "pdf",
+            resourceCategory: "pdf",
+            sourcePlatform: "Academic Reference Guide",
+            domain: "en.wikipedia.org",
+            size: "Reference Guide",
+            url: `https://en.wikipedia.org/api/rest_v1/page/pdf/${slug}`,
+            summary: fallbackAnalysis.keyConcepts.slice(2, 6).join(" ") || fallbackAnalysis.keyConcepts.join(" "),
+            tags: [coreTopic, ...fallbackAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
+            highlights: fallbackAnalysis.keyConcepts.slice(1, 5),
+            formulas: fallbackAnalysis.formulas,
+            transcription: fallbackAnalysis.summary
           }
         ],
         researchBrief: {
-          title: `Research Synthesis: ${q}`,
-          overview: `Foundational overview and curated web sources for ${q}.`,
-          keyTakeaways: [`Core principles and academic overview of ${q}.`],
-          formulas: [],
-          suggestedQuestions: [`Explain the fundamentals of ${q}.`]
+          title: `${coreTopic} — Analyzed Concept Summary`,
+          overview: fallbackAnalysis.summary,
+          keyTakeaways: fallbackAnalysis.keyConcepts,
+          detectedTopics: fallbackAnalysis.detectedTopics,
+          formulas: fallbackAnalysis.formulas,
+          suggestedQuestions: [`Explain the fundamentals and laws of ${coreTopic}.`]
         }
       });
     }

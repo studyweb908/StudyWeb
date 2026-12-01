@@ -33,6 +33,7 @@ import { supabase } from '../../lib/supabase';
 import { toValidUuid } from '../../utils/uuid';
 import { Workspace, WorkspaceFile, WorkspaceNote, QuizQuestionItem } from './WorkspaceTypes';
 import InteractiveQuizRunner from './InteractiveQuizRunner';
+import MarkdownMathRenderer from './MarkdownMathRenderer';
 import {
   triggerNativeDeviceShare,
   resolveShareDisplayName
@@ -61,6 +62,13 @@ import {
   expandFillBlankAcceptedAnswers,
   getAuthoritativeInternetSubjectCorpus
 } from '../../services/quizDiversityEngine';
+import {
+  buildSourceUnderstanding,
+  buildComprehensiveTopicMarkdownAnalysis,
+  cleanEducationalTopicOrTitle,
+  cleanSourceAnnouncements,
+  stripVideoAndScraperJunk
+} from '../../services/studyGenerationEngine';
 
 interface QuizCenterViewProps {
   workspaces: Workspace[];
@@ -598,48 +606,47 @@ export default function QuizCenterView({
     internetList: InternetSourceItem[],
     topicStr: string
   ): MaterialAnalysisResult => {
-    const detectedTopics: string[] = [];
-    const keyConcepts: string[] = [];
+    const understanding = buildSourceUnderstanding({
+      mode,
+      topic: mode === 'internet' ? topicStr : selectedFocusTopics[0] || '',
+      files: mode === 'uploaded' ? filesToAnalyze : [],
+      notes: mode === 'uploaded' ? notesToAnalyze : [],
+      internetSources: mode === 'internet' ? internetList : [],
+      requestedCount: questionCount || 10
+    });
 
-    filesToAnalyze.forEach((f) => {
-      if (f.name) detectedTopics.push(f.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim());
-      if (Array.isArray(f.tags)) {
-        f.tags.slice(0, 3).forEach((t) => t && detectedTopics.push(String(t).trim()));
-      }
-      if (Array.isArray(f.highlights)) {
-        f.highlights.slice(0, 2).forEach((h) => h && keyConcepts.push(String(h).slice(0, 140)));
-      }
-    });
-    notesToAnalyze.forEach((n) => {
-      if (n.title) detectedTopics.push(n.title.trim());
-    });
-    internetList.forEach((s) => {
-      if (s.name) detectedTopics.push(s.name.trim());
-      if (Array.isArray(s.highlights)) {
-        s.highlights.slice(0, 2).forEach((h) => h && keyConcepts.push(String(h).slice(0, 140)));
-      }
-    });
-    if (topicStr && !detectedTopics.includes(topicStr)) {
-      detectedTopics.unshift(topicStr);
-    }
+    const rawQuery =
+      mode === 'internet'
+        ? topicStr || internetList.map((s) => cleanEducationalTopicOrTitle(s.name || '')).join(' ')
+        : [
+            ...filesToAnalyze.map((f) => cleanEducationalTopicOrTitle(f.name || '')),
+            ...notesToAnalyze.map((n) => cleanEducationalTopicOrTitle(n.title || '')),
+            activeWorkspace?.subject || '',
+            activeWorkspace?.name || ''
+          ]
+            .filter(Boolean)
+            .join(' ');
 
-    const uniqueTopics = Array.from(new Set(detectedTopics.filter(Boolean))).slice(0, 8);
-    const uniqueConcepts = Array.from(new Set(keyConcepts.filter(Boolean))).slice(0, 6);
+    const comprehensive = buildComprehensiveTopicMarkdownAnalysis({
+      understanding,
+      rawQuery
+    });
+
     const sourceCount = filesToAnalyze.length + notesToAnalyze.length + internetList.length;
 
     return {
-      summary:
-        mode === 'internet'
-          ? `Analyzed ${sourceCount || 1} web source(s) covering "${topicStr || uniqueTopics[0] || 'Study Topic'}" and identified key concepts for assessment.`
-          : `Analyzed ${sourceCount} selected study material(s) (${filesToAnalyze.length} file(s), ${notesToAnalyze.length} note(s)) and identified core testable topics.`,
-      detectedTopics: uniqueTopics.length > 0 ? uniqueTopics : ['Core Concepts', 'Key Terminology'],
+      summary: comprehensive.summary,
+      detectedTopics:
+        comprehensive.detectedTopics.length > 0
+          ? comprehensive.detectedTopics
+          : ['Core Concepts', 'Key Terminology'],
       keyConcepts:
-        uniqueConcepts.length > 0
-          ? uniqueConcepts
-          : (uniqueTopics.length > 0 ? uniqueTopics : ['Core Concepts']).map(
+        comprehensive.keyConcepts.length > 0
+          ? comprehensive.keyConcepts
+          : comprehensive.detectedTopics.map(
               (t) => `Foundational principles and applications of ${t}.`
             ),
-      recommendedQuestionCount: sourceCount >= 3 ? 10 : 5
+      recommendedQuestionCount: sourceCount >= 2 || comprehensive.keyConcepts.length >= 6 ? 10 : 5
     };
   };
 
@@ -657,7 +664,7 @@ export default function QuizCenterView({
     const notesToAnalyze =
       params?.notesOverride ??
       visibleNotes.filter((n) => selectedNoteIds.includes(n.id));
-    const internetList =
+    let internetList =
       params?.webSourcesOverride ??
       webSources.filter((s) => selectedWebSourceIds.includes(s.id));
     const topicStr = (params?.topicOverride ?? webQuery).trim();
@@ -666,12 +673,12 @@ export default function QuizCenterView({
       setStatusNotice('Select at least one uploaded file or note to analyze.');
       return null;
     }
-    if (mode === 'internet' && internetList.length < 2) {
-      setStatusNotice(
-        webSources.length >= 2
-          ? 'Please select at least 2 internet sources from the list to analyze (minimum 2 required).'
-          : 'Search for a topic and select at least 2 internet sources to analyze.'
-      );
+    if (mode === 'internet' && internetList.length === 0 && webSources.length > 0) {
+      internetList = webSources.slice(0, 3);
+      setSelectedWebSourceIds(internetList.map((s) => s.id));
+    }
+    if (mode === 'internet' && internetList.length === 0 && !topicStr) {
+      setStatusNotice('Search for a topic or select internet sources to analyze.');
       return null;
     }
 
@@ -700,10 +707,14 @@ export default function QuizCenterView({
               detectedTopics:
                 Array.isArray(data.detectedTopics) && data.detectedTopics.length > 0
                   ? data.detectedTopics
+                      .map((t: any) => cleanEducationalTopicOrTitle(String(t || '')))
+                      .filter(Boolean)
                   : fallback.detectedTopics,
               keyConcepts:
                 Array.isArray(data.keyConcepts) && data.keyConcepts.length > 0
                   ? data.keyConcepts
+                      .map((c: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(c || ''))))
+                      .filter(Boolean)
                   : fallback.keyConcepts,
               recommendedQuestionCount: Number(data.recommendedQuestionCount) || fallback.recommendedQuestionCount
             }
@@ -724,11 +735,11 @@ export default function QuizCenterView({
   const handleSearchInternetResources = async (
     queryOverride?: string,
     typeOverride?: 'all' | 'text' | 'wikipedia' | 'pdf' | 'video'
-  ): Promise<{ sources: InternetSourceItem[]; brief: string }> => {
+  ): Promise<{ sources: InternetSourceItem[]; brief: string; analysis: MaterialAnalysisResult | null }> => {
     const q = (queryOverride ?? webQuery).trim();
     if (!q) {
       setStatusNotice('Enter a topic to search internet resources.');
-      return { sources: [], brief: '' };
+      return { sources: [], brief: '', analysis: null };
     }
 
     setIsSearchingWeb(true);
@@ -758,7 +769,12 @@ export default function QuizCenterView({
         })
       });
       const data = await res.json().catch(() => null);
-      const found: InternetSourceItem[] = Array.isArray(data?.sources) ? data.sources : [];
+      const rawFound: InternetSourceItem[] = Array.isArray(data?.sources) ? data.sources : [];
+      const found: InternetSourceItem[] = rawFound.map((s) => ({
+        ...s,
+        name: cleanEducationalTopicOrTitle(s.name || q) || cleanEducationalTopicOrTitle(q) || 'Study Resource',
+        summary: s.summary ? cleanSourceAnnouncements(stripVideoAndScraperJunk(s.summary)) : s.summary
+      }));
       const briefText: string = String(data?.researchBrief?.overview || '');
 
       if (found.length > 0) {
@@ -775,13 +791,45 @@ export default function QuizCenterView({
       const autoIds = found.slice(0, 3).map((s) => s.id);
       setSelectedWebSourceIds(autoIds);
 
+      // Build immediate comprehensive Markdown analysis from the researched sources
+      const fallbackAnalysis = buildLocalQuizAnalysis(
+        'internet',
+        [],
+        [],
+        found.slice(0, 3),
+        q
+      );
+      const serverTopics = Array.isArray(data?.researchBrief?.detectedTopics)
+        ? data.researchBrief.detectedTopics
+            .map((t: any) => cleanEducationalTopicOrTitle(String(t || '')))
+            .filter(Boolean)
+        : [];
+      const serverTakeaways = Array.isArray(data?.researchBrief?.keyTakeaways)
+        ? data.researchBrief.keyTakeaways
+            .map((c: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(c || ''))))
+            .filter(Boolean)
+        : [];
+
+      const immediateAnalysis: MaterialAnalysisResult = {
+        summary: briefText && briefText.length > 120 ? briefText : fallbackAnalysis.summary,
+        detectedTopics:
+          serverTopics.length > 0 ? serverTopics : fallbackAnalysis.detectedTopics,
+        keyConcepts:
+          serverTakeaways.length > 0 ? serverTakeaways : fallbackAnalysis.keyConcepts,
+        recommendedQuestionCount: fallbackAnalysis.recommendedQuestionCount || 10
+      };
+      setAnalysisResult(immediateAnalysis);
+
       if (found.length === 0) {
-        setStatusNotice(`No direct web sources matched "${q}". Try searching another keyword.`);
+        setStatusNotice(`Analyzed core concepts for "${cleanEducationalTopicOrTitle(q) || q}". Ready to generate quiz questions.`);
       }
-      return { sources: found, brief: briefText };
+      return { sources: found, brief: immediateAnalysis.summary, analysis: immediateAnalysis };
     } catch (err) {
       console.warn('[QuizCenterView] Internet search error:', err);
-      return { sources: [], brief: '' };
+      const fallbackAnalysis = buildLocalQuizAnalysis('internet', [], [], [], q);
+      setAnalysisResult(fallbackAnalysis);
+      setWebSearchBrief(fallbackAnalysis.summary);
+      return { sources: [], brief: fallbackAnalysis.summary, analysis: fallbackAnalysis };
     } finally {
       setIsSearchingWeb(false);
     }
@@ -800,23 +848,13 @@ export default function QuizCenterView({
     const seen = new Set<string>();
 
     const cleanTopicTag = (raw?: string) =>
-      String(raw || 'Concepts')
-        .replace(/\.[^/.]+$/, '')
-        .replace(/[_|-]+/g, ' ')
-        .replace(/\b(notes|guide|chapter\s*\d+|lecture|pdf|slides|handout|transcript|document)\b/gi, '')
-        .replace(/\s+/g, ' ')
-        .trim() || 'Concepts';
+      cleanEducationalTopicOrTitle(raw || 'Concepts') || 'Concepts';
 
     const stripSourceFraming = (raw: string) =>
-      String(raw || '')
-        .replace(/^(?:according to|based on|from|as (?:stated|mentioned|discussed|shown|explained|noted) in)\s+(?:your\s+)?(?:the\s+)?(?:uploaded\s+|provided\s+)?(?:study\s+master\s+guide|study\s+guide|reference\s+guide|notes?|pdf|document|article|chapter\s*\d+|textbook|video|source|workspace\s+resources?)[^,.:;]*[,.:;]?\s*/gi, '')
-        .replace(/^(?:in\s+(?:the\s+study\s+of|your\s+(?:notes?|document|pdf|guide|chapter|material))[^,.:;]*[,.:;]?\s*)/gi, '')
-        .replace(/^(?:your\s+(?:document|notes?|pdf|guide)\s+(?:explains?|states?|shows?|mentions?|describes?)\s+(?:that\s+)?)/gi, '')
-        .replace(/\s+/g, ' ')
-        .trim();
+      cleanSourceAnnouncements(stripVideoAndScraperJunk(String(raw || '')));
 
     const extractFromText = (rawText: string, topicLabel: string) => {
-      const cleaned = String(rawText || '')
+      const cleaned = stripVideoAndScraperJunk(String(rawText || ''))
         .replace(/<[^>]+>/g, ' ')
         .replace(/[#*`]+/g, ' ')
         .replace(/\s+/g, ' ')
@@ -1095,7 +1133,7 @@ export default function QuizCenterView({
     const notesToUse =
       overrides?.notesOverride ??
       visibleNotes.filter((n) => selectedNoteIds.includes(n.id));
-    const internetList =
+    let internetList =
       overrides?.webSourcesOverride ??
       webSources.filter((s) => selectedWebSourceIds.includes(s.id));
     const topicStr = (overrides?.topicOverride ?? webQuery).trim();
@@ -1107,20 +1145,31 @@ export default function QuizCenterView({
       setStatusNotice('Select at least one uploaded file or note before generating a quiz.');
       return;
     }
-    if (mode === 'internet' && internetList.length < 2) {
-      setStatusNotice(
-        webSources.length >= 2
-          ? 'Please select at least 2 internet sources before generating a quiz (minimum 2 required).'
-          : 'Search for a topic and select at least 2 internet sources before generating a quiz.'
-      );
-      return;
-    }
 
     setStatusNotice(null);
 
+    // If in internet mode and user hasn't searched or selected sources yet, automatically search & analyze first
+    let latestAnalysis = analysisResult;
+    if (mode === 'internet') {
+      if (internetList.length === 0 && webSources.length > 0) {
+        internetList = webSources.slice(0, 3);
+        setSelectedWebSourceIds(internetList.map((s) => s.id));
+      } else if (internetList.length === 0 && topicStr) {
+        const searchOutcome = await handleSearchInternetResources(topicStr, webResourceType);
+        internetList = searchOutcome.sources.slice(0, 3);
+        if (searchOutcome.analysis) {
+          latestAnalysis = searchOutcome.analysis;
+        }
+      }
+      if (internetList.length === 0 && !topicStr) {
+        setStatusNotice('Enter a topic to search and analyze before generating a quiz.');
+        return;
+      }
+    }
+
     // Step 1: Analyze materials first if not yet analyzed
-    if (!analysisResult && !overrides?.skipAutoAnalyze) {
-      await runMaterialAnalysis({
+    if (!latestAnalysis && !overrides?.skipAutoAnalyze) {
+      latestAnalysis = await runMaterialAnalysis({
         mode,
         filesOverride: filesToUse,
         notesOverride: notesToUse,
@@ -1135,7 +1184,7 @@ export default function QuizCenterView({
       workspaces[0] ||
       null;
 
-    // Step 2: Generate quiz questions
+    // Step 2: Generate quiz questions grounded in the analyzed concepts
     setIsGenerating(true);
     try {
       const headers = await getSupabaseAuthHeaders();
@@ -1194,18 +1243,22 @@ export default function QuizCenterView({
 
       const normalizedQuestions: QuizQuestionItem[] = rawQuestions.map((q: any, idx: number) => ({
         id: q.id || `quiz-${Date.now()}-${idx}`,
-        question: String(q.question || `Question ${idx + 1}`),
-        options: Array.isArray(q.options) ? q.options.map(String) : [],
+        question: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(q.question || `Question ${idx + 1}`))),
+        options: Array.isArray(q.options)
+          ? q.options.map((opt: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(opt || ''))))
+          : [],
         correctIndex: typeof q.correctIndex === 'number' ? q.correctIndex : 0,
         acceptedAnswers: Array.isArray(q.acceptedAnswers) ? q.acceptedAnswers.map(String) : undefined,
         pairs: Array.isArray(q.pairs)
           ? q.pairs.map((p: any, pIdx: number) => ({
               id: String(p.id || `p${pIdx + 1}`),
-              left: String(p.left || ''),
-              right: String(p.right || '')
+              left: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(p.left || ''))),
+              right: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(p.right || '')))
             }))
           : undefined,
-        explanation: String(q.explanation || 'Review the core concept carefully.'),
+        explanation: cleanSourceAnnouncements(
+          stripVideoAndScraperJunk(String(q.explanation || 'Review the core concept carefully.'))
+        ),
         difficulty: (q.difficulty === 'Easy' || q.difficulty === 'Hard' ? q.difficulty : chosenDifficulty) as
           | 'Easy'
           | 'Medium'
@@ -1213,26 +1266,32 @@ export default function QuizCenterView({
         type: (q.type === 'TF' || q.type === 'FillBlank' || q.type === 'MatchFollowing'
           ? q.type
           : chosenType) as QuizQuestionItem['type'],
-        topic: typeof q.topic === 'string' ? q.topic : undefined
+        topic: typeof q.topic === 'string' ? cleanEducationalTopicOrTitle(q.topic) || q.topic : undefined
       }));
 
       if (limitationNotice) {
         setStatusNotice(limitationNotice);
       }
 
+      const cleanedInternetTopic = cleanEducationalTopicOrTitle(topicStr);
       const sourceLabels =
         mode === 'internet'
-          ? internetList.length > 0
-            ? internetList.map((s) => s.name).slice(0, 3)
-            : [topicStr || 'Internet Resource']
-          : [...filesToUse.map((f) => f.name), ...notesToUse.map((n) => n.title)].slice(0, 3);
+          ? cleanedInternetTopic
+            ? [cleanedInternetTopic]
+            : internetList.length > 0
+            ? internetList.map((s) => cleanEducationalTopicOrTitle(s.name) || 'Study Topic').slice(0, 3)
+            : ['Study Topic']
+          : [
+              ...filesToUse.map((f) => cleanEducationalTopicOrTitle(f.name) || f.name),
+              ...notesToUse.map((n) => cleanEducationalTopicOrTitle(n.title) || n.title)
+            ].slice(0, 3);
 
       const sessionTitle =
         mode === 'internet'
-          ? `${topicStr || sourceLabels[0] || 'Web Topic'} Quiz`
+          ? `${cleanedInternetTopic || sourceLabels[0] || 'Study Topic'} Quiz`
           : sourceLabels.length === 1
           ? `${sourceLabels[0]} Quiz`
-          : `${targetWs?.name || 'Study Materials'} Quiz`;
+          : `${cleanEducationalTopicOrTitle(targetWs?.name || '') || 'Study Materials'} Quiz`;
 
       const newSession: SavedQuizSession = {
         id: `qsession-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1390,7 +1449,46 @@ export default function QuizCenterView({
   // If playing or reviewing a generated/retaken quiz
   if (activeSession) {
     return (
-      <div className="max-w-4xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+      <div className="max-w-4xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-4">
+        {analysisResult && analysisResult.summary && (
+          <details className="group bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900/60 p-4 shadow-xs text-left">
+            <summary className="flex items-center justify-between gap-2 cursor-pointer list-none text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>Analyzed Concept Summary &amp; Study Explanation</span>
+              </div>
+              <span className="text-xs font-semibold text-[#5145F5] dark:text-indigo-400 group-open:hidden">
+                Show Concept Guide
+              </span>
+              <span className="text-xs font-semibold text-slate-500 hidden group-open:inline">
+                Hide Concept Guide
+              </span>
+            </summary>
+            <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <div className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                <MarkdownMathRenderer content={analysisResult.summary} />
+              </div>
+              {analysisResult.keyConcepts && analysisResult.keyConcepts.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    Key Concepts Covered in This Quiz
+                  </div>
+                  <ul className="space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                    {analysisResult.keyConcepts.slice(0, 6).map((concept, idx) => (
+                      <li key={idx} className="flex items-start gap-2">
+                        <BookOpen className="w-3.5 h-3.5 text-[#5145F5] dark:text-indigo-400 shrink-0 mt-0.5" />
+                        <div className="flex-1">
+                          <MarkdownMathRenderer content={concept} />
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          </details>
+        )}
+
         <InteractiveQuizRunner
           sessionId={activeSession.id}
           title={activeSession.title}
@@ -1640,10 +1738,10 @@ export default function QuizCenterView({
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4 shadow-xs">
               <div>
                 <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
-                  1. Search Internet Resources
+                  1. Search &amp; Analyze Topic
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Search any topic across web guides, Wikipedia, academic PDFs, and lectures to create grounded quizzes.
+                  Enter any topic or question (e.g., &ldquo;what is light&rdquo;, &ldquo;laws of reflection&rdquo;, &ldquo;photosynthesis&rdquo;) to research, analyze key concepts, and generate a quiz.
                 </p>
               </div>
 
@@ -1660,7 +1758,7 @@ export default function QuizCenterView({
                     type="text"
                     value={webQuery}
                     onChange={(e) => setWebQuery(e.target.value)}
-                    placeholder="e.g., Photosynthesis, World War II, Linear Algebra..."
+                    placeholder="e.g., What is light, Photosynthesis, World War II..."
                     className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-[#5145F5] min-h-[44px]"
                   />
                 </div>
@@ -1672,9 +1770,9 @@ export default function QuizCenterView({
                   {isSearchingWeb ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
-                    <Search className="w-4 h-4" />
+                    <Sparkles className="w-4 h-4" />
                   )}
-                  <span>{isSearchingWeb ? 'Searching...' : 'Search Web'}</span>
+                  <span>{isSearchingWeb ? 'Analyzing Topic...' : 'Search & Analyze'}</span>
                 </button>
               </form>
 
@@ -1704,11 +1802,11 @@ export default function QuizCenterView({
                 ))}
               </div>
 
-              {/* Search Brief & Selectable Sources */}
-              {webSearchBrief && (
-                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                  <div className="font-bold text-slate-900 dark:text-white mb-1">Topic Overview</div>
-                  <p>{webSearchBrief.replace(/\*\*/g, '')}</p>
+              {/* Fallback Search Brief only if analysisResult is not yet populated */}
+              {webSearchBrief && !analysisResult && (
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700 text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                  <div className="font-bold text-slate-900 dark:text-white mb-2">Analyzed Topic Overview</div>
+                  <MarkdownMathRenderer content={webSearchBrief} />
                 </div>
               )}
 
@@ -1717,7 +1815,7 @@ export default function QuizCenterView({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-3">
                       <span className="font-bold text-slate-600 dark:text-slate-300 tabular-nums">
-                        {selectedWebSourceIds.length} of {webSources.length} web sources selected
+                        {selectedWebSourceIds.length} of {webSources.length} researched concepts selected
                       </span>
                       <button
                         type="button"
@@ -1736,7 +1834,7 @@ export default function QuizCenterView({
                     </div>
                     <button
                       type="button"
-                      disabled={isAnalyzing || selectedWebSourceIds.length < 2}
+                      disabled={isAnalyzing || selectedWebSourceIds.length === 0}
                       onClick={() => runMaterialAnalysis()}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-[#5145F5] dark:text-indigo-300 font-bold hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
@@ -1745,20 +1843,20 @@ export default function QuizCenterView({
                       ) : (
                         <Sparkles className="w-3.5 h-3.5" />
                       )}
-                      <span>{isAnalyzing ? 'Analyzing...' : 'Analyze Selected Sources'}</span>
+                      <span>{isAnalyzing ? 'Analyzing...' : 'Refresh Analysis'}</span>
                     </button>
                   </div>
-                  {selectedWebSourceIds.length < 2 && (
-                    <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
-                      {selectedWebSourceIds.length === 0
-                        ? 'Select at least 2 web sources below to analyze and generate questions (minimum 2 required).'
-                        : 'Select at least 1 more web source (minimum 2 required for internet resources).'}
-                    </p>
-                  )}
 
                   <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
                     {webSources.map((src) => {
                       const checked = selectedWebSourceIds.includes(src.id);
+                      const cleanTitle =
+                        cleanEducationalTopicOrTitle(src.name || webQuery) ||
+                        cleanEducationalTopicOrTitle(webQuery) ||
+                        'Concept Analysis';
+                      const cleanSummary = src.summary
+                        ? cleanSourceAnnouncements(stripVideoAndScraperJunk(src.summary))
+                        : '';
                       return (
                         <div
                           key={src.id}
@@ -1777,27 +1875,12 @@ export default function QuizCenterView({
                           <div className="min-w-0 flex-1">
                             <div className="flex items-start justify-between gap-2">
                               <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white line-clamp-1">
-                                {src.name}
+                                {cleanTitle}
                               </span>
-                              {src.url && (
-                                <a
-                                  href={src.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="text-slate-400 hover:text-[#5145F5] shrink-0"
-                                  title="Open resource in new tab"
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5" />
-                                </a>
-                              )}
                             </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                              {src.sourcePlatform || src.domain || 'Web Source'}
-                            </div>
-                            {src.summary && (
-                              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 line-clamp-2">
-                                {src.summary}
+                            {cleanSummary && (
+                              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 line-clamp-3">
+                                {cleanSummary}
                               </p>
                             )}
                           </div>
@@ -1810,13 +1893,13 @@ export default function QuizCenterView({
             </div>
           )}
 
-          {/* Material Analysis Preview Card */}
+          {/* Material Analysis & Comprehensive Concept Explanation Card */}
           {analysisResult && (
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900/60 p-4 sm:p-5 space-y-3 shadow-xs">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900/60 p-4 sm:p-5 space-y-4 shadow-xs">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
                   <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                  <span>Analyzed Material Scope</span>
+                  <span>Analyzed Concept Summary &amp; Explanation</span>
                 </div>
                 {selectedFocusTopics.length > 0 && (
                   <button
@@ -1829,14 +1912,14 @@ export default function QuizCenterView({
                 )}
               </div>
 
-              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                {analysisResult.summary}
-              </p>
+              <div className="p-3.5 sm:p-4 rounded-xl bg-slate-50/80 dark:bg-slate-950/50 border border-slate-200/70 dark:border-slate-800 max-h-[420px] overflow-y-auto text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                <MarkdownMathRenderer content={analysisResult.summary} />
+              </div>
 
               {analysisResult.detectedTopics.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                    Detected Topics (optional: tap to focus)
+                    Analyzed Subtopics (optional: tap to focus quiz)
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {analysisResult.detectedTopics.map((topic) => {
@@ -1861,15 +1944,17 @@ export default function QuizCenterView({
               )}
 
               {analysisResult.keyConcepts.length > 0 && (
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                    Key Concepts Ready to Test
+                    Key Concepts &amp; Principles Ready for Quiz Assessment
                   </div>
-                  <ul className="space-y-1 text-xs text-slate-600 dark:text-slate-300">
-                    {analysisResult.keyConcepts.slice(0, 4).map((concept, idx) => (
+                  <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+                    {analysisResult.keyConcepts.slice(0, 6).map((concept, idx) => (
                       <li key={idx} className="flex items-start gap-2">
                         <BookOpen className="w-3.5 h-3.5 text-[#5145F5] dark:text-indigo-400 shrink-0 mt-0.5" />
-                        <span>{concept}</span>
+                        <div className="flex-1">
+                          <MarkdownMathRenderer content={concept} />
+                        </div>
                       </li>
                     ))}
                   </ul>
@@ -2009,19 +2094,20 @@ export default function QuizCenterView({
             disabled={
               isAnalyzing ||
               isGenerating ||
+              isSearchingWeb ||
               (sourceMode === 'uploaded'
                 ? selectedUploadedCount === 0
-                : selectedWebSourceIds.length < 2)
+                : selectedWebSourceIds.length === 0 && webSources.length === 0 && !webQuery.trim())
             }
             onClick={() => handleGenerateQuiz()}
             className="w-full py-3.5 px-4 rounded-xl bg-[#5145F5] hover:bg-indigo-700 text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed min-h-[48px]"
           >
-            {isAnalyzing || isGenerating ? (
+            {isSearchingWeb || isAnalyzing || isGenerating ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
                 <span>
-                  {isAnalyzing
-                    ? 'Analyzing Materials...'
+                  {isSearchingWeb || isAnalyzing
+                    ? 'Analyzing Topic & Concepts...'
                     : `Creating ${questionCount} ${getQuizTypeLabel(quizType)} Questions...`}
                 </span>
               </>

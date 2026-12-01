@@ -1063,8 +1063,51 @@ export function getAuthoritativeInternetSubjectCorpus(topic: string): string {
   const profile = detectAcademicSubject(topic);
   const lower = String(topic || '').toLowerCase();
 
+  const lightAndOpticsCorpus = `
+[CONCEPT AREA: Light — Nature, Electromagnetic Properties & Wave-Particle Duality]
+Light is transverse electromagnetic radiation that propagates through space as oscillating electric and magnetic fields and can be perceived by the human eye.
+Wave-Particle Duality of Light states that light exhibits both continuous wave phenomena (interference, diffraction, polarization) and discrete particle behavior as quantized energy packets called photons.
+Photon Energy is directly proportional to the electromagnetic frequency of light according to the Planck-Einstein relation ($E = h f = \\frac{h c}{\\lambda}$).
+Speed of Light in Vacuum is a universal physical constant equal to approximately $c = 3.0 \\times 10^8\\text{ m/s}$ ($299,792,458\\text{ m/s}$), which is the maximum speed at which energy and information can travel.
+Wave Speed Equation relates the speed of light to its wavelength and frequency by the formula $c = f \\lambda$, where $\\lambda$ is wavelength and $f$ is frequency.
+Visible Light Spectrum is the portion of the electromagnetic spectrum detectable by the human eye, spanning wavelengths from approximately $380\\text{ nm}$ (violet) to $750\\text{ nm}$ (red).
+Rectilinear Propagation of Light is the fundamental property by which light travels in straight lines called rays within a homogeneous, uniform transparent medium, leading to the formation of sharp shadows and eclipses.
+
+[CONCEPT AREA: Laws of Reflection, Plane Mirrors & Spherical Mirrors]
+Reflection of Light is the phenomenon in which a light ray striking a boundary between two media bounces back into the original medium.
+First Law of Reflection states that the incident ray, the reflected ray, and the normal to the reflecting surface at the point of incidence all lie in the same plane.
+Second Law of Reflection states that the angle of incidence is always equal to the angle of reflection ($\\theta_i = \\theta_r$), where both angles are measured from the normal.
+Regular Specular Reflection occurs when parallel light rays strike a smooth, polished surface like a plane mirror and reflect as parallel rays, forming a clear image.
+Diffuse Irregular Reflection occurs when parallel light rays strike a rough or uneven surface and scatter in many directions, enabling non-luminous objects to be seen from different angles.
+Plane Mirror Image is always virtual, erect, laterally inverted, of the same size as the object ($m = +1$), and located at the same perpendicular distance behind the mirror as the object is in front.
+Concave Mirror is a converging spherical mirror whose reflecting surface curves inward toward the center of the sphere, capable of forming real or virtual images depending on object distance.
+Convex Mirror is a diverging spherical mirror whose reflecting surface bulges outward toward the light source, always forming a diminished, virtual, and erect image with a wide field of view.
+Focal Length of a Spherical Mirror is half of its radius of curvature ($f = \\frac{R}{2}$), representing the distance from the pole to the principal focus.
+Mirror Formula defines the quantitative relationship among object distance $u$, image distance $v$, and focal length $f$ for spherical mirrors ($\\frac{1}{f} = \\frac{1}{v} + \\frac{1}{u}$).
+Linear Magnification of a Mirror is the ratio of image height to object height ($m = \\frac{h_i}{h_o} = -\\frac{v}{u}$), where a negative sign indicates a real and inverted image.
+
+[CONCEPT AREA: Refraction of Light, Snell's Law, Lenses & Optical Phenomena]
+Refraction of Light is the change in direction (bending) of a light wave when it passes obliquely from one transparent medium into another due to a change in phase speed.
+First Law of Refraction states that the incident ray, the refracted ray, and the normal to the interface at the point of incidence all lie in the same plane.
+Snell's Law of Refraction states that the ratio of the sine of the angle of incidence to the sine of the angle of refraction is constant for a given pair of media ($n_1 \\sin\\theta_1 = n_2 \\sin\\theta_2$).
+Absolute Refractive Index is the dimensionless ratio of the speed of light in vacuum to the speed of light in a given transparent medium ($n = \\frac{c}{v}$).
+Optical Density Bending Rule states that light slows down and bends toward the normal when entering an optically denser medium ($n_2 > n_1$), and speeds up and bends away from the normal when entering a rarer medium ($n_2 < n_1$).
+Total Internal Reflection is the complete reflection of light back into an optically denser medium when light travels toward a rarer medium at an angle of incidence greater than the critical angle ($\\theta_i > \\theta_c$, where $\\sin\\theta_c = \\frac{1}{n}$).
+Thin Lens Formula relates the focal length $f$, object distance $u$, and image distance $v$ for convex and concave spherical lenses ($\\frac{1}{f} = \\frac{1}{v} - \\frac{1}{u}$).
+Power of a Lens is the reciprocal of its focal length in meters ($P = \\frac{1}{f}$, measured in Dioptres, $\\text{D}$), positive for converging convex lenses and negative for diverging concave lenses.
+Optical Dispersion is the splitting of white light into its constituent seven spectral colors (VIBGYOR) when passing through a transparent glass prism because the refractive index varies with wavelength (violet bends most, red bends least).
+Rayleigh Scattering is the wavelength-dependent elastic scattering of light by particles much smaller than the wavelength of light ($I \\propto \\frac{1}{\\lambda^4}$), explaining why the daytime sky appears blue and sunsets appear red.
+Diffraction of Waves is the bending and spreading of light waves around the sharp edges of an obstacle or through a narrow slit comparable in size to the wavelength.
+`.trim();
+
+  if (/\b(light|optic|reflect|refract|mirror|lens|lenses|prism|snell|photon|spectrum|dispersion|diffraction|polarization|ray|focal\s+length|dioptre|human\s+eye)\b/i.test(lower)) {
+    return lightAndOpticsCorpus;
+  }
+
   const corpora: Record<AcademicSubjectDomain, string> = {
     physics: `
+${lightAndOpticsCorpus}
+
 [CONCEPT AREA: Classical Mechanics & Laws of Motion]
 Newton's First Law of Motion states that a body remains at rest or in uniform motion in a straight line unless acted upon by a net external force.
 Inertia is the natural tendency of an object to resist any change in its state of rest or uniform motion and is directly proportional to its mass.
@@ -1086,15 +1129,6 @@ Gravitational Potential Energy is the energy stored in an object due to its vert
 Mechanical Power is the rate at which work is performed or energy is transferred per unit time ($P = \\frac{W}{t}$, measured in Watts).
 Law of Conservation of Energy states that energy cannot be created or destroyed in an isolated system, only transformed from one form to another.
 Hooke's Law states that the restoring force of an ideal elastic spring is directly proportional to its displacement from equilibrium ($F = -k x$).
-
-[CONCEPT AREA: Optics — Reflection, Refraction & Lenses]
-Reflection of Light is the bouncing back of a light ray into the same medium after striking a boundary, where the angle of incidence equals the angle of reflection ($\\theta_i = \\theta_r$).
-Refraction of Light is the bending of a light wave when it passes obliquely from one transparent medium into another of different optical density.
-Snell's Law defines the quantitative relationship between angles of incidence and refraction across an interface ($n_1 \\sin\\theta_1 = n_2 \\sin\\theta_2$).
-Refractive Index is the dimensionless ratio of the speed of light in vacuum to the phase speed of light inside a transparent medium ($n = \\frac{c}{v}$).
-Total Internal Reflection is the complete reflection of light back into an optically denser medium when the angle of incidence exceeds the critical angle.
-Optical Dispersion is the separation of white light into its component spectral wavelengths by a prism because refractive index varies with wavelength.
-Diffraction of Waves is the bending and spreading of waves around the edges of an obstacle or through an aperture comparable to the wavelength.
 
 [CONCEPT AREA: Electricity, Magnetism & Thermal Physics]
 Electric Current is the rate of flow of electric charge past a cross-sectional point in a conductor ($I = \\frac{Q}{t}$, measured in Amperes).
@@ -1267,20 +1301,57 @@ Homeostasis and Dynamic Equilibrium describe a self-regulating system's ability 
 `.trim()
   };
 
+  let rawCorpus = corpora.general;
   if (profile.domain !== 'general' && corpora[profile.domain]) {
-    return corpora[profile.domain];
+    rawCorpus = corpora[profile.domain];
+  } else if (/light|optic|refract|reflect|force|motion|electric|circuit|energy|wave/i.test(lower)) {
+    rawCorpus = corpora.physics;
+  } else if (/atom|chem|reaction|acid|base|bond|mole|element|periodic/i.test(lower)) {
+    rawCorpus = corpora.chemistry;
+  } else if (/cell|bio|plant|photosynth|respir|gene|dna|organ|ecosys/i.test(lower)) {
+    rawCorpus = corpora.biology;
+  } else if (/math|equat|quadrat|area|angle|triangle|circle|algebra|calcul/i.test(lower)) {
+    rawCorpus = corpora.mathematics;
+  } else if (/hist|war|revolut|constitut|empire|treaty/i.test(lower)) {
+    rawCorpus = corpora.history;
+  } else if (/geog|continent|ocean|climate|tectonic|capital/i.test(lower)) {
+    rawCorpus = corpora.geography;
+  } else if (/comput|algorithm|code|data|binary|array|stack|queue/i.test(lower)) {
+    rawCorpus = corpora.computer_science;
   }
 
-  // Fallback topic-keyword check
-  if (/light|optic|refract|reflect|force|motion|electric|circuit|energy|wave/i.test(lower)) return corpora.physics;
-  if (/atom|chem|reaction|acid|base|bond|mole|element|periodic/i.test(lower)) return corpora.chemistry;
-  if (/cell|bio|plant|photosynth|respir|gene|dna|organ|ecosys/i.test(lower)) return corpora.biology;
-  if (/math|equat|quadrat|area|angle|triangle|circle|algebra|calcul/i.test(lower)) return corpora.mathematics;
-  if (/hist|war|revolut|constitut|empire|treaty/i.test(lower)) return corpora.history;
-  if (/geog|continent|ocean|climate|tectonic|capital/i.test(lower)) return corpora.geography;
-  if (/comput|algorithm|code|data|binary|array|stack|queue/i.test(lower)) return corpora.computer_science;
+  // Prioritize `[CONCEPT AREA: ...]` sections whose keywords best match the user's specific subtopic query
+  const topicTokens = lower
+    .replace(/\b(what|is|are|the|of|in|on|and|or|to|for|how|does|do|explain|define|describe|about|notes|quiz|chapter|class)\b/g, ' ')
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3);
 
-  return corpora.general;
+  if (topicTokens.length > 0 && rawCorpus.includes('[CONCEPT AREA:')) {
+    const blocks = rawCorpus
+      .split(/(?=\[CONCEPT AREA:)/)
+      .map((b) => b.trim())
+      .filter(Boolean);
+    blocks.sort((a, b) => {
+      const aLower = a.toLowerCase();
+      const bLower = b.toLowerCase();
+      let scoreA = 0;
+      let scoreB = 0;
+      for (const tok of topicTokens) {
+        const headerA = aLower.split('\n')[0] || '';
+        const headerB = bLower.split('\n')[0] || '';
+        if (headerA.includes(tok)) scoreA += 15;
+        if (headerB.includes(tok)) scoreB += 15;
+        const matchesA = aLower.split(tok).length - 1;
+        const matchesB = bLower.split(tok).length - 1;
+        scoreA += matchesA * 2;
+        scoreB += matchesB * 2;
+      }
+      return scoreB - scoreA;
+    });
+    return blocks.join('\n\n');
+  }
+
+  return rawCorpus;
 }
 
 /**

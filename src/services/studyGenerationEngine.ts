@@ -165,21 +165,144 @@ export function scoreInternetSourceAuthority(src: { domain?: string; url?: strin
 }
 
 /**
- * Strips raw file extensions & internal boilerplate while preserving clean subject text.
+ * Extracts a clean academic topic or concept title by stripping conversational question prefixes
+ * ("what is ...", "explain ..."), file extensions, and YouTube channel / platform / account branding
+ * (such as "Vedantu", "Physics Wallah", "Khan Academy", "Byju's", "Class 10", "One Shot", etc.).
+ */
+export function cleanEducationalTopicOrTitle(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = raw
+    .replace(/\.[^/.]{2,5}$/i, '')
+    .replace(/[_]+/g, ' ')
+    .replace(/—\s*Wikipedia(?:\s+Encyclopedia\s+Article)?.*$/i, '')
+    .replace(/—\s*Complete\s+Reference\s+Guide\s*\(PDF\).*$/i, '')
+    .replace(/—\s*Encyclopedia\s+Reference.*$/i, '')
+    .replace(/—\s*Wikipedia\s+Reference\s+Guide.*$/i, '')
+    .replace(/\(ArXiv\s+PDF\)/gi, '')
+    .trim();
+
+  const channelOrBoilerplateSegment =
+    /^(?:vedantu(?:\s+[\w&]+)*|byju'?s(?:\s+[\w&]+)*|unacademy(?:\s+[\w&]+)*|physics\s*wallah(?:\s+[\w&]+)*|pw(?:\s+[\w&]+)*|khan\s*academy|crash\s*course|magnet\s*brains|learnohub|examfear(?:\s+education)?|edumantra|next\s*toppers|dear\s*sir|adda247|studyiq|ncert(?:\s+official)?|cbse(?:\s+class\s*\d+)?|icse|class\s*\d+(?:\s*(?:&|and|-)\s*\d+)?(?:\s*(?:physics|chemistry|biology|maths?|science|history|geography))?|grade\s*\d+|lecture\s*\d+|part\s*\d+|ep(?:isode)?\s*\d+|full\s*chapter(?:\s*revision)?|one\s*shot(?:\s*revision)?|live\s*session|official\s*video|youtube(?:\s*education)?|video\s*lecture|study\s*guide|complete\s*reference\s*guide|encyclopedia\s*article|hd|1080p|720p|4k)$/i;
+
+  // Split by pipe or long dash segments and discard channel/account/class boilerplate segments
+  if (/[|•]|(?:\s+[-—–]\s+)/.test(text)) {
+    const segments = text
+      .split(/\s*(?:\||•|—|–|\s-\s)\s*/)
+      .map((seg) =>
+        seg
+          .replace(/\b(?:by|with|from|on)\s+(?:vedantu|byju'?s|unacademy|physics\s*wallah|khan\s*academy|crash\s*course|magnet\s*brains|learnohub|edumantra|examfear)[\w\s&]*$/gi, '')
+          .replace(/\b(?:vedantu|byju'?s|unacademy|physics\s*wallah|magnet\s*brains|learnohub|edumantra)(?:\s+class\s*\d+(?:\s*(?:&|and)\s*\d+)?)?\b/gi, '')
+          .trim()
+      )
+      .filter((seg) => seg.length >= 2 && !channelOrBoilerplateSegment.test(seg));
+
+    if (segments.length > 0) {
+      text = segments.slice(0, 2).join(' — ');
+    }
+  }
+
+  // Strip inline channel/account names and noisy video suffixes
+  text = text
+    .replace(/\b(?:by|from|with|courtesy\s+of|presented\s+by|channel:?|account:?)\s+(?:vedantu|byju'?s|unacademy|physics\s*wallah|khan\s*academy|crash\s*course|magnet\s*brains|learnohub|edumantra|examfear)[\w\s&]*/gi, '')
+    .replace(/\b(?:vedantu|byju'?s|unacademy|physics\s*wallah|magnet\s*brains|learnohub|edumantra)\b/gi, '')
+    .replace(/\b(?:class\s*\d+(?:th)?(?:\s*(?:&|and)\s*\d+(?:th)?)?|one\s*shot|full\s*chapter|video\s*lecture|1080p|720p|480p|4k)\b/gi, '')
+    .replace(/^(?:what\s+is\s+(?:a|an|the)?|what\s+are\s+(?:the)?|how\s+does\s+|how\s+do\s+|explain\s+(?:the)?|define\s+(?:the)?|describe\s+(?:the)?|tell\s+me\s+about\s+|all\s+about\s+|introduction\s+to\s+|overview\s+of\s+|summary\s+of\s+|notes\s+on\s+)\s*/i, '')
+    .replace(/\s+(?:work|works|mean|means)\s*\?*$/i, '')
+    .replace(/[?!.]+$/, '')
+    .replace(/^[\s\-—–|:;,.]+|[\s\-—–|:;,.]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!text) return 'Core Study Concepts';
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * Strips raw file extensions, video/channel/account attribution (such as Vedantu, YouTube channel headers),
+ * and internal scraper boilerplate while preserving clean subject text.
  */
 export function stripVideoAndScraperJunk(raw: string): string {
   if (!raw) return '';
   return String(raw)
+    .replace(/\*\*(?:Channel|Duration|Direct Video Link|Direct PDF URL|Authors):\*\*[^\n]*/gi, ' ')
+    .replace(/(?:Exact Article URL|Printable PDF Edition|Direct Downloadable PDF URL|Direct PDF Link):\s*https?:\/\/[^\s]+/gi, ' ')
     .replace(/https?:\/\/[^\s]+/gi, '')
     .replace(/\b(duration:?\s*\d+[:.]\d+(?:[:.]\d+)?)\b/gi, '')
     .replace(/\[?\b\d{1,2}:\d{2}(?::\d{2})?\b\]?/g, ' ')
+    .replace(/\b(?:this\s+)?video\s+lecture\s+by\s+[^\n.!?]+?(?:explaining|provides|covering)[^\n.!?]*[.!?]?/gi, ' ')
+    .replace(/\bpresented\s+by\s+[^\n.!?]+?direct\s+watch\s*&\s*in-app\s+embed\s+available[.!?]?/gi, ' ')
+    .replace(/\beducational\s+(?:youtube\s+)?(?:video\s+)?lecture\s+covering\s+[^\n.!?]*[.!?]?/gi, ' ')
+    .replace(/\bdirect\s+youtube\s+video\s+lecture[^\n.!?]*[.!?]?/gi, ' ')
     .replace(/\b(uploaded by|subscribe(?:d)? (?:to|our|the)|channel|subscribers|views|watch (?:full )?(?:video|lecture)|video tutorial|playlist|patreon|like and subscribe|leave a comment|comment below)\b[^\n.!?]*[.!?]?/gi, '')
-    .replace(/\b(lecturer:|instructor:|professor:|presented by:|speaker:|channel reveal:?)\b[^\n.!?]*[.!?]?/gi, '')
+    .replace(/\b(lecturer:|instructor:|professor:|presented by:|speaker:|channel reveal:?|account:?)\b[^\n.!?]*[.!?]?/gi, '')
+    .replace(/\b(?:vedantu|byju'?s|unacademy|physics\s*wallah|magnet\s*brains|learnohub|edumantra)\b/gi, '')
     .replace(/@[\w.-]+/g, '')
     .replace(/#[\w.-]+/g, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Cleans multi-line Markdown concept explanations line-by-line so Markdown headings (### ...),
+ * bullet lists (- ...), paragraph breaks, and LaTeX formulas are preserved intact while removing
+ * any channel/account names (like Vedantu) or source-announcement intros.
+ */
+export function cleanMarkdownPreservingStructure(
+  rawMarkdown: string,
+  internalSourceNames: string[] = []
+): string {
+  if (!rawMarkdown || typeof rawMarkdown !== 'string') return '';
+  const lines = rawMarkdown.split(/\r?\n/);
+  const cleanedLines: string[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] !== '') {
+        cleanedLines.push('');
+      }
+      continue;
+    }
+
+    // Drop pure channel/link metadata lines
+    if (
+      /^\*\*(?:Channel|Duration|Direct Video Link|Direct PDF URL|Authors):\*\*/i.test(trimmed) ||
+      /^(?:Exact Article URL|Printable PDF Edition|Direct Downloadable PDF URL|Direct PDF Link):/i.test(trimmed)
+    ) {
+      continue;
+    }
+
+    // Preserve Markdown heading prefix (#, ##, ###, ####) or bullet prefix (- , * , 1. )
+    let prefix = '';
+    let body = trimmed;
+    const headingMatch = trimmed.match(/^(#{1,4}\s+)(.+)$/);
+    const bulletMatch = trimmed.match(/^([-*•]\s+|\d+\.\s+)(.+)$/);
+    if (headingMatch) {
+      prefix = headingMatch[1];
+      body = headingMatch[2];
+    } else if (bulletMatch) {
+      prefix = bulletMatch[1];
+      body = bulletMatch[2];
+    }
+
+    const cleanedBody = cleanSourceAnnouncements(
+      body
+        .replace(/https?:\/\/[^\s)]+/gi, '')
+        .replace(/\b(?:this\s+)?video\s+lecture\s+by\s+[^\n.!?]+?(?:explaining|provides|covering)[^\n.!?]*[.!?]?/gi, '')
+        .replace(/\bpresented\s+by\s+[^\n.!?]+?direct\s+watch\s*&\s*in-app\s+embed\s+available[.!?]?/gi, '')
+        .replace(/\b(?:vedantu|byju'?s|unacademy|physics\s*wallah|magnet\s*brains|learnohub|edumantra)\b/gi, '')
+        .replace(/[ \t]+/g, ' ')
+        .trim(),
+      internalSourceNames
+    );
+
+    if (cleanedBody) {
+      cleanedLines.push(`${prefix}${cleanedBody}`);
+    }
+  }
+
+  return cleanedLines.join('\n').trim();
 }
 
 export function isDummyOrPlaceholderContent(str?: string | null): boolean {
@@ -192,6 +315,9 @@ export function isDummyOrPlaceholderContent(str?: string | null): boolean {
     lower.includes('**duration:**') ||
     lower.includes('**direct video link:**') ||
     lower.includes('direct watch & in-app embed available') ||
+    /^video lecture by .+ explaining .+ with step-by-step visual walkthroughs/i.test(lower) ||
+    /^this video lecture by .+ provides an in-depth visual explanation/i.test(lower) ||
+    /^educational youtube lecture covering/i.test(lower) ||
     lower.includes('uploaded and indexed into your workspace') ||
     lower.includes('indexed in your study workspace') ||
     lower.includes('indexed and ready for study in your workspace') ||
@@ -600,14 +726,13 @@ export function buildSourceUnderstanding(params: {
       if (words < 8) return;
       totalWords += words;
 
-      const subjectArea = cleanSourceAnnouncements(String(src?.name || src?.title || topic || `Domain ${idx + 1}`))
-        .replace(/—\s*Wikipedia.*$/i, '')
-        .replace(/\(ArXiv PDF\)/i, '')
-        .trim();
+      const subjectArea = cleanEducationalTopicOrTitle(
+        cleanSourceAnnouncements(String(src?.name || src?.title || topic || `Domain ${idx + 1}`))
+      );
 
       provenance.push({
         id: String(src?.id || `web-${idx}`),
-        label: String(src?.name || src?.title || topic),
+        label: subjectArea,
         kind: 'web',
         domain: src?.domain,
         url: src?.url,
@@ -627,17 +752,17 @@ export function buildSourceUnderstanding(params: {
       );
     });
 
-    // In internet mode only: if live web excerpts have fewer concepts than requested (e.g., 20-question exam),
-    // enrich with the authoritative peer-reviewed academic corpus for that subject.
-    const lookupTopic = String(topic || provenance[0]?.label || '').trim();
-    if (lookupTopic && allConcepts.length < Math.max(requestedCount + 4, 22)) {
+    // In internet mode: enrich with the authoritative peer-reviewed academic corpus for that subject
+    // so core laws, definitions, and formulas (e.g. Laws of Reflection, Snell's Law, etc.) are always present.
+    const lookupTopic = cleanEducationalTopicOrTitle(String(topic || provenance[0]?.label || '').trim());
+    if (lookupTopic && allConcepts.length < Math.max(requestedCount + 12, 28)) {
       const authoritativeCorpus = getAuthoritativeInternetSubjectCorpus(lookupTopic);
       if (authoritativeCorpus) {
         const corpusWords = authoritativeCorpus.split(/\s+/).filter(Boolean).length;
         totalWords += corpusWords;
         const { concepts, formulas } = extractStructuredConcepts(
           authoritativeCorpus,
-          cleanSourceAnnouncements(lookupTopic) || 'Core Concepts',
+          lookupTopic || 'Core Concepts',
           'authoritative-domain-corpus'
         );
         pushConcepts(concepts);
@@ -719,19 +844,14 @@ export function buildSourceUnderstanding(params: {
       const meaningfulTag = Array.isArray(f?.tags)
         ? f.tags.find((t: any) => t && !/^(Reading|Study Material|Indexed|Processing|Visual Analysis|Lecture)$/i.test(String(t).trim()))
         : '';
-      const sanitizedFileTopic = String(meaningfulTag || '')
-        .trim() ||
-        String(f?.name || `Subject Block ${idx + 1}`)
-          .replace(/\.[^/.]+$/, '')
-          .replace(/[_-]+/g, ' ')
-          .replace(/\b(?:crash\s*course|1080p|720p|480p|4k|video\s*lecture|video|lecture|handout|study\s*(?:master\s*)?guide|notes?|chapter\s*\d+|unit\s*\d+|final|v\d+)\b/gi, '')
-          .replace(/\s+/g, ' ')
-          .trim() ||
+      const sanitizedFileTopic =
+        cleanEducationalTopicOrTitle(String(meaningfulTag || '').trim()) ||
+        cleanEducationalTopicOrTitle(String(f?.name || `Subject Block ${idx + 1}`)) ||
         'Core Concepts';
 
       provenance.push({
         id: String(f?.id || `file-${idx}`),
-        label: String(f?.name || `Material ${idx + 1}`),
+        label: sanitizedFileTopic,
         kind: 'file',
         readableWords: words
       });
@@ -760,7 +880,7 @@ export function buildSourceUnderstanding(params: {
       if (words < 8) return;
 
       totalWords += words;
-      const label = String(n?.title || `Topic ${idx + 1}`).trim();
+      const label = cleanEducationalTopicOrTitle(String(n?.title || `Topic ${idx + 1}`).trim()) || `Topic ${idx + 1}`;
       provenance.push({
         id: String(n?.id || `note-${idx}`),
         label,
@@ -784,7 +904,7 @@ export function buildSourceUnderstanding(params: {
       const ragWords = cleanRag.split(/\s+/).filter(Boolean).length;
       if (ragWords >= 12) {
         totalWords += ragWords;
-        const ragTopic = topic || provenance[0]?.label || 'Core Concepts';
+        const ragTopic = cleanEducationalTopicOrTitle(topic || provenance[0]?.label || 'Core Concepts');
         const { concepts, formulas } = extractStructuredConcepts(cleanRag, ragTopic, 'rag');
         pushConcepts(concepts);
         formulas.forEach((eq) => allFormulas.add(eq));
@@ -827,13 +947,7 @@ export function buildSourceUnderstanding(params: {
         firstFile?.workspaceName ||
         'Core Academic Concepts';
       const cleanInferredTopic =
-        cleanSourceAnnouncements(
-          String(rawInferredTopic)
-            .replace(/\.[^/.]+$/, '')
-            .replace(/[_-]+/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-        ) || 'Core Academic Concepts';
+        cleanEducationalTopicOrTitle(cleanSourceAnnouncements(String(rawInferredTopic))) || 'Core Academic Concepts';
 
       const fallbackCorpus = getAuthoritativeInternetSubjectCorpus(
         `${cleanInferredTopic} ${firstFile?.name || ''} ${firstFile?.workspaceName || ''} ${firstFile?.summary || ''}`
@@ -852,7 +966,7 @@ export function buildSourceUnderstanding(params: {
         if (provenance.length === 0) {
           provenance.push({
             id: String(firstFile?.id || firstNote?.id || 'workspace-0'),
-            label: String(firstFile?.name || firstNote?.title || cleanInferredTopic),
+            label: cleanInferredTopic,
             kind: firstFile ? 'file' : 'note',
             readableWords: corpusWords
           });
@@ -863,12 +977,14 @@ export function buildSourceUnderstanding(params: {
 
   // Deduplicate exact identical sentences across blocks without leaking provenance names
   const cleanKnowledgeDigest = knowledgeBlocks.join('\n\n').slice(0, 26000);
-  const resolvedTopic = String(
-    topic ||
-      allConcepts[0]?.topicLabel ||
-      provenance[0]?.label?.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ') ||
-      'Study Concepts'
-  ).trim();
+  const resolvedTopic = cleanEducationalTopicOrTitle(
+    String(
+      topic ||
+        allConcepts[0]?.topicLabel ||
+        provenance[0]?.label ||
+        'Study Concepts'
+    ).trim()
+  ) || 'Study Concepts';
 
   // Compute honest supportable capacity so short documents aren't padded with 27 fake items!
   const distinctSignalCount = Math.max(
@@ -911,6 +1027,158 @@ export function buildSourceUnderstanding(params: {
     sufficiency,
     maxSupportableItems,
     limitationReason
+  };
+}
+
+/**
+ * Synthesizes a comprehensive, multi-section Markdown explanation of the analyzed concepts,
+ * explaining what each concept means, key features/properties, fundamental laws & equations,
+ * and a structured concept breakdown for quiz assessment—with ZERO mention of YouTube channels,
+ * accounts (like Vedantu), video titles, or document filenames.
+ */
+export function buildComprehensiveTopicMarkdownAnalysis(params: {
+  understanding: SourceUnderstanding;
+  rawQuery?: string;
+}): {
+  summary: string;
+  detectedTopics: string[];
+  keyConcepts: string[];
+  formulas: string[];
+} {
+  const { understanding, rawQuery = '' } = params;
+  const cleanTitle =
+    cleanEducationalTopicOrTitle(rawQuery || understanding.resolvedTopic || 'Core Study Concepts') ||
+    'Core Study Concepts';
+
+  const concepts = understanding.extractedConcepts;
+  const formulas = understanding.formulas;
+
+  // Separate concepts into foundational definitions, laws/rules/principles, and mechanisms/features
+  const lawConcepts = concepts.filter(
+    (c) =>
+      /\b(law|theorem|principle|rule|formula|equation|conservation|snell|ohm|newton|hooke|boyle|vieta|de\s+morgan|pythagor)/i.test(
+        `${c.term} ${c.detail}`
+      ) || c.kind === 'formula'
+  );
+  const definitionConcepts = concepts.filter(
+    (c) => !lawConcepts.includes(c) && (c.kind === 'definition' || c.kind === 'comparison' || c.kind === 'fact')
+  );
+  const mechanismConcepts = concepts.filter(
+    (c) => !lawConcepts.includes(c) && !definitionConcepts.includes(c)
+  );
+
+  const primaryDefinitions = [...definitionConcepts, ...mechanismConcepts, ...lawConcepts].slice(0, 14);
+
+  // 1. Conceptual Overview section explaining what the topic means
+  const leadConcepts = primaryDefinitions.slice(0, 3);
+  const overviewParagraphs: string[] = [];
+  if (leadConcepts.length > 0) {
+    const first = leadConcepts[0];
+    const firstDetail = cleanSourceAnnouncements(stripVideoAndScraperJunk(first.detail)).replace(/[.]+$/, '');
+    overviewParagraphs.push(
+      `**${first.term}** ${/^(is|are|refers|states|means|describes|represents)\b/i.test(firstDetail) ? firstDetail : `is defined as ${firstDetail.charAt(0).toLowerCase() + firstDetail.slice(1)}`}.`
+    );
+    if (leadConcepts.length > 1) {
+      const restSentences = leadConcepts.slice(1).map((c) => {
+        const det = cleanSourceAnnouncements(stripVideoAndScraperJunk(c.detail)).replace(/[.]+$/, '');
+        return `**${c.term}** ${/^(is|are|refers|states|means|describes|represents|occurs)\b/i.test(det) ? det : `describes ${det.charAt(0).toLowerCase() + det.slice(1)}`}.`;
+      });
+      overviewParagraphs.push(restSentences.join(' '));
+    }
+  } else {
+    overviewParagraphs.push(
+      `**${cleanTitle}** encompasses foundational principles, defining properties, governing laws, and practical mechanisms analyzed for this assessment.`
+    );
+  }
+
+  // 2. Key Features, Properties & Core Meaning section
+  const featureCandidates = [...definitionConcepts, ...mechanismConcepts].slice(0, 6);
+  const featureBullets = featureCandidates.map((c) => {
+    const cleanTerm = cleanEducationalTopicOrTitle(c.term) || c.term;
+    const cleanDet = cleanSourceAnnouncements(stripVideoAndScraperJunk(c.detail)).replace(/[.]+$/, '');
+    return `- **${cleanTerm}**: ${cleanDet.charAt(0).toUpperCase() + cleanDet.slice(1)}.`;
+  });
+
+  // 3. Fundamental Laws, Principles & Equations section
+  const lawBullets: string[] = [];
+  const seenLawTerms = new Set<string>();
+  for (const lc of lawConcepts.slice(0, 6)) {
+    const cleanTerm = cleanEducationalTopicOrTitle(lc.term) || lc.term;
+    if (seenLawTerms.has(cleanTerm.toLowerCase())) continue;
+    seenLawTerms.add(cleanTerm.toLowerCase());
+    const cleanDet = cleanSourceAnnouncements(stripVideoAndScraperJunk(lc.detail)).replace(/[.]+$/, '');
+    lawBullets.push(`- **${cleanTerm}**: ${cleanDet.charAt(0).toUpperCase() + cleanDet.slice(1)}.`);
+  }
+  for (const eq of formulas.slice(0, 5)) {
+    const cleanEq = String(eq || '').trim();
+    if (!cleanEq) continue;
+    const formattedEq = cleanEq.includes('$') ? cleanEq : `$${cleanEq}$`;
+    if (!lawBullets.some((b) => b.includes(cleanEq))) {
+      lawBullets.push(`- **Quantitative Formula**: ${formattedEq}`);
+    }
+  }
+
+  // 4. Additional Concept Definitions Ready for Assessment
+  const remainingConcepts = concepts
+    .filter((c) => !featureCandidates.includes(c) && !lawConcepts.slice(0, 6).includes(c))
+    .slice(0, 6);
+  const extraBullets = remainingConcepts.map((c) => {
+    const cleanTerm = cleanEducationalTopicOrTitle(c.term) || c.term;
+    const cleanDet = cleanSourceAnnouncements(stripVideoAndScraperJunk(c.detail)).replace(/[.]+$/, '');
+    return `- **${cleanTerm}**: ${cleanDet.charAt(0).toUpperCase() + cleanDet.slice(1)}.`;
+  });
+
+  const mdSections: string[] = [
+    `### ${cleanTitle} — Core Meaning & Conceptual Overview`,
+    overviewParagraphs.join('\n\n')
+  ];
+
+  if (featureBullets.length > 0) {
+    mdSections.push(`### Key Features, Properties & What Each Concept Means\n${featureBullets.join('\n')}`);
+  }
+
+  if (lawBullets.length > 0) {
+    mdSections.push(`### Fundamental Laws, Principles & Formulas\n${lawBullets.join('\n')}`);
+  }
+
+  if (extraBullets.length > 0) {
+    mdSections.push(`### Additional Analyzed Concepts for Quiz Assessment\n${extraBullets.join('\n')}`);
+  }
+
+  // Build clean academic detectedTopics (NEVER video titles or channel names)
+  const cleanTopicSet = new Set<string>();
+  for (const c of concepts) {
+    const termClean = cleanEducationalTopicOrTitle(c.term);
+    if (
+      termClean &&
+      termClean.length >= 3 &&
+      termClean.length <= 42 &&
+      !/[=\\$]/.test(termClean) &&
+      !/^(Formula|Equation|Concept|Topic|Summary|Overview)$/i.test(termClean)
+    ) {
+      cleanTopicSet.add(termClean);
+    }
+    if (cleanTopicSet.size >= 8) break;
+  }
+  if (cleanTopicSet.size === 0) {
+    cleanTopicSet.add(cleanTitle);
+  }
+
+  // Build rich keyConcepts array ("Term: Full explanation of what it means")
+  const keyConcepts = primaryDefinitions.slice(0, 8).map((c) => {
+    const cleanTerm = cleanEducationalTopicOrTitle(c.term) || c.term;
+    const cleanDet = cleanSourceAnnouncements(stripVideoAndScraperJunk(c.detail)).replace(/[.]+$/, '');
+    return `${cleanTerm}: ${cleanDet.charAt(0).toUpperCase() + cleanDet.slice(1)}.`;
+  });
+
+  return {
+    summary: mdSections.join('\n\n'),
+    detectedTopics: Array.from(cleanTopicSet).slice(0, 7),
+    keyConcepts:
+      keyConcepts.length > 0
+        ? keyConcepts
+        : [`${cleanTitle}: Fundamental principles, definitions, governing laws, and real-world applications.`],
+    formulas: formulas.slice(0, 8)
   };
 }
 

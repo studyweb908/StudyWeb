@@ -847,7 +847,83 @@ async function runLiveServerTests(): Promise<void> {
     }
     console.log('✅ TEST G (Cross-Subject Intelligence across 7 Subjects): Mathematics, Physics, Chemistry, Biology, History, Geography, Computer Science verified!');
 
-    console.log('\nALL ACCEPTANCE & VERIFICATION CHECKS (TESTS 1-7 AND TESTS A-G) PASSED!');
+    // =========================================================================
+    // TEST H — Deep Topic Analysis ("what is light") + Full Markdown Concept Summary + Zero Channel/Account Branding (Vedantu, etc.)
+    // =========================================================================
+    const webSearchLightRes = await fetch(`${baseUrl}/api/web-search-sources`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: 'what is light',
+        resourceType: 'all'
+      })
+    });
+    const webSearchLightData: any = await webSearchLightRes.json();
+    assert.strictEqual(webSearchLightRes.ok, true, `TEST H web-search-sources failed: ${webSearchLightRes.status}`);
+    const overviewMd = String(webSearchLightData?.researchBrief?.overview || '');
+    assert(overviewMd.includes('###'), 'TEST H researchBrief.overview must provide structured Markdown headings');
+    assert(/electromagnetic|reflection|refraction|wave/i.test(overviewMd), 'TEST H overview must explain what light is, reflection, and key features');
+    assert(!/\b(vedantu|physics\s*wallah|byju|unacademy|video lecture by|presented by)\b/i.test(overviewMd), `TEST H overview leaked channel/account branding: ${overviewMd}`);
+
+    if (Array.isArray(webSearchLightData?.sources)) {
+      for (const s of webSearchLightData.sources) {
+        const combinedSourceText = `${s.name || ''} ${s.summary || ''} ${s.transcription || ''}`;
+        assert(
+          !/\b(vedantu|physics\s*wallah|byju|unacademy|video lecture by|presented by)\b/i.test(combinedSourceText),
+          `TEST H web source leaked channel/account branding: ${combinedSourceText}`
+        );
+      }
+    }
+
+    // Also test /api/analyze-quiz-materials with a dirty video title containing "Vedantu"
+    const analyzeLightRes = await fetch(`${baseUrl}/api/analyze-quiz-materials`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        internetTopic: 'what is light',
+        internetSources: [
+          {
+            id: 'vid-1',
+            name: 'Light Reflection and Refraction Class 10 Full Chapter | Vedantu Class 9 and 10',
+            summary: 'Video lecture by Vedantu explaining light reflection and refraction.'
+          }
+        ]
+      })
+    });
+    const analyzeLightData: any = await analyzeLightRes.json();
+    assert.strictEqual(analyzeLightRes.ok, true, `TEST H analyze-quiz-materials failed: ${analyzeLightRes.status}`);
+    const analyzedSummary = String(analyzeLightData?.summary || '');
+    assert(analyzedSummary.includes('###'), 'TEST H analyzed summary must contain full Markdown sections');
+    assert(/reflection|refraction|electromagnetic|angle of incidence/i.test(analyzedSummary), 'TEST H analyzed summary must explain core light concepts and laws of reflection');
+    assert(!/\b(vedantu|video lecture by|presented by)\b/i.test(analyzedSummary), `TEST H analyzed summary leaked Vedantu/channel name: ${analyzedSummary}`);
+    for (const topic of analyzeLightData.detectedTopics || []) {
+      assert(!/\b(vedantu|class 10|full chapter)\b/i.test(String(topic)), `TEST H detectedTopic leaked channel/title junk: ${topic}`);
+    }
+
+    // Generate quiz directly from this analyzed input
+    const quizLightRes = await fetch(`${baseUrl}/api/generate-quiz-questions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceType: 'internet',
+        internetTopic: 'what is light',
+        internetSources: (webSearchLightData?.sources || []).slice(0, 3),
+        count: 6,
+        difficulty: 'Medium',
+        questionType: 'MCQ'
+      })
+    });
+    const quizLightData: any = await quizLightRes.json();
+    assert.strictEqual(quizLightRes.ok, true, `TEST H generate-quiz-questions failed: ${quizLightRes.status}`);
+    assert(Array.isArray(quizLightData.questions) && quizLightData.questions.length === 6, `TEST H expected 6 light quiz questions, got ${quizLightData.questions?.length}`);
+    for (const q of quizLightData.questions) {
+      assertZeroSourceAnnouncements(q.question, [], 'TEST H light question');
+      assertZeroSourceAnnouncements(q.explanation, [], 'TEST H light explanation');
+      assert(!/\b(vedantu|video lecture by|presented by)\b/i.test(`${q.question} ${q.explanation} ${(q.options || []).join(' ')}`), 'TEST H question leaked channel name');
+    }
+    console.log('✅ TEST H (Deep Markdown Concept Analysis for "what is light" + Zero Channel/Vedantu Branding + Grounded Quiz): Verified!');
+
+    console.log('\nALL ACCEPTANCE & VERIFICATION CHECKS (TESTS 1-7 AND TESTS A-H) PASSED!');
   } finally {
     serverProc.kill();
   }
