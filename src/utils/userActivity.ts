@@ -126,31 +126,27 @@ export async function hydrateUserActivitiesFromCloud(explicitUserId?: string | n
   try {
     const { data: { session } } = await supabase.auth.getSession();
     const user = session?.user;
-    if (!user) return;
+    if (!user?.id) return;
     const effectiveUid = explicitUserId || user.id;
     const key = getUserActivityStorageKey(effectiveUid);
 
-    const existingRaw = localStorage.getItem(key);
-    const localList: StoredActivityRecord[] = existingRaw ? JSON.parse(existingRaw) : [];
+    try {
+      localStorage.removeItem('studyweb_real_activities_guest');
+    } catch {}
+
     const remoteRaw = user.user_metadata?.recent_activities_v1;
     const remoteList: StoredActivityRecord[] = Array.isArray(remoteRaw) ? remoteRaw : [];
 
-    if (remoteList.length === 0) {
-      if (localList.length > 0) {
-        syncUserActivitiesToCloud(localList, true);
-      }
-      return;
-    }
-
+    // Backend/database is authoritative: overwrite local storage with verified cloud activities for this user
     const seen = new Set<string>();
-    const merged: StoredActivityRecord[] = [];
-    for (const item of [...localList, ...remoteList]) {
+    const authoritative: StoredActivityRecord[] = [];
+    for (const item of remoteList) {
       if (!item || !item.title) continue;
       const bucket = Math.floor((Number(item.timestamp) || 0) / 15000);
       const dedupeKey = `${item.title}-${item.detail || ''}-${bucket}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
-      merged.push({
+      authoritative.push({
         id: item.id || `act-${item.timestamp}-${Math.random().toString(36).slice(2, 6)}`,
         title: item.title,
         detail: item.detail || '',
@@ -159,13 +155,9 @@ export async function hydrateUserActivitiesFromCloud(explicitUserId?: string | n
       });
     }
 
-    merged.sort((a, b) => b.timestamp - a.timestamp);
-    const trimmed = merged.slice(0, 50);
+    authoritative.sort((a, b) => b.timestamp - a.timestamp);
+    const trimmed = authoritative.slice(0, 50);
     localStorage.setItem(key, JSON.stringify(trimmed));
-
-    if (trimmed.length > remoteList.length) {
-      syncUserActivitiesToCloud(trimmed);
-    }
 
     window.dispatchEvent(new CustomEvent('studyweb-activity-updated', { detail: trimmed[0] || null }));
   } catch (err) {

@@ -21,7 +21,7 @@ import {
   expandFillBlankAcceptedAnswers,
   getAuthoritativeInternetSubjectCorpus,
   synthesizeDiverseGroundedQuiz
-} from './quizDiversityEngine';
+} from './quizDiversityEngine.js';
 
 export type GenerationSourceMode = 'internet' | 'uploaded';
 export type DifficultyLevel = 'Easy' | 'Medium' | 'Hard';

@@ -98,7 +98,7 @@ import QuizCenterView from './components/Dashboard/QuizCenterView';
 import FlashcardStudySession from './components/Dashboard/FlashcardStudySession';
 import CameraNoteScannerModal from './components/Dashboard/CameraNoteScannerModal';
 import ToastContainer from './components/ToastContainer';
-import { PendingQuizIntent, hydrateQuizHistoryFromCloud } from './utils/quizHistoryStorage';
+import { PendingQuizIntent, hydrateQuizHistoryFromCloud, clearAllLocalQuizDataOnLogout } from './utils/quizHistoryStorage';
 
 const StudyPlannerView = lazyWithRetry(() => import('./components/Dashboard/AuxiliaryViews').then(m => ({ default: m.StudyPlannerView })));
 const SubjectsView = lazyWithRetry(() => import('./components/Dashboard/AuxiliaryViews').then(m => ({ default: m.SubjectsView })));
@@ -373,8 +373,14 @@ export default function App() {
         const { data: { session } } = await supabase.auth.getSession();
         const user = session?.user || null;
         const userId = user?.id || null;
+        const previousUid = localStorage.getItem('studyweb_active_user_id');
         setCurrentUserId(userId);
         if (userId) {
+          if (previousUid && previousUid !== userId) {
+            clearAllLocalQuizDataOnLogout();
+            clearProfileMemoryCache();
+            WorkspaceSyncService.clearCache();
+          }
           localStorage.setItem('studyweb_active_user_id', userId);
         }
 
@@ -469,6 +475,8 @@ export default function App() {
           setActiveWorkspace(null);
           clearProfileMemoryCache();
           WorkspaceSyncService.clearCache();
+          StudyTrackerService.resetAllUserData();
+          clearAllLocalQuizDataOnLogout();
           [
             'studyweb_is_logged_in',
             'studyweb_active_user_id',
@@ -624,6 +632,7 @@ export default function App() {
     clearProfileMemoryCache();
     WorkspaceSyncService.clearCache();
     StudyTrackerService.resetAllUserData();
+    clearAllLocalQuizDataOnLogout();
     
     // Clear Supabase Session
     try {

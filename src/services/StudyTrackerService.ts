@@ -254,11 +254,11 @@ function readStoredAuthSessionSyncForStreaks(): {
 }
 
 /**
- * Pure consecutive streak calculation across month and year boundaries:
- * - Counts consecutive completed days immediately preceding today across month/year boundaries.
- * - If yesterday is not yet marked in the set but the user has prior completed streak dates
- *   (e.g., across a month/year transition), preserves the consecutive run ending at their most
- *   recent completed date so the header never drops to 0 on a new month or new year.
+ * Strict continuous consecutive streak calculation across month and year boundaries:
+ * - Walks backwards day-by-day starting from yesterday (getPreviousDateString(todayStr))
+ *   using pure UTC calendar math across month/year boundaries.
+ * - If any calendar day is broken/missed (e.g., yesterday was not completed), the prior consecutive
+ *   run is 0 (the streak is broken).
  * - Adds +1 when today's daily study goal is completed (routineDoneToday === true).
  */
 export function calculateConsecutiveStreak(
@@ -282,19 +282,6 @@ export function calculateConsecutiveStreak(
     checkDate = getPreviousDateString(checkDate);
   }
 
-  if (priorCompletedDays === 0) {
-    const priorDates = validDates.filter((d) => d < todayStr);
-    if (priorDates.length > 0) {
-      let cursor = priorDates[priorDates.length - 1];
-      let latestRun = 0;
-      while (dateSet.has(cursor)) {
-        latestRun += 1;
-        cursor = getPreviousDateString(cursor);
-      }
-      priorCompletedDays = Math.max(latestRun, priorDates.length);
-    }
-  }
-
   const streak = routineDoneToday ? priorCompletedDays + 1 : priorCompletedDays;
 
   return {
@@ -305,35 +292,53 @@ export function calculateConsecutiveStreak(
 }
 
 /**
- * Ensures completedRoutineDates contains enough consecutive dates to match a known persisted streak count
- * across month and year transitions.
+ * Reconciles completedRoutineDates with a known persisted streak count ONLY when there is no
+ * broken gap between the most recent completed date and yesterday/today (e.g., when migrating a legacy
+ * user who has a persisted continuous streak integer and lastActiveDate is today or yesterday).
+ * Never backfills across a broken day.
  */
 export function reconcileStreakDatesWithKnownCount(
   completedDates: string[],
   todayStr: string,
   knownStreakCount: number,
-  includeToday = false
+  includeToday = false,
+  lastQualifiedDate?: string | null
 ): string[] {
   const cleanSet = new Set(
     (completedDates || [])
       .map((d) => (typeof d === 'string' ? d.trim() : ''))
       .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
   );
+  if (includeToday) {
+    cleanSet.add(todayStr);
+  }
   const targetStreak = Math.max(0, Math.round(Number(knownStreakCount) || 0));
   if (targetStreak <= 0) {
     return Array.from(cleanSet).sort();
   }
 
-  const { streak: currentCalculated } = calculateConsecutiveStreak(Array.from(cleanSet), todayStr);
-  if (currentCalculated >= targetStreak) {
+  const yesterdayStr = getPreviousDateString(todayStr);
+  const sortedExisting = Array.from(cleanSet).sort();
+  const mostRecentCompleted =
+    (lastQualifiedDate && /^\d{4}-\d{2}-\d{2}$/.test(lastQualifiedDate) ? lastQualifiedDate : null) ||
+    (sortedExisting.length > 0 ? sortedExisting[sortedExisting.length - 1] : null);
+
+  // If the user has historical dates but their most recent completed date is older than yesterday
+  // (meaning yesterday was missed/broken), NEVER backfill across the broken day!
+  if (mostRecentCompleted && mostRecentCompleted < yesterdayStr) {
     return Array.from(cleanSet).sort();
   }
 
-  let cursor = includeToday || cleanSet.has(todayStr) ? todayStr : getPreviousDateString(todayStr);
-  for (let i = 0; i < targetStreak; i++) {
-    cleanSet.add(cursor);
-    cursor = getPreviousDateString(cursor);
+  // Only backfill when the user has zero historical date array entries yet (legacy integer-only profile)
+  // AND their lastQualifiedDate is explicitly today or yesterday.
+  if (sortedExisting.length === 0 && lastQualifiedDate === yesterdayStr) {
+    let cursor = yesterdayStr;
+    for (let i = 0; i < targetStreak; i++) {
+      cleanSet.add(cursor);
+      cursor = getPreviousDateString(cursor);
+    }
   }
+
   return Array.from(cleanSet).sort();
 }
 
@@ -569,10 +574,12 @@ class StudyTrackerManager {
         this.dailyGoalMinutes = Math.round(syncSession.dailyGoalMinutes);
       }
 
-      const candidateKeys = Array.from(
-        new Set([this.getScopedStorageKey(), 'studyweb_streaks_v2_guest'])
-      );
+      // Strict user isolation: never merge 'studyweb_streaks_v2_guest' into an authenticated user's state
+      const candidateKeys = [this.getScopedStorageKey()];
       const snapshots: Record<string, any>[] = [];
+      if (syncSession.metaStats && Object.keys(syncSession.metaStats).length > 0) {
+        snapshots.push(syncSession.metaStats);
+      }
       for (const key of candidateKeys) {
         const raw = localStorage.getItem(key);
         if (!raw) continue;
@@ -582,9 +589,6 @@ class StudyTrackerManager {
             snapshots.push(parsed);
           }
         } catch {}
-      }
-      if (syncSession.metaStats && Object.keys(syncSession.metaStats).length > 0) {
-        snapshots.push(syncSession.metaStats);
       }
 
       if (snapshots.length === 0) return;
@@ -607,18 +611,15 @@ class StudyTrackerManager {
       }
 
       const todayStr = this.getTodayStr();
-      const mergedCompleted = new Set<string>(this.memoryStats.completedRoutineDates || []);
-      const mergedCelebrated = new Set<string>(this.memoryStats.celebratedDates || []);
-      const mergedTargets: Record<string, number> = {
-        ...(this.memoryStats.historicalTargets || {}),
-      };
-      const mergedHistory: Record<string, DailyHistoryEntry> = {
-        ...(this.memoryStats.dailyHistory || {}),
-      };
+      const mergedCompleted = new Set<string>();
+      const mergedCelebrated = new Set<string>();
+      const mergedTargets: Record<string, number> = {};
+      const mergedHistory: Record<string, DailyHistoryEntry> = {};
 
-      let maxKnownStreak = this.memoryStats.currentStreak || 0;
-      let maxKnownLongest = this.memoryStats.longestStreak || 0;
-      let knownLongestDate = this.memoryStats.longestStreakDate || null;
+      let maxKnownStreak = 0;
+      let maxKnownLongest = 0;
+      let knownLongestDate: string | null = null;
+      let mostRecentQualifiedDate: string | null = null;
 
       for (const snap of snapshots) {
         if (snap.historicalTargets && typeof snap.historicalTargets === 'object') {
@@ -627,15 +628,23 @@ class StudyTrackerManager {
         if (Array.isArray(snap.completedRoutineDates)) {
           for (const d of snap.completedRoutineDates) {
             if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.trim())) {
-              mergedCompleted.add(d.trim());
+              const cleanDate = d.trim();
+              mergedCompleted.add(cleanDate);
+              if (!mostRecentQualifiedDate || cleanDate > mostRecentQualifiedDate) {
+                mostRecentQualifiedDate = cleanDate;
+              }
             }
           }
         }
         if (Array.isArray(snap.celebratedDates)) {
           for (const d of snap.celebratedDates) {
             if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.trim())) {
-              mergedCelebrated.add(d.trim());
-              mergedCompleted.add(d.trim());
+              const cleanDate = d.trim();
+              mergedCelebrated.add(cleanDate);
+              mergedCompleted.add(cleanDate);
+              if (!mostRecentQualifiedDate || cleanDate > mostRecentQualifiedDate) {
+                mostRecentQualifiedDate = cleanDate;
+              }
             }
           }
         }
@@ -668,6 +677,9 @@ class StudyTrackerManager {
             };
             if (qual) {
               mergedCompleted.add(dStr);
+              if (!mostRecentQualifiedDate || dStr > mostRecentQualifiedDate) {
+                mostRecentQualifiedDate = dStr;
+              }
             }
           }
         }
@@ -707,6 +719,9 @@ class StudyTrackerManager {
             };
             if (prevQual) {
               mergedCompleted.add(snapLastDate);
+              if (!mostRecentQualifiedDate || snapLastDate > mostRecentQualifiedDate) {
+                mostRecentQualifiedDate = snapLastDate;
+              }
             }
           }
         }
@@ -722,25 +737,14 @@ class StudyTrackerManager {
         }
       }
 
-      // If currentStreak was zeroed out on a month/year rollover while the user has completed dates or longestStreak > 0, recover it
-      const hasHistoricalActivity =
-        mergedCompleted.size > 0 ||
-        Object.keys(mergedHistory).length > 0 ||
-        Object.keys(mergedTargets).some((d) => d < todayStr);
-      const effectiveTargetStreak =
-        maxKnownStreak > 0
-          ? maxKnownStreak
-          : hasHistoricalActivity && maxKnownLongest > 0
-          ? Math.max(mergedCompleted.size, maxKnownLongest)
-          : mergedCompleted.size;
-
       const todayTarget = Number(mergedTargets[todayStr]) || this.dailyGoalMinutes;
       const includeToday = Math.floor(this.memoryStats.todaySeconds / 60) >= todayTarget;
       const reconciledDates = reconcileStreakDatesWithKnownCount(
         Array.from(mergedCompleted),
         todayStr,
-        effectiveTargetStreak,
-        includeToday
+        maxKnownStreak,
+        includeToday,
+        mostRecentQualifiedDate
       );
 
       this.memoryStats.completedRoutineDates = reconciledDates.slice(-730);
@@ -861,8 +865,8 @@ class StudyTrackerManager {
         const newUid = session?.user?.id || null;
         if (newUid !== this.activeUserId) {
           this.activeUserId = newUid;
+          this.resetInMemoryStatsForDay(this.getTodayStr());
           if (!newUid) {
-            this.resetInMemoryStatsForDay(this.getTodayStr());
             this.broadcastUpdate();
           } else {
             this.hydrateFromLocalStreakSnapshot();
@@ -901,6 +905,7 @@ class StudyTrackerManager {
   public resetAllUserData(): void {
     try {
       localStorage.removeItem(this.getScopedStorageKey());
+      localStorage.removeItem('studyweb_streaks_v2_guest');
       localStorage.removeItem('studyweb_profile_daily_goal');
     } catch {}
     this.activeUserId = null;
@@ -997,11 +1002,8 @@ class StudyTrackerManager {
     try {
       const headers = await this.getAuthHeaders();
       const tz = encodeURIComponent(this.getTimezone());
-      const knownDates = encodeURIComponent(
-        (this.memoryStats.completedRoutineDates || []).slice(-365).join(',')
-      );
       const res = await fetch(
-        `/api/streaks/status?timezone=${tz}&completedDates=${knownDates}`,
+        `/api/streaks/status?timezone=${tz}`,
         {
           method: 'GET',
           headers,
@@ -1068,20 +1070,16 @@ class StudyTrackerManager {
       }
     }
 
-    const bestKnownStreak = Math.max(
-      this.memoryStats.currentStreak || 0,
-      Number(serverStreak.currentStreak) || 0
-    );
     const todayTarget =
       this.memoryStats.historicalTargets?.[todayStr] || this.dailyGoalMinutes;
     const includeToday = Math.floor(this.memoryStats.todaySeconds / 60) >= todayTarget;
+    if (includeToday) {
+      completedSet.add(todayStr);
+    }
 
-    this.memoryStats.completedRoutineDates = reconcileStreakDatesWithKnownCount(
-      Array.from(completedSet),
-      todayStr,
-      bestKnownStreak,
-      includeToday
-    ).slice(-730);
+    this.memoryStats.completedRoutineDates = Array.from(completedSet)
+      .sort()
+      .slice(-730);
 
     const { streak } = calculateConsecutiveStreak(
       this.memoryStats.completedRoutineDates || [],
@@ -1122,8 +1120,6 @@ class StudyTrackerManager {
           activityType: this.activeActivityType,
           subject: this.resolveCurrentSubject(),
           timezone: this.getTimezone(),
-          completedDates: this.memoryStats.completedRoutineDates || [],
-          historicalTargets: this.memoryStats.historicalTargets || {},
         }),
       });
       if (res.ok) {
@@ -1173,7 +1169,6 @@ class StudyTrackerManager {
       if (!session?.user) return;
       const uid = session.user.id;
       this.activeUserId = uid;
-      this.hydrateFromLocalStreakSnapshot();
 
       const todayStr = this.getTodayStr();
       const meta = session.user.user_metadata || {};
@@ -1213,7 +1208,7 @@ class StudyTrackerManager {
         .maybeSingle();
 
       const remoteLastDate =
-        typeof metaStats.lastActiveDate === 'string' ? metaStats.lastActiveDate : '';
+        typeof metaStats.lastActiveDate === 'string' ? metaStats.lastActiveDate.trim() : '';
       const isSameDayAsMeta = remoteLastDate === todayStr;
 
       let remoteProfileUpdatedToday = false;
@@ -1239,25 +1234,22 @@ class StudyTrackerManager {
       this.memoryStats.totalSeconds = this.memoryStats.todaySeconds;
       this.memoryStats.lastActiveDate = todayStr;
 
-      if (metaStats.historicalTargets && typeof metaStats.historicalTargets === 'object') {
-        this.memoryStats.historicalTargets = {
-          ...metaStats.historicalTargets,
-          ...(this.memoryStats.historicalTargets || {}),
-        };
-      }
-      if (!this.memoryStats.historicalTargets) {
-        this.memoryStats.historicalTargets = {};
-      }
+      // Authoritative backend targets from Supabase user_metadata
+      this.memoryStats.historicalTargets =
+        metaStats.historicalTargets && typeof metaStats.historicalTargets === 'object'
+          ? { ...metaStats.historicalTargets }
+          : {};
       if (!this.memoryStats.historicalTargets[todayStr]) {
         this.memoryStats.historicalTargets[todayStr] = this.dailyGoalMinutes;
       }
 
       if (Array.isArray(metaStats.celebratedDates)) {
-        const mergedCel = new Set([
-          ...(this.memoryStats.celebratedDates || []),
-          ...metaStats.celebratedDates.filter((d: any) => typeof d === 'string'),
-        ]);
-        this.memoryStats.celebratedDates = Array.from(mergedCel).slice(-120);
+        const cleanCel: string[] = metaStats.celebratedDates
+          .filter((d: any): d is string => typeof d === 'string')
+          .map((d: string) => d.trim());
+        this.memoryStats.celebratedDates = Array.from(new Set<string>(cleanCel)).slice(-120);
+      } else {
+        this.memoryStats.celebratedDates = [];
       }
 
       // If remoteLastDate was a previous day (e.g., last day of the previous month) and met its target, include it
@@ -1268,13 +1260,33 @@ class StudyTrackerManager {
         Boolean(remoteLastDate && remoteLastDate < todayStr) &&
         Math.floor((Number(metaStats.todaySeconds) || 0) / 60) >= remotePrevTarget;
 
+      // Also check study_daily_logs table in Supabase for authoritative qualified dates
+      let dbQualifiedDates: string[] = [];
+      try {
+        const { data: dbLogs } = await supabase
+          .from('study_daily_logs')
+          .select('study_date, qualified, qualifying_target_minutes, completed_seconds')
+          .eq('user_id', uid)
+          .order('study_date', { ascending: false })
+          .limit(730);
+        if (Array.isArray(dbLogs)) {
+          dbQualifiedDates = dbLogs
+            .filter((r: any) => r && r.qualified && typeof r.study_date === 'string')
+            .map((r: any) => String(r.study_date).trim());
+        }
+      } catch {}
+
+      const metaCompletedList: string[] = Array.isArray(metaStats.completedRoutineDates)
+        ? metaStats.completedRoutineDates
+            .filter((d: any): d is string => typeof d === 'string')
+            .map((d: string) => d.trim())
+        : [];
+
       let completedList: string[] = Array.from(
-        new Set([
-          ...(this.memoryStats.completedRoutineDates || []),
+        new Set<string>([
+          ...dbQualifiedDates,
           ...(this.memoryStats.celebratedDates || []),
-          ...(Array.isArray(metaStats.completedRoutineDates)
-            ? metaStats.completedRoutineDates.filter((d: any) => typeof d === 'string')
-            : []),
+          ...metaCompletedList,
           ...(remotePrevQualified ? [remoteLastDate] : []),
         ])
       );
@@ -1284,11 +1296,10 @@ class StudyTrackerManager {
         Number((profileRow as any)?.streak) || 0,
         Number((profileRow as any)?.streak_days) || 0,
         Number((profileRow as any)?.current_streak) || 0,
-        Number(metaStats.currentStreak) || 0,
-        this.memoryStats.currentStreak || 0
+        Number(metaStats.currentStreak) || 0
       );
 
-      // Enforce today's target check (while strictly preserving all historical dates across months and years)
+      // Enforce today's target check
       const todayTarget =
         this.memoryStats.historicalTargets[todayStr] || this.dailyGoalMinutes;
       const todayMinutes = Math.floor(this.memoryStats.todaySeconds / 60);
@@ -1303,7 +1314,8 @@ class StudyTrackerManager {
           completedList,
           todayStr,
           savedProfileStreak,
-          todayMinutes >= todayTarget
+          todayMinutes >= todayTarget,
+          remoteLastDate || null
         );
       }
 
@@ -1312,23 +1324,24 @@ class StudyTrackerManager {
         .slice(-730);
 
       // Populate dailyHistory entries for all completed dates
-      if (!this.memoryStats.dailyHistory) this.memoryStats.dailyHistory = {};
+      this.memoryStats.dailyHistory = {};
       for (const dStr of this.memoryStats.completedRoutineDates) {
         const tMins =
           this.memoryStats.historicalTargets[dStr] || this.dailyGoalMinutes;
-        const existingEntry = this.memoryStats.dailyHistory[dStr];
         const secs =
           dStr === todayStr
             ? Math.max(this.memoryStats.todaySeconds, tMins * 60)
-            : Math.max(existingEntry?.completedSeconds || 0, tMins * 60);
+            : tMins * 60;
         this.memoryStats.dailyHistory[dStr] = {
           date: dStr,
           completedSeconds: secs,
           completedMinutes: Math.floor(secs / 60),
           targetMinutes: tMins,
           qualified: true,
-          qualifiedAt: existingEntry?.qualifiedAt || new Date().toISOString(),
-          celebratedAt: existingEntry?.celebratedAt || null,
+          qualifiedAt: new Date().toISOString(),
+          celebratedAt: this.memoryStats.celebratedDates.includes(dStr)
+            ? new Date().toISOString()
+            : null,
         };
       }
 
@@ -1352,11 +1365,10 @@ class StudyTrackerManager {
       const { longestStreak, longestStreakDate } = computeLongestRun(
         this.memoryStats.completedRoutineDates,
         Math.max(
-          this.memoryStats.longestStreak,
           Number(metaStats.longestStreak) || 0,
           savedProfileStreak
         ),
-        this.memoryStats.longestStreakDate || metaStats.longestStreakDate || null
+        metaStats.longestStreakDate || null
       );
       this.memoryStats.longestStreak = Math.max(longestStreak, streak);
       this.memoryStats.longestStreakDate = longestStreakDate;

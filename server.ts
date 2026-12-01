@@ -573,6 +573,151 @@ export async function createExpressApp(): Promise<express.Express> {
     }
   );
 
+  // Authoritative Server-Side Quiz History Store (strictly isolated by verified Supabase user ID)
+  const serverQuizHistoryStore = new Map<string, any[]>();
+
+  async function verifyQuizHistoryUser(
+    req: express.Request
+  ): Promise<{ userId: string | null; supabase: any | null; userMeta: Record<string, any> }> {
+    const authHeader = req.headers.authorization;
+    const supabase = getSupabaseServerClient(authHeader);
+    if (supabase && authHeader && authHeader.startsWith("Bearer ")) {
+      try {
+        const { data, error } = await supabase.auth.getUser();
+        if (!error && data?.user?.id) {
+          return {
+            userId: String(data.user.id),
+            supabase,
+            userMeta: data.user.user_metadata || {},
+          };
+        }
+      } catch {}
+    }
+    return { userId: null, supabase, userMeta: {} };
+  }
+
+  // GET /api/quizzes/history — Retrieve authoritative quiz history strictly for the authenticated user from backend/database
+  app.get("/api/quizzes/history", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { userId, supabase, userMeta } = await verifyQuizHistoryUser(req);
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          error: "Authentication required to load quiz history.",
+          sessions: [],
+        });
+      }
+
+      const rawMetaSessions = Array.isArray(userMeta?.quiz_history_v1)
+        ? userMeta.quiz_history_v1
+        : [];
+      let profileSessions: any[] = [];
+      if (supabase) {
+        try {
+          const { data: profRow } = await supabase
+            .from("profiles")
+            .select("onboarding_data")
+            .eq("id", userId)
+            .maybeSingle();
+          if (Array.isArray(profRow?.onboarding_data?.quiz_history_v1)) {
+            profileSessions = profRow.onboarding_data.quiz_history_v1;
+          }
+        } catch {}
+      }
+
+      const memSessions = serverQuizHistoryStore.get(userId) || [];
+      const byId = new Map<string, any>();
+
+      for (const list of [profileSessions, rawMetaSessions, memSessions]) {
+        for (const item of list) {
+          if (!item || typeof item !== "object" || !item.id || !Array.isArray(item.questions)) {
+            continue;
+          }
+          // Enforce strict userId ownership check: reject any record tagged with a different userId
+          if (item.userId && String(item.userId) !== userId) {
+            continue;
+          }
+          const normalized = { ...item, userId };
+          const prev = byId.get(item.id);
+          if (!prev) {
+            byId.set(item.id, normalized);
+          } else {
+            const prevAttempts = Number(prev.attemptCount) || (Array.isArray(prev.attempts) ? prev.attempts.length : 0);
+            const currAttempts = Number(normalized.attemptCount) || (Array.isArray(normalized.attempts) ? normalized.attempts.length : 0);
+            byId.set(item.id, currAttempts >= prevAttempts ? normalized : prev);
+          }
+        }
+      }
+
+      const sessions = Array.from(byId.values())
+        .sort((a, b) => {
+          const tA = new Date(a.lastAttemptedAt || a.createdAt || 0).getTime();
+          const tB = new Date(b.lastAttemptedAt || b.createdAt || 0).getTime();
+          return tB - tA;
+        })
+        .slice(0, 40);
+
+      serverQuizHistoryStore.set(userId, sessions);
+      return res.json({ success: true, userId, sessions });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to load quiz history",
+        sessions: [],
+      });
+    }
+  });
+
+  // POST /api/quizzes/history — Save authoritative quiz history strictly for the authenticated user to backend/database
+  app.post("/api/quizzes/history", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { userId, supabase } = await verifyQuizHistoryUser(req);
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          error: "Authentication required to save quiz history.",
+        });
+      }
+
+      const incoming = Array.isArray(req.body?.sessions) ? req.body.sessions : [];
+      const sanitized = incoming
+        .filter((s: any) => {
+          if (!s || typeof s !== "object" || !s.id || !Array.isArray(s.questions)) return false;
+          // Reject any session belonging to a different user
+          if (s.userId && String(s.userId) !== userId) return false;
+          return true;
+        })
+        .map((s: any) => ({
+          ...s,
+          userId,
+        }))
+        .slice(0, 40);
+
+      serverQuizHistoryStore.set(userId, sanitized);
+
+      if (supabase) {
+        try {
+          const compact = sanitized.slice(0, 15);
+          await supabase.auth.updateUser({
+            data: {
+              quiz_history_v1: compact,
+              quiz_history_updated_at: new Date().toISOString(),
+            },
+          });
+        } catch {}
+      }
+
+      return res.json({ success: true, userId, sessions: sanitized });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to save quiz history",
+      });
+    }
+  });
+
   // API Route: Resilient Profile & Daily Focus Target Sync (/api/profile)
   app.get("/api/profile", async (req, res) => {
     res.setHeader("Content-Type", "application/json");

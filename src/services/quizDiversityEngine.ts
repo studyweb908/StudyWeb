@@ -19,7 +19,7 @@ import type {
   QuizQuestionPayload,
   QuizQuestionType,
   SourceUnderstanding
-} from './studyGenerationEngine';
+} from './studyGenerationEngine.js';
 
 export type AcademicSubjectDomain =
   | 'mathematics'
