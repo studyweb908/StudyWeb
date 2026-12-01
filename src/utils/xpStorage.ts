@@ -114,18 +114,41 @@ export function addXp(amount: number, reason: string, userId?: string | null): F
     );
   } catch {}
 
-  // Best-effort cloud sync to user_metadata
+  // Best-effort cloud sync to user_metadata (merge monotonically so another device's XP is preserved)
   supabase.auth
-    .getSession()
+    .getUser()
     .then(({ data }) => {
-      if (data?.session?.user) {
+      const user = data?.user;
+      if (user) {
+        const cloud = user.user_metadata?.studyweb_xp_v1;
+        const mergedTotalXp = Math.max(
+          nextState.totalXp,
+          (Number(cloud?.totalXp) || 0) + cleanAmount
+        );
+        const mergedTodayXp =
+          cloud?.lastXpDate === today
+            ? Math.max(nextState.todayXp, (Number(cloud?.todayXp) || 0) + cleanAmount)
+            : nextState.todayXp;
+        if (mergedTotalXp !== nextState.totalXp || mergedTodayXp !== nextState.todayXp) {
+          const reconciled: XpState = {
+            ...nextState,
+            totalXp: mergedTotalXp,
+            todayXp: mergedTodayXp
+          };
+          try {
+            localStorage.setItem(getXpStorageKey(user.id), JSON.stringify(reconciled));
+            window.dispatchEvent(
+              new CustomEvent('studyweb-xp-updated', { detail: formatXpStats(reconciled) })
+            );
+          } catch {}
+        }
         supabase.auth
           .updateUser({
             data: {
               studyweb_xp_v1: {
-                totalXp: nextState.totalXp,
-                todayXp: nextState.todayXp,
-                lastXpDate: nextState.lastXpDate
+                totalXp: mergedTotalXp,
+                todayXp: mergedTodayXp,
+                lastXpDate: today
               }
             }
           })
@@ -145,23 +168,29 @@ export async function hydrateXpFromCloud(): Promise<FormattedXpStats> {
     } = await supabase.auth.getUser();
     if (!user) return formatXpStats(local);
 
+    const scopedLocal = loadXpState(user.id);
+    const base = scopedLocal.totalXp >= local.totalXp ? scopedLocal : local;
     const cloud = user.user_metadata?.studyweb_xp_v1;
-    if (cloud && typeof cloud.totalXp === 'number' && cloud.totalXp > local.totalXp) {
-      const today = getTodayDateKey();
+    const today = getTodayDateKey();
+    const cloudTotal = Number(cloud?.totalXp) || 0;
+    const cloudToday = cloud?.lastXpDate === today ? Number(cloud?.todayXp) || 0 : 0;
+
+    if (cloud && (cloudTotal > base.totalXp || cloudToday > base.todayXp)) {
       const merged: XpState = {
-        totalXp: Math.max(local.totalXp, cloud.totalXp),
+        totalXp: Math.max(base.totalXp, cloudTotal),
         todayXp:
           cloud.lastXpDate === today
-            ? Math.max(local.todayXp, Number(cloud.todayXp) || 0)
-            : local.todayXp,
+            ? Math.max(base.todayXp, cloudToday)
+            : base.todayXp,
         lastXpDate: today,
-        history: local.history
+        history: base.history
       };
       localStorage.setItem(getXpStorageKey(user.id), JSON.stringify(merged));
       const formatted = formatXpStats(merged);
       window.dispatchEvent(new CustomEvent('studyweb-xp-updated', { detail: formatted }));
       return formatted;
     }
+    return formatXpStats(base);
   } catch {}
   return formatXpStats(local);
 }
@@ -171,12 +200,21 @@ export function useXpStats(): FormattedXpStats {
 
   useEffect(() => {
     const refresh = () => setStats(getXpStats());
-    hydrateXpFromCloud().then((s) => setStats(s)).catch(() => {});
+    const syncFromCloud = () => {
+      refresh();
+      hydrateXpFromCloud().then((s) => setStats(s)).catch(() => {});
+    };
+
+    syncFromCloud();
 
     window.addEventListener('studyweb-xp-updated', refresh);
+    window.addEventListener('studyweb_profile_updated', syncFromCloud);
+    window.addEventListener('studyweb-login-success', syncFromCloud);
     window.addEventListener('storage', refresh);
     return () => {
       window.removeEventListener('studyweb-xp-updated', refresh);
+      window.removeEventListener('studyweb_profile_updated', syncFromCloud);
+      window.removeEventListener('studyweb-login-success', syncFromCloud);
       window.removeEventListener('storage', refresh);
     };
   }, []);

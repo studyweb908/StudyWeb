@@ -390,6 +390,10 @@ class StudyTrackerManager {
   private dailyGoalMinutes: number = DEFAULT_DAILY_GOAL_MINUTES;
   private lastAuthMetaSyncAt: number = 0;
   private isSyncingSupabase: boolean = false;
+  private hasCompletedInitialCloudSync: boolean = false;
+  private localGoalDirty: boolean = false;
+  private activeCloudSyncPromise: Promise<void> | null = null;
+  private lastCloudRefreshAt: number = 0;
   private pendingServerHeartbeatSeconds: number = 0;
   private lastServerHeartbeatAt: number = 0;
   private broadcastChannel: BroadcastChannel | null = null;
@@ -438,6 +442,7 @@ class StudyTrackerManager {
   public setDailyGoalMinutes(mins: number): void {
     const clean = Math.max(5, Math.min(720, Math.round(Number(mins) || DEFAULT_DAILY_GOAL_MINUTES)));
     this.dailyGoalMinutes = clean;
+    this.localGoalDirty = true;
 
     const todayStr = this.getTodayStr();
     const completedSet = new Set(this.memoryStats.completedRoutineDates || []);
@@ -796,8 +801,7 @@ class StudyTrackerManager {
     this.initialized = true;
 
     this.hydrateFromLocalStreakSnapshot();
-    this.reconcileWithSupabase();
-    this.syncStatusFromServer();
+    this.syncWithBackend(true);
 
     // Cross-tab deduplication channel so multiple open StudyWeb tabs never double-count seconds
     if (typeof BroadcastChannel !== 'undefined') {
@@ -831,6 +835,17 @@ class StudyTrackerManager {
     window.addEventListener('click', onActivity, { passive: true });
     window.addEventListener('scroll', onActivity, { passive: true });
     window.addEventListener('touchstart', onActivity, { passive: true });
+    window.addEventListener('focus', () => {
+      onActivity();
+      this.syncWithBackend(true);
+    });
+    window.addEventListener('storage', (e: StorageEvent) => {
+      if (e.key && e.key === this.getScopedStorageKey()) {
+        this.hydrateFromLocalStreakSnapshot();
+        this.evaluateDailyRoutineStreak(false);
+        this.broadcastUpdate();
+      }
+    });
     window.addEventListener('studyweb_profile_updated', (e: Event) => {
       const detail = (e as CustomEvent)?.detail;
       if (detail?.dailyGoalMinutes && Number.isFinite(Number(detail.dailyGoalMinutes))) {
@@ -851,6 +866,7 @@ class StudyTrackerManager {
       if (document.visibilityState === 'visible') {
         onActivity();
         this.checkDailyRollover();
+        this.syncWithBackend(true);
       } else {
         this.flushHeartbeatToServer();
       }
@@ -860,19 +876,29 @@ class StudyTrackerManager {
       this.tickStudySession();
     }, 1000);
 
+    // Periodic cross-device pull so another open browser/device converges automatically
+    setInterval(() => {
+      if (document.visibilityState === 'visible' && this.activeUserId) {
+        this.syncWithBackend(true);
+      }
+    }, 30_000);
+
     if (supabase) {
-      supabase.auth.onAuthStateChange((_event, session) => {
+      supabase.auth.onAuthStateChange((event, session) => {
         const newUid = session?.user?.id || null;
         if (newUid !== this.activeUserId) {
           this.activeUserId = newUid;
+          this.hasCompletedInitialCloudSync = false;
+          this.localGoalDirty = false;
           this.resetInMemoryStatsForDay(this.getTodayStr());
           if (!newUid) {
             this.broadcastUpdate();
           } else {
             this.hydrateFromLocalStreakSnapshot();
-            this.reconcileWithSupabase();
-            this.syncStatusFromServer();
+            this.syncWithBackend(true);
           }
+        } else if (newUid && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED')) {
+          this.syncWithBackend(true);
         }
       });
     }
@@ -997,16 +1023,43 @@ class StudyTrackerManager {
     return headers;
   }
 
-  public async syncStatusFromServer(): Promise<void> {
+  public async syncWithBackend(forceRefresh = false): Promise<void> {
+    if (typeof window === 'undefined') return;
+    if (this.activeCloudSyncPromise) {
+      return this.activeCloudSyncPromise;
+    }
+    if (!forceRefresh && this.hasCompletedInitialCloudSync && Date.now() - this.lastCloudRefreshAt < 10_000) {
+      return;
+    }
+
+    this.activeCloudSyncPromise = (async () => {
+      try {
+        await this.reconcileWithSupabase();
+        await this.syncStatusFromServer(forceRefresh);
+        this.hasCompletedInitialCloudSync = true;
+        this.lastCloudRefreshAt = Date.now();
+        this.evaluateDailyRoutineStreak(false);
+        this.persistLocalStreakSnapshot();
+        this.broadcastUpdate();
+      } finally {
+        this.activeCloudSyncPromise = null;
+      }
+    })();
+
+    return this.activeCloudSyncPromise;
+  }
+
+  public async syncStatusFromServer(forceRefresh = false): Promise<void> {
     if (typeof window === 'undefined') return;
     try {
       const headers = await this.getAuthHeaders();
       const tz = encodeURIComponent(this.getTimezone());
       const res = await fetch(
-        `/api/streaks/status?timezone=${tz}`,
+        `/api/streaks/status?timezone=${tz}${forceRefresh ? '&refresh=1' : ''}`,
         {
           method: 'GET',
           headers,
+          cache: 'no-store',
         }
       );
       if (!res.ok) return;
@@ -1021,12 +1074,11 @@ class StudyTrackerManager {
     if (!serverStreak) return;
     const todayStr = this.getTodayStr();
 
-    const savedLocalGoal = Number(localStorage.getItem('studyweb_profile_daily_goal'));
-    const hasExplicitLocalGoal = Number.isFinite(savedLocalGoal) && savedLocalGoal >= 5;
-    if (hasExplicitLocalGoal) {
-      this.dailyGoalMinutes = Math.round(savedLocalGoal);
-    } else if (Number(serverStreak.dailyGoalMinutes) >= 5) {
+    if (!this.localGoalDirty && Number(serverStreak.dailyGoalMinutes) >= 5) {
       this.dailyGoalMinutes = Math.round(Number(serverStreak.dailyGoalMinutes));
+      try {
+        localStorage.setItem('studyweb_profile_daily_goal', String(this.dailyGoalMinutes));
+      } catch {}
     }
 
     if (Number(serverStreak.todayCompletedSeconds) > this.memoryStats.todaySeconds) {
@@ -1170,42 +1222,67 @@ class StudyTrackerManager {
       const uid = session.user.id;
       this.activeUserId = uid;
 
+      // Refresh user_metadata from Supabase Auth server so another login/device's updates appear immediately
+      let freshUser = session.user;
+      try {
+        const { data: userRes } = await supabase.auth.getUser();
+        if (userRes?.user && userRes.user.id === uid) {
+          freshUser = userRes.user;
+        }
+      } catch {}
+
       const todayStr = this.getTodayStr();
-      const meta = session.user.user_metadata || {};
+      const meta = freshUser.user_metadata || {};
       const metaStats = meta.study_stats || {};
 
-      const savedLocalGoal = Number(localStorage.getItem('studyweb_profile_daily_goal'));
-      const hasExplicitLocalGoal = Number.isFinite(savedLocalGoal) && savedLocalGoal >= 5;
+      const [profileRes, settingsRes, dbLogsRes] = await Promise.allSettled([
+        supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
+        supabase.from('study_streak_settings').select('*').eq('user_id', uid).maybeSingle(),
+        supabase
+          .from('study_daily_logs')
+          .select('study_date, qualified, qualifying_target_minutes, completed_seconds, qualified_at, celebrated_at')
+          .eq('user_id', uid)
+          .order('study_date', { ascending: false })
+          .limit(730),
+      ]);
 
-      if (hasExplicitLocalGoal) {
-        this.dailyGoalMinutes = Math.round(savedLocalGoal);
-      } else if (
-        Number.isFinite(Number(meta.daily_goal_minutes)) &&
-        Number(meta.daily_goal_minutes) >= 5
-      ) {
-        this.dailyGoalMinutes = Math.round(Number(meta.daily_goal_minutes));
-      } else if (
-        Number.isFinite(Number(metaStats.dailyGoalMinutes)) &&
-        Number(metaStats.dailyGoalMinutes) >= 5
-      ) {
-        this.dailyGoalMinutes = Math.round(Number(metaStats.dailyGoalMinutes));
+      const profileRow =
+        profileRes.status === 'fulfilled' && !profileRes.value.error ? profileRes.value.data : null;
+      const settingsRow =
+        settingsRes.status === 'fulfilled' && !settingsRes.value.error ? settingsRes.value.data : null;
+      const dbLogs =
+        dbLogsRes.status === 'fulfilled' && !dbLogsRes.value.error && Array.isArray(dbLogsRes.value.data)
+          ? dbLogsRes.value.data
+          : [];
+
+      const remoteGoal =
+        (Number(settingsRow?.daily_goal_minutes) >= 5 ? Number(settingsRow.daily_goal_minutes) : undefined) ??
+        (Number((profileRow as any)?.daily_goal_minutes) >= 5 ? Number((profileRow as any).daily_goal_minutes) : undefined) ??
+        (Number(meta.daily_goal_minutes) >= 5 ? Number(meta.daily_goal_minutes) : undefined) ??
+        (Number(metaStats.dailyGoalMinutes) >= 5 ? Number(metaStats.dailyGoalMinutes) : undefined);
+
+      if (!this.localGoalDirty && remoteGoal) {
+        this.dailyGoalMinutes = Math.round(remoteGoal);
+        try {
+          localStorage.setItem('studyweb_profile_daily_goal', String(this.dailyGoalMinutes));
+        } catch {}
       }
 
-      if (typeof metaStats.soundEnabled === 'boolean') {
+      if (typeof settingsRow?.sound_enabled === 'boolean') {
+        this.memoryStats.soundEnabled = settingsRow.sound_enabled;
+      } else if (typeof metaStats.soundEnabled === 'boolean') {
         this.memoryStats.soundEnabled = metaStats.soundEnabled;
       }
-      if (typeof metaStats.animationsEnabled === 'boolean') {
+      if (typeof settingsRow?.animations_enabled === 'boolean') {
+        this.memoryStats.animationsEnabled = settingsRow.animations_enabled;
+      } else if (typeof metaStats.animationsEnabled === 'boolean') {
         this.memoryStats.animationsEnabled = metaStats.animationsEnabled;
       }
-      if (typeof metaStats.timezone === 'string' && metaStats.timezone) {
+      if (typeof settingsRow?.timezone === 'string' && settingsRow.timezone) {
+        this.memoryStats.timezone = settingsRow.timezone;
+      } else if (typeof metaStats.timezone === 'string' && metaStats.timezone) {
         this.memoryStats.timezone = metaStats.timezone;
       }
-
-      const { data: profileRow } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', uid)
-        .maybeSingle();
 
       const remoteLastDate =
         typeof metaStats.lastActiveDate === 'string' ? metaStats.lastActiveDate.trim() : '';
@@ -1220,61 +1297,138 @@ class StudyTrackerManager {
         }
       }
 
-      let restoredTodaySeconds = 0;
-      if (isSameDayAsMeta && Number.isFinite(Number(metaStats.todaySeconds))) {
-        restoredTodaySeconds = Math.max(0, Number(metaStats.todaySeconds));
-      } else if (remoteProfileUpdatedToday && Number.isFinite(Number(profileRow?.study_hours))) {
-        restoredTodaySeconds = Math.max(0, Math.round(Number(profileRow?.study_hours) * 3600));
-      }
+      const mergedDailyHistory: Record<string, DailyHistoryEntry> = {
+        ...(this.memoryStats.dailyHistory || {}),
+      };
+      const dbTodayRow = dbLogs.find((r: any) => String(r?.study_date || '').trim() === todayStr);
+      const dbTodaySeconds = Math.max(0, Number(dbTodayRow?.completed_seconds) || 0);
+      const metaTodaySeconds =
+        isSameDayAsMeta && Number.isFinite(Number(metaStats.todaySeconds))
+          ? Math.max(0, Number(metaStats.todaySeconds))
+          : 0;
+      const profTodaySeconds =
+        remoteProfileUpdatedToday && Number.isFinite(Number(profileRow?.study_hours))
+          ? Math.max(0, Math.round(Number(profileRow?.study_hours) * 3600))
+          : 0;
 
-      this.memoryStats.todaySeconds = Math.max(
+      const restoredTodaySeconds = Math.max(
         this.memoryStats.todaySeconds,
-        restoredTodaySeconds
+        dbTodaySeconds,
+        metaTodaySeconds,
+        profTodaySeconds
       );
-      this.memoryStats.totalSeconds = this.memoryStats.todaySeconds;
+
+      this.memoryStats.todaySeconds = restoredTodaySeconds;
+      this.memoryStats.totalSeconds = restoredTodaySeconds;
       this.memoryStats.lastActiveDate = todayStr;
 
-      // Authoritative backend targets from Supabase user_metadata
-      this.memoryStats.historicalTargets =
-        metaStats.historicalTargets && typeof metaStats.historicalTargets === 'object'
-          ? { ...metaStats.historicalTargets }
-          : {};
-      if (!this.memoryStats.historicalTargets[todayStr]) {
+      // Merge targets conservatively (never overwrite with empty)
+      this.memoryStats.historicalTargets = {
+        ...(metaStats.historicalTargets && typeof metaStats.historicalTargets === 'object'
+          ? metaStats.historicalTargets
+          : {}),
+        ...(this.memoryStats.historicalTargets || {}),
+      };
+      if (!this.memoryStats.historicalTargets[todayStr] || !this.memoryStats.completedRoutineDates?.includes(todayStr)) {
         this.memoryStats.historicalTargets[todayStr] = this.dailyGoalMinutes;
       }
 
+      const celebratedSet = new Set<string>(this.memoryStats.celebratedDates || []);
       if (Array.isArray(metaStats.celebratedDates)) {
-        const cleanCel: string[] = metaStats.celebratedDates
-          .filter((d: any): d is string => typeof d === 'string')
-          .map((d: string) => d.trim());
-        this.memoryStats.celebratedDates = Array.from(new Set<string>(cleanCel)).slice(-120);
-      } else {
-        this.memoryStats.celebratedDates = [];
+        for (const d of metaStats.celebratedDates) {
+          if (typeof d === 'string' && d.trim()) celebratedSet.add(d.trim());
+        }
       }
 
-      // If remoteLastDate was a previous day (e.g., last day of the previous month) and met its target, include it
+      const dbQualifiedDates: string[] = [];
+      for (const r of dbLogs) {
+        if (!r || typeof r.study_date !== 'string') continue;
+        const dStr = String(r.study_date).trim();
+        const prev = mergedDailyHistory[dStr];
+        const dbSecs = Math.max(0, Number(r.completed_seconds) || 0);
+        const mergedSecs = Math.max(
+          prev?.completedSeconds || 0,
+          dbSecs,
+          dStr === todayStr ? restoredTodaySeconds : 0
+        );
+        const tMins =
+          prev?.targetMinutes ||
+          Number(r.qualifying_target_minutes) ||
+          this.memoryStats.historicalTargets[dStr] ||
+          this.dailyGoalMinutes;
+        const isQual = Boolean(prev?.qualified || r.qualified || Math.floor(mergedSecs / 60) >= tMins);
+        this.memoryStats.historicalTargets[dStr] = tMins;
+
+        if (r.celebrated_at) celebratedSet.add(dStr);
+
+        if (mergedSecs > 0 || isQual) {
+          mergedDailyHistory[dStr] = {
+            date: dStr,
+            completedSeconds: mergedSecs,
+            completedMinutes: Math.floor(mergedSecs / 60),
+            targetMinutes: tMins,
+            qualified: isQual,
+            qualifiedAt: prev?.qualifiedAt || r.qualified_at || (isQual ? new Date().toISOString() : null),
+            celebratedAt: prev?.celebratedAt || r.celebrated_at || (celebratedSet.has(dStr) ? new Date().toISOString() : null),
+          };
+        }
+        if (isQual) {
+          dbQualifiedDates.push(dStr);
+        }
+      }
+
+      // Restore metaStats partial or past-day history too if present
+      if (metaStats.dailyHistory && typeof metaStats.dailyHistory === 'object') {
+        for (const [dStr, entry] of Object.entries<any>(metaStats.dailyHistory)) {
+          if (!entry || !/^\d{4}-\d{2}-\d{2}$/.test(dStr)) continue;
+          const prev = mergedDailyHistory[dStr];
+          const entrySecs = Math.max(0, Number(entry.completedSeconds) || 0);
+          const mergedSecs = Math.max(prev?.completedSeconds || 0, entrySecs);
+          const tMins =
+            prev?.targetMinutes ||
+            Number(entry.targetMinutes) ||
+            this.memoryStats.historicalTargets[dStr] ||
+            this.dailyGoalMinutes;
+          const isQual = Boolean(prev?.qualified || entry.qualified || Math.floor(mergedSecs / 60) >= tMins);
+          if (mergedSecs > 0 || isQual) {
+            mergedDailyHistory[dStr] = {
+              date: dStr,
+              completedSeconds: mergedSecs,
+              completedMinutes: Math.floor(mergedSecs / 60),
+              targetMinutes: tMins,
+              qualified: isQual,
+              qualifiedAt: prev?.qualifiedAt || entry.qualifiedAt || null,
+              celebratedAt: prev?.celebratedAt || entry.celebratedAt || null,
+            };
+          }
+        }
+      }
+
+      this.memoryStats.celebratedDates = Array.from(celebratedSet).slice(-120);
+
+      // If remoteLastDate was a previous day with study seconds, preserve it in mergedDailyHistory
       const remotePrevTarget =
         (remoteLastDate && this.memoryStats.historicalTargets?.[remoteLastDate]) ||
         this.dailyGoalMinutes;
+      const remotePrevSeconds = Math.max(0, Number(metaStats.todaySeconds) || 0);
       const remotePrevQualified =
         Boolean(remoteLastDate && remoteLastDate < todayStr) &&
-        Math.floor((Number(metaStats.todaySeconds) || 0) / 60) >= remotePrevTarget;
+        Math.floor(remotePrevSeconds / 60) >= remotePrevTarget;
 
-      // Also check study_daily_logs table in Supabase for authoritative qualified dates
-      let dbQualifiedDates: string[] = [];
-      try {
-        const { data: dbLogs } = await supabase
-          .from('study_daily_logs')
-          .select('study_date, qualified, qualifying_target_minutes, completed_seconds')
-          .eq('user_id', uid)
-          .order('study_date', { ascending: false })
-          .limit(730);
-        if (Array.isArray(dbLogs)) {
-          dbQualifiedDates = dbLogs
-            .filter((r: any) => r && r.qualified && typeof r.study_date === 'string')
-            .map((r: any) => String(r.study_date).trim());
-        }
-      } catch {}
+      if (remoteLastDate && remoteLastDate < todayStr && remotePrevSeconds > 0) {
+        const prev = mergedDailyHistory[remoteLastDate];
+        const mergedSecs = Math.max(prev?.completedSeconds || 0, remotePrevSeconds);
+        const isQual = Boolean(prev?.qualified || remotePrevQualified);
+        mergedDailyHistory[remoteLastDate] = {
+          date: remoteLastDate,
+          completedSeconds: mergedSecs,
+          completedMinutes: Math.floor(mergedSecs / 60),
+          targetMinutes: remotePrevTarget,
+          qualified: isQual,
+          qualifiedAt: prev?.qualifiedAt || (isQual ? new Date().toISOString() : null),
+          celebratedAt: prev?.celebratedAt || null,
+        };
+      }
 
       const metaCompletedList: string[] = Array.isArray(metaStats.completedRoutineDates)
         ? metaStats.completedRoutineDates
@@ -1296,10 +1450,11 @@ class StudyTrackerManager {
         Number((profileRow as any)?.streak) || 0,
         Number((profileRow as any)?.streak_days) || 0,
         Number((profileRow as any)?.current_streak) || 0,
+        Number(settingsRow?.current_streak) || 0,
         Number(metaStats.currentStreak) || 0
       );
 
-      // Enforce today's target check
+      // Enforce today's target check cleanly
       const todayTarget =
         this.memoryStats.historicalTargets[todayStr] || this.dailyGoalMinutes;
       const todayMinutes = Math.floor(this.memoryStats.todaySeconds / 60);
@@ -1323,37 +1478,61 @@ class StudyTrackerManager {
         .sort()
         .slice(-730);
 
-      // Populate dailyHistory entries for all completed dates
-      this.memoryStats.dailyHistory = {};
+      // Merge completed dates into mergedDailyHistory without destroying actual completed_seconds
       for (const dStr of this.memoryStats.completedRoutineDates) {
+        const prev = mergedDailyHistory[dStr];
         const tMins =
-          this.memoryStats.historicalTargets[dStr] || this.dailyGoalMinutes;
+          prev?.targetMinutes ||
+          this.memoryStats.historicalTargets[dStr] ||
+          this.dailyGoalMinutes;
         const secs =
           dStr === todayStr
-            ? Math.max(this.memoryStats.todaySeconds, tMins * 60)
-            : tMins * 60;
-        this.memoryStats.dailyHistory[dStr] = {
+            ? Math.max(prev?.completedSeconds || 0, this.memoryStats.todaySeconds)
+            : Math.max(prev?.completedSeconds || 0, tMins * 60);
+        mergedDailyHistory[dStr] = {
           date: dStr,
           completedSeconds: secs,
           completedMinutes: Math.floor(secs / 60),
           targetMinutes: tMins,
           qualified: true,
-          qualifiedAt: new Date().toISOString(),
-          celebratedAt: this.memoryStats.celebratedDates.includes(dStr)
-            ? new Date().toISOString()
-            : null,
+          qualifiedAt: prev?.qualifiedAt || new Date().toISOString(),
+          celebratedAt:
+            prev?.celebratedAt ||
+            (this.memoryStats.celebratedDates.includes(dStr) ? new Date().toISOString() : null),
         };
       }
+
+      // Ensure today's entry in dailyHistory matches todaySeconds accurately
+      if (this.memoryStats.todaySeconds > 0 || mergedDailyHistory[todayStr]) {
+        const prevToday = mergedDailyHistory[todayStr];
+        const todaySecs = Math.max(prevToday?.completedSeconds || 0, this.memoryStats.todaySeconds);
+        this.memoryStats.todaySeconds = todaySecs;
+        this.memoryStats.totalSeconds = todaySecs;
+        mergedDailyHistory[todayStr] = {
+          date: todayStr,
+          completedSeconds: todaySecs,
+          completedMinutes: Math.floor(todaySecs / 60),
+          targetMinutes: todayTarget,
+          qualified: Math.floor(todaySecs / 60) >= todayTarget,
+          qualifiedAt:
+            prevToday?.qualifiedAt ||
+            (Math.floor(todaySecs / 60) >= todayTarget ? new Date().toISOString() : null),
+          celebratedAt: prevToday?.celebratedAt || null,
+        };
+      }
+
+      this.memoryStats.dailyHistory = mergedDailyHistory;
 
       if (
         isSameDayAsMeta &&
         metaStats.subjectSeconds &&
         typeof metaStats.subjectSeconds === 'object'
       ) {
-        this.memoryStats.subjectSeconds = {
-          ...metaStats.subjectSeconds,
-          ...this.memoryStats.subjectSeconds,
-        };
+        const mergedSubj: Record<string, number> = { ...metaStats.subjectSeconds };
+        for (const [k, v] of Object.entries(this.memoryStats.subjectSeconds || {})) {
+          mergedSubj[k] = Math.max(Number(mergedSubj[k]) || 0, Number(v) || 0);
+        }
+        this.memoryStats.subjectSeconds = mergedSubj;
       }
 
       const { streak } = calculateConsecutiveStreak(
@@ -1366,13 +1545,16 @@ class StudyTrackerManager {
         this.memoryStats.completedRoutineDates,
         Math.max(
           Number(metaStats.longestStreak) || 0,
+          Number(settingsRow?.longest_streak) || 0,
+          Number((profileRow as any)?.longest_streak) || 0,
           savedProfileStreak
         ),
-        metaStats.longestStreakDate || null
+        metaStats.longestStreakDate || settingsRow?.longest_streak_date || null
       );
       this.memoryStats.longestStreak = Math.max(longestStreak, streak);
       this.memoryStats.longestStreakDate = longestStreakDate;
 
+      this.hasCompletedInitialCloudSync = true;
       this.persistLocalStreakSnapshot();
       this.broadcastUpdate();
     } catch (err) {
@@ -1573,8 +1755,11 @@ class StudyTrackerManager {
       ...(this.memoryStats.recentSessions || []),
     ].slice(0, 10);
     const newlyCompletedRoutine = this.evaluateDailyRoutineStreak(true);
-    this.flushHeartbeatToServer(true, addedSeconds);
-    this.syncToSupabase(true);
+    this.hasCompletedInitialCloudSync = true;
+    this.persistLocalStreakSnapshot();
+    this.flushHeartbeatToServer(true, addedSeconds)
+      .then(() => this.syncToSupabase(true))
+      .catch(() => this.syncToSupabase(true));
     this.broadcastUpdate();
     return { newlyCompletedRoutine, currentStreak: this.memoryStats.currentStreak };
   }
@@ -1902,6 +2087,7 @@ class StudyTrackerManager {
 
   private async syncToSupabase(isMilestone = false): Promise<void> {
     if (!supabase || this.isSyncingSupabase) return;
+    if (!this.hasCompletedInitialCloudSync && !isMilestone) return;
     this.isSyncingSupabase = true;
     try {
       let uid = this.activeUserId;
@@ -1914,22 +2100,94 @@ class StudyTrackerManager {
       }
       if (!uid) return;
 
+      const todayStr = this.getTodayStr();
       const todayHoursLogged =
         Math.round((this.memoryStats.todaySeconds / 3600) * 100) / 100;
       const streakVal = this.memoryStats.currentStreak;
+      const statsSummary = this.getStudyStatistics();
+      const totalStudySecs = Object.values(this.memoryStats.dailyHistory || {}).reduce(
+        (acc, e) => acc + (e.completedSeconds || 0),
+        0
+      );
+      const effectiveTotalSecs = Math.max(totalStudySecs, statsSummary.totalStudyMinutes * 60, this.memoryStats.todaySeconds);
+      const todayTarget =
+        this.memoryStats.historicalTargets?.[todayStr] || this.dailyGoalMinutes;
+      const todayMinutes = Math.floor(this.memoryStats.todaySeconds / 60);
+      const qualifiedToday = todayMinutes >= todayTarget;
+      const nowIso = new Date().toISOString();
 
-      await supabase
+      const { error: profErr } = await supabase
         .from('profiles')
         .update({
           study_hours: todayHoursLogged,
+          total_study_seconds: effectiveTotalSecs,
           streak: streakVal,
-          updated_at: new Date().toISOString(),
+          longest_streak: Math.max(this.memoryStats.longestStreak, streakVal),
+          daily_goal_minutes: this.dailyGoalMinutes,
+          updated_at: nowIso,
         })
         .eq('id', uid);
 
+      if (profErr) {
+        await supabase
+          .from('profiles')
+          .update({
+            study_hours: todayHoursLogged,
+            streak: streakVal,
+            updated_at: nowIso,
+          })
+          .eq('id', uid);
+      }
+
+      await Promise.allSettled([
+        supabase.from('study_daily_logs').upsert(
+          {
+            user_id: uid,
+            study_date: todayStr,
+            qualifying_target_minutes: todayTarget,
+            completed_seconds: this.memoryStats.todaySeconds,
+            completed_minutes: todayMinutes,
+            qualified: qualifiedToday,
+            qualified_at: qualifiedToday ? (this.memoryStats.dailyHistory?.[todayStr]?.qualifiedAt || nowIso) : null,
+            celebrated_at: this.memoryStats.celebratedDates?.includes(todayStr) ? nowIso : null,
+            updated_at: nowIso,
+          },
+          { onConflict: 'user_id,study_date' }
+        ),
+        supabase.from('study_streak_settings').upsert(
+          {
+            user_id: uid,
+            daily_goal_minutes: this.dailyGoalMinutes,
+            timezone: this.memoryStats.timezone,
+            sound_enabled: this.memoryStats.soundEnabled,
+            animations_enabled: this.memoryStats.animationsEnabled,
+            current_streak: streakVal,
+            longest_streak: Math.max(this.memoryStats.longestStreak, streakVal),
+            longest_streak_date: this.memoryStats.longestStreakDate,
+            total_study_seconds: effectiveTotalSecs,
+            total_study_days: statsSummary.totalStudyDays,
+            updated_at: nowIso,
+          },
+          { onConflict: 'user_id' }
+        ),
+      ]);
+
       const now = Date.now();
-      if (isMilestone || now - this.lastAuthMetaSyncAt >= 180_000) {
+      if (isMilestone || now - this.lastAuthMetaSyncAt >= 60_000) {
         this.lastAuthMetaSyncAt = now;
+        // Keep compact dailyHistory for last 30 days in user_metadata as redundant backup across logins
+        const compactHistory: Record<string, { completedSeconds: number; targetMinutes: number; qualified: boolean }> = {};
+        const sortedHistoryKeys = Object.keys(this.memoryStats.dailyHistory || {}).sort().slice(-30);
+        for (const k of sortedHistoryKeys) {
+          const entry = this.memoryStats.dailyHistory![k];
+          if (entry && (entry.completedSeconds > 0 || entry.qualified)) {
+            compactHistory[k] = {
+              completedSeconds: entry.completedSeconds,
+              targetMinutes: entry.targetMinutes,
+              qualified: entry.qualified,
+            };
+          }
+        }
         await supabase.auth.updateUser({
           data: {
             daily_goal_minutes: this.dailyGoalMinutes,
@@ -1944,6 +2202,7 @@ class StudyTrackerManager {
               ).slice(-365),
               celebratedDates: (this.memoryStats.celebratedDates || []).slice(-60),
               historicalTargets: this.memoryStats.historicalTargets || {},
+              dailyHistory: compactHistory,
               soundEnabled: this.memoryStats.soundEnabled,
               animationsEnabled: this.memoryStats.animationsEnabled,
               timezone: this.memoryStats.timezone,

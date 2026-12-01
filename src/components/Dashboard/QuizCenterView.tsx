@@ -79,10 +79,18 @@ interface QuizCenterViewProps {
   onClearPendingQuizIntent?: () => void;
 }
 
+interface SourceLinkRef {
+  title: string;
+  url: string;
+  domain?: string;
+  sourcePlatform?: string;
+}
+
 interface MaterialAnalysisResult {
   summary: string;
   detectedTopics: string[];
   keyConcepts: string[];
+  sourceLinks?: SourceLinkRef[];
   recommendedQuestionCount?: number;
 }
 
@@ -632,6 +640,26 @@ export default function QuizCenterView({
     });
 
     const sourceCount = filesToAnalyze.length + notesToAnalyze.length + internetList.length;
+    const sourceLinks: SourceLinkRef[] =
+      mode === 'internet'
+        ? internetList
+            .filter((s) => typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+            .map((s) => {
+              const url = String(s.url);
+              let domain = s.domain || '';
+              if (!domain) {
+                try {
+                  domain = new URL(url).hostname.replace(/^www\./, '');
+                } catch {}
+              }
+              return {
+                title: cleanEducationalTopicOrTitle(s.name || domain || 'Research Source') || 'Research Source',
+                url,
+                domain: domain || undefined,
+                sourcePlatform: s.sourcePlatform
+              };
+            })
+        : [];
 
     return {
       summary: comprehensive.summary,
@@ -645,6 +673,7 @@ export default function QuizCenterView({
           : comprehensive.detectedTopics.map(
               (t) => `Foundational principles and applications of ${t}.`
             ),
+      ...(sourceLinks.length > 0 ? { sourceLinks } : {}),
       recommendedQuestionCount: sourceCount >= 2 || comprehensive.keyConcepts.length >= 6 ? 10 : 5
     };
   };
@@ -715,6 +744,10 @@ export default function QuizCenterView({
                       .map((c: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(c || ''))))
                       .filter(Boolean)
                   : fallback.keyConcepts,
+              sourceLinks:
+                Array.isArray(data.sourceLinks) && data.sourceLinks.length > 0
+                  ? data.sourceLinks
+                  : fallback.sourceLinks,
               recommendedQuestionCount: Number(data.recommendedQuestionCount) || fallback.recommendedQuestionCount
             }
           : fallback;
@@ -854,17 +887,29 @@ export default function QuizCenterView({
             .filter(Boolean)
         : [];
 
+      const effectiveSources: InternetSourceItem[] =
+        found.length > 0 ? found : synthesizeFallbackConceptSources(q, fallbackAnalysis);
+
+      const serverSourceLinks: SourceLinkRef[] = Array.isArray(data?.researchBrief?.sourceLinks)
+        ? data.researchBrief.sourceLinks.filter((l: any) => l?.url && /^https?:\/\//i.test(String(l.url)))
+        : effectiveSources
+            .filter((s) => typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+            .map((s) => ({
+              title: cleanEducationalTopicOrTitle(s.name || s.domain || q) || 'Research Source',
+              url: String(s.url),
+              domain: s.domain,
+              sourcePlatform: s.sourcePlatform
+            }));
+
       const immediateAnalysis: MaterialAnalysisResult = {
         summary: briefText && briefText.length > 120 ? briefText : fallbackAnalysis.summary,
         detectedTopics:
           serverTopics.length > 0 ? serverTopics : fallbackAnalysis.detectedTopics,
         keyConcepts:
           serverTakeaways.length > 0 ? serverTakeaways : fallbackAnalysis.keyConcepts,
+        sourceLinks: serverSourceLinks,
         recommendedQuestionCount: fallbackAnalysis.recommendedQuestionCount || 10
       };
-
-      const effectiveSources: InternetSourceItem[] =
-        found.length > 0 ? found : synthesizeFallbackConceptSources(q, immediateAnalysis);
 
       if (effectiveSources.length > 0) {
         saveTopicSearchMemory(
@@ -1969,6 +2014,14 @@ export default function QuizCenterView({
                       const cleanSummary = src.summary
                         ? cleanSourceAnnouncements(stripVideoAndScraperJunk(src.summary))
                         : '';
+                      const safeUrl =
+                        typeof src.url === 'string' && /^https?:\/\//i.test(src.url) ? src.url : '';
+                      let hostLabel = src.domain || '';
+                      if (!hostLabel && safeUrl) {
+                        try {
+                          hostLabel = new URL(safeUrl).hostname.replace(/^www\./, '');
+                        } catch {}
+                      }
                       return (
                         <div
                           key={src.id}
@@ -1989,11 +2042,36 @@ export default function QuizCenterView({
                               <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white line-clamp-1">
                                 {cleanTitle}
                               </span>
+                              {safeUrl && (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/70 text-[11px] font-semibold text-[#5145F5] dark:text-indigo-300 hover:underline shrink-0"
+                                  title={safeUrl}
+                                >
+                                  <Globe className="w-3 h-3 shrink-0" />
+                                  <span>{hostLabel || 'Source'}</span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" />
+                                </a>
+                              )}
                             </div>
                             {cleanSummary && (
                               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 line-clamp-3">
                                 {cleanSummary}
                               </p>
+                            )}
+                            {safeUrl && (
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[#5145F5] dark:text-indigo-400 hover:underline break-all"
+                              >
+                                <span className="truncate max-w-full">{safeUrl}</span>
+                              </a>
                             )}
                           </div>
                         </div>
@@ -2070,6 +2148,44 @@ export default function QuizCenterView({
                       </li>
                     ))}
                   </ul>
+                </div>
+              )}
+
+              {((analysisResult.sourceLinks && analysisResult.sourceLinks.length > 0) ||
+                (sourceMode === 'internet' && webSources.some((s) => /^https?:\/\//i.test(String(s.url || ''))))) && (
+                <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    Research Topic Sources
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    {(analysisResult.sourceLinks && analysisResult.sourceLinks.length > 0
+                      ? analysisResult.sourceLinks
+                      : webSources
+                          .filter((s) => typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+                          .map((s) => ({
+                            title: cleanEducationalTopicOrTitle(s.name || s.domain || 'Research Source') || 'Research Source',
+                            url: String(s.url),
+                            domain: s.domain
+                          }))
+                    ).map((link, idx) => (
+                      <a
+                        key={`${link.url}-${idx}`}
+                        href={link.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 hover:border-[#5145F5] hover:text-[#5145F5] dark:hover:text-indigo-300 transition-colors"
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <Globe className="w-3.5 h-3.5 text-[#5145F5] dark:text-indigo-400 shrink-0" />
+                          <span className="font-semibold truncate">{link.title}</span>
+                          {link.domain && (
+                            <span className="text-[11px] text-slate-400 shrink-0">({link.domain})</span>
+                          )}
+                        </span>
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0 text-[#5145F5] dark:text-indigo-400" />
+                      </a>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

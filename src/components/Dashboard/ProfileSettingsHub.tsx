@@ -54,7 +54,9 @@ export function ProfileSettingsHub() {
   useThemeMode();
   const {
     studyHoursFormatted,
-    todayMinutes
+    todayMinutes,
+    todayTargetMinutes,
+    statistics
   } = useStudyStats();
 
   // Synchronous initial snapshot (0ms load, zero dummy data)
@@ -420,7 +422,7 @@ export function ProfileSettingsHub() {
       setTargetAim(profile.targetAim);
       setStudentBio(profile.studentBio);
       setDailyGoalMinutes(profile.dailyGoalMinutes);
-      StudyTrackerService.setDailyGoalMinutes(profile.dailyGoalMinutes);
+      StudyTrackerService.syncWithBackend(true);
       setExamName(profile.examName);
       setExamDate(profile.examDate);
       setSyncStatus(isCloudSynced ? 'synced' : 'local');
@@ -924,10 +926,12 @@ export function ProfileSettingsHub() {
     return [className, schoolName, subject, userEmail].map((s) => (s || '').trim()).filter(Boolean);
   }, [className, schoolName, subject, userEmail]);
 
+  const effectiveDailyGoalMinutes = todayTargetMinutes || dailyGoalMinutes || 60;
+
   const dailyGoalProgressPct = useMemo(() => {
-    if (!dailyGoalMinutes || dailyGoalMinutes <= 0) return 0;
-    return Math.min(100, Math.round((todayMinutes / dailyGoalMinutes) * 100));
-  }, [todayMinutes, dailyGoalMinutes]);
+    if (!effectiveDailyGoalMinutes || effectiveDailyGoalMinutes <= 0) return 0;
+    return Math.min(100, Math.round((todayMinutes / effectiveDailyGoalMinutes) * 100));
+  }, [todayMinutes, effectiveDailyGoalMinutes]);
 
   return (
     <div className="w-full max-w-5xl mx-auto space-y-5 sm:space-y-7 text-left pb-16 min-w-0">
@@ -1042,7 +1046,10 @@ export function ProfileSettingsHub() {
             </div>
             <div className="mt-2.5 space-y-1.5">
               <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                <span className="font-mono tabular-nums">{todayMinutes}m / {dailyGoalMinutes}m today</span>
+                <span className="font-mono tabular-nums">
+                  {todayMinutes}m / {effectiveDailyGoalMinutes}m today
+                  {statistics.totalStudyMinutes > todayMinutes ? ` · ${statistics.totalStudyHours}h total` : ''}
+                </span>
                 <span className="font-mono font-bold tabular-nums text-sky-600 dark:text-sky-400">{dailyGoalProgressPct}%</span>
               </div>
               <div className="w-full h-1.5 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">

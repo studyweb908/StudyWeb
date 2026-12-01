@@ -31,6 +31,7 @@ export interface UserStreakServerState {
   longestStreak: number;
   longestStreakDate: string | null;
   lastHeartbeatEpochMs: number;
+  lastHydratedAt?: number;
   dailyLogs: Record<string, DailyStudyRecord>; // keyed by YYYY-MM-DD
   unlockedAchievements: Record<string, string>; // badgeId -> ISO unlockedAt
 }
@@ -308,20 +309,46 @@ async function resolveAuthenticatedUser(
 async function hydrateStateFromSupabaseIfNeeded(
   state: UserStreakServerState,
   supabase: any | null,
-  userMeta: Record<string, any>
+  userMeta: Record<string, any>,
+  forceRefresh = false
 ): Promise<void> {
   if (!supabase || state.userId === "local-scholar") return;
-  if (Object.keys(state.dailyLogs).length > 0) return;
+  const hasLogs = Object.keys(state.dailyLogs).length > 0;
+  const isFresh =
+    typeof state.lastHydratedAt === "number" && Date.now() - state.lastHydratedAt < 10_000;
+  if (!forceRefresh && hasLogs && isFresh) return;
 
   try {
     const todayStr = getDateStringInTimezone(new Date(), state.timezone);
 
-    // 1. Try study_streak_settings table if provisioned
-    const { data: settingsRow } = await supabase
-      .from("study_streak_settings")
-      .select("*")
-      .eq("user_id", state.userId)
-      .maybeSingle();
+    // Fetch authoritative streak settings, profile summary, and daily logs in parallel
+    const [settingsRes, profRes, logsRes] = await Promise.allSettled([
+      supabase
+        .from("study_streak_settings")
+        .select("*")
+        .eq("user_id", state.userId)
+        .maybeSingle(),
+      supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", state.userId)
+        .maybeSingle(),
+      supabase
+        .from("study_daily_logs")
+        .select("*")
+        .eq("user_id", state.userId)
+        .order("study_date", { ascending: false })
+        .limit(730),
+    ]);
+
+    const settingsRow =
+      settingsRes.status === "fulfilled" && !settingsRes.value.error
+        ? settingsRes.value.data
+        : null;
+    const profRow =
+      profRes.status === "fulfilled" && !profRes.value.error ? profRes.value.data : null;
+    const logRows =
+      logsRes.status === "fulfilled" && !logsRes.value.error ? logsRes.value.data : null;
 
     if (settingsRow) {
       if (Number(settingsRow.daily_goal_minutes) >= 5) {
@@ -343,51 +370,83 @@ async function hydrateStateFromSupabaseIfNeeded(
     }
 
     let savedProfileStreak = 0;
-    try {
-      const { data: profRow } = await supabase
-        .from("profiles")
-        .select("*")
-        .eq("id", state.userId)
-        .maybeSingle();
-      if (profRow) {
-        if (!settingsRow && Number(profRow.daily_goal_minutes) >= 5) {
-          state.dailyGoalMinutes = Number(profRow.daily_goal_minutes);
-        }
-        savedProfileStreak = Math.max(
-          0,
-          Number(profRow.streak) || 0,
-          Number(profRow.streak_days) || 0,
-          Number(profRow.current_streak) || 0
-        );
+    if (profRow) {
+      if (!settingsRow && Number(profRow.daily_goal_minutes) >= 5) {
+        state.dailyGoalMinutes = Number(profRow.daily_goal_minutes);
       }
-    } catch {}
+      savedProfileStreak = Math.max(
+        0,
+        Number(profRow.streak) || 0,
+        Number(profRow.streak_days) || 0,
+        Number(profRow.current_streak) || 0
+      );
+      state.longestStreak = Math.max(state.longestStreak, Number(profRow.longest_streak) || 0);
 
-    // 2. Try study_daily_logs table if provisioned
-    const { data: logRows } = await supabase
-      .from("study_daily_logs")
-      .select("*")
-      .eq("user_id", state.userId)
-      .order("study_date", { ascending: false })
-      .limit(730);
-
-    if (Array.isArray(logRows) && logRows.length > 0) {
-      for (const r of logRows) {
-        const dStr = String(r.study_date);
-        state.dailyLogs[dStr] = {
-          date: dStr,
-          qualifyingTargetMinutes: Number(r.qualifying_target_minutes) || state.dailyGoalMinutes,
-          completedSeconds: Number(r.completed_seconds) || 0,
-          completedMinutes: Math.floor((Number(r.completed_seconds) || 0) / 60),
-          qualified: Boolean(r.qualified),
-          qualifiedAt: r.qualified_at || null,
-          celebratedAt: r.celebrated_at || null,
-          activityBreakdown:
-            r.activity_breakdown && typeof r.activity_breakdown === "object"
-              ? r.activity_breakdown
-              : {},
+      // Reconcile today's study_hours from public.profiles when updated today
+      let profUpdatedToday = false;
+      if (profRow.updated_at) {
+        const dt = new Date(profRow.updated_at);
+        if (!isNaN(dt.getTime())) {
+          profUpdatedToday = getDateStringInTimezone(dt, state.timezone) === todayStr;
+        }
+      }
+      const profHours = Number(profRow.study_hours);
+      if (profUpdatedToday && Number.isFinite(profHours) && profHours > 0) {
+        const profSecs = Math.round(profHours * 3600);
+        const existingToday = state.dailyLogs[todayStr];
+        const mergedTodaySecs = Math.max(existingToday?.completedSeconds || 0, profSecs);
+        const targetMins = existingToday?.qualifyingTargetMinutes || state.dailyGoalMinutes;
+        const qual = Boolean(existingToday?.qualified || Math.floor(mergedTodaySecs / 60) >= targetMins);
+        state.dailyLogs[todayStr] = {
+          date: todayStr,
+          qualifyingTargetMinutes: targetMins,
+          completedSeconds: mergedTodaySecs,
+          completedMinutes: Math.floor(mergedTodaySecs / 60),
+          qualified: qual,
+          qualifiedAt: existingToday?.qualifiedAt || (qual ? new Date().toISOString() : null),
+          celebratedAt: existingToday?.celebratedAt || null,
+          activityBreakdown: existingToday?.activityBreakdown || { workspace: mergedTodaySecs },
         };
       }
     }
+
+    // 2. Merge study_daily_logs rows monotonically (never clobber higher accumulated seconds)
+    if (Array.isArray(logRows) && logRows.length > 0) {
+      for (const r of logRows) {
+        if (!r || typeof r.study_date !== "string") continue;
+        const dStr = String(r.study_date);
+        const existing = state.dailyLogs[dStr];
+        const dbSecs = Number(r.completed_seconds) || 0;
+        const mergedSecs = Math.max(existing?.completedSeconds || 0, dbSecs);
+        const targetMins =
+          existing?.qualifyingTargetMinutes ||
+          Number(r.qualifying_target_minutes) ||
+          state.dailyGoalMinutes;
+        const qual = Boolean(existing?.qualified || r.qualified || Math.floor(mergedSecs / 60) >= targetMins);
+
+        const mergedBreakdown: Record<string, number> = {
+          ...(r.activity_breakdown && typeof r.activity_breakdown === "object" ? r.activity_breakdown : {}),
+        };
+        if (existing?.activityBreakdown) {
+          for (const [k, v] of Object.entries(existing.activityBreakdown)) {
+            mergedBreakdown[k] = Math.max(Number(mergedBreakdown[k]) || 0, Number(v) || 0);
+          }
+        }
+
+        state.dailyLogs[dStr] = {
+          date: dStr,
+          qualifyingTargetMinutes: targetMins,
+          completedSeconds: mergedSecs,
+          completedMinutes: Math.floor(mergedSecs / 60),
+          qualified: qual,
+          qualifiedAt: existing?.qualifiedAt || r.qualified_at || (qual ? new Date().toISOString() : null),
+          celebratedAt: existing?.celebratedAt || r.celebrated_at || null,
+          activityBreakdown: mergedBreakdown,
+        };
+      }
+    }
+
+    state.lastHydratedAt = Date.now();
 
     // 3. Reconcile with user_metadata.study_stats and public.profiles
     const metaStats = userMeta?.study_stats || {};
@@ -422,7 +481,7 @@ async function hydrateStateFromSupabaseIfNeeded(
           state.dailyGoalMinutes;
         const secs =
           cleanDate === metaStats.lastActiveDate && Number(metaStats.todaySeconds) > 0
-            ? Math.max(Number(metaStats.todaySeconds), targetMins * 60)
+            ? Math.max(existing?.completedSeconds || 0, Number(metaStats.todaySeconds), targetMins * 60)
             : Math.max(existing?.completedSeconds || 0, targetMins * 60);
         state.dailyLogs[cleanDate] = {
           date: cleanDate,
@@ -455,7 +514,7 @@ async function hydrateStateFromSupabaseIfNeeded(
           existingDay?.qualifyingTargetMinutes ||
           state.dailyGoalMinutes;
         const isQual = existingDay?.qualified || Math.floor(mergedSecs / 60) >= targetMins;
-        if (lastDate === todayStr || isQual) {
+        if (lastDate === todayStr || isQual || mergedSecs > 0) {
           state.dailyLogs[lastDate] = {
             date: lastDate,
             qualifyingTargetMinutes: targetMins,
@@ -637,6 +696,113 @@ function buildClientPayload(state: UserStreakServerState, newlyQualifiedToday = 
   };
 }
 
+async function persistStreakStateToSupabase(
+  supabase: any | null,
+  userId: string,
+  state: UserStreakServerState,
+  payload: ReturnType<typeof buildClientPayload>,
+  options?: {
+    dateStr?: string;
+    heartbeat?: {
+      sessionId: string;
+      activityType: string;
+      subject: string;
+      durationSeconds: number;
+    };
+  }
+): Promise<void> {
+  if (!supabase || userId === "local-scholar") return;
+  const nowIso = new Date().toISOString();
+  const targetDate = options?.dateStr || payload.todayDate;
+  const dateLog = state.dailyLogs[targetDate];
+  const todaySecs = state.dailyLogs[payload.todayDate]?.completedSeconds || 0;
+  const todayHoursLogged = Math.round((todaySecs / 3600) * 100) / 100;
+
+  const ops: Promise<any>[] = [
+    supabase.from("study_streak_settings").upsert(
+      {
+        user_id: userId,
+        daily_goal_minutes: state.dailyGoalMinutes,
+        timezone: state.timezone,
+        sound_enabled: state.soundEnabled,
+        animations_enabled: state.animationsEnabled,
+        current_streak: payload.currentStreak,
+        longest_streak: payload.longestStreak,
+        longest_streak_date: payload.longestStreakDate,
+        total_study_seconds: payload.statistics.totalStudySeconds,
+        total_study_days: payload.statistics.totalStudyDays,
+        updated_at: nowIso,
+      },
+      { onConflict: "user_id" }
+    ),
+    (async () => {
+      const { error } = await supabase
+        .from("profiles")
+        .update({
+          daily_goal_minutes: state.dailyGoalMinutes,
+          streak: payload.currentStreak,
+          longest_streak: payload.longestStreak,
+          longest_streak_date: payload.longestStreakDate,
+          study_hours: todayHoursLogged,
+          total_study_seconds: payload.statistics.totalStudySeconds,
+          timezone: state.timezone,
+          updated_at: nowIso,
+        })
+        .eq("id", userId);
+      if (error) {
+        await supabase
+          .from("profiles")
+          .update({
+            study_hours: todayHoursLogged,
+            streak: payload.currentStreak,
+            daily_goal_minutes: state.dailyGoalMinutes,
+            updated_at: nowIso,
+          })
+          .eq("id", userId);
+      }
+    })(),
+  ];
+
+  if (dateLog) {
+    ops.push(
+      supabase.from("study_daily_logs").upsert(
+        {
+          user_id: userId,
+          study_date: targetDate,
+          qualifying_target_minutes: dateLog.qualifyingTargetMinutes,
+          completed_seconds: dateLog.completedSeconds,
+          completed_minutes: dateLog.completedMinutes,
+          qualified: dateLog.qualified,
+          qualified_at: dateLog.qualifiedAt,
+          celebrated_at: dateLog.celebratedAt,
+          activity_breakdown: dateLog.activityBreakdown,
+          updated_at: nowIso,
+        },
+        { onConflict: "user_id,study_date" }
+      )
+    );
+  }
+
+  if (options?.heartbeat && options.heartbeat.durationSeconds > 0 && options.heartbeat.durationSeconds <= 120) {
+    const allowedActivities = ["tutor", "workspace", "notes", "flashcards", "quiz", "pdf", "study-session"];
+    const act = allowedActivities.includes(options.heartbeat.activityType)
+      ? options.heartbeat.activityType
+      : "workspace";
+    ops.push(
+      supabase.from("study_activity_heartbeats").insert({
+        user_id: userId,
+        session_id: options.heartbeat.sessionId || "web-session",
+        activity_type: act,
+        subject: options.heartbeat.subject || "General Study",
+        duration_seconds: options.heartbeat.durationSeconds,
+        study_date: targetDate,
+      })
+    );
+  }
+
+  await Promise.allSettled(ops);
+}
+
 export const streakRouter = express.Router();
 
 // GET /api/streaks/status — Retrieve authoritative streak state, weekly calendar, achievements, and stats from backend/database
@@ -645,7 +811,7 @@ streakRouter.get("/status", async (req, res) => {
     const { userId, supabase, userMeta } = await resolveAuthenticatedUser(req);
     const clientTz = sanitizeTimezone(String(req.query.timezone || "UTC"));
     const state = getOrCreateUserState(userId, clientTz);
-    await hydrateStateFromSupabaseIfNeeded(state, supabase, userMeta);
+    await hydrateStateFromSupabaseIfNeeded(state, supabase, userMeta, req.query.refresh === "1");
 
     const payload = buildClientPayload(state, false);
     return res.json({ success: true, streak: payload });
@@ -722,49 +888,17 @@ streakRouter.post("/heartbeat", async (req, res) => {
     const newlyQualifiedToday = !wasQualified && todayLog.qualified;
     const payload = buildClientPayload(state, newlyQualifiedToday);
 
-    // Best-effort non-blocking persistence to Supabase tables if available
-    if (supabase && userId !== "local-scholar" && (newlyQualifiedToday || creditedSeconds >= 10)) {
-      Promise.allSettled([
-        supabase.from("study_daily_logs").upsert({
-          user_id: userId,
-          study_date: todayStr,
-          qualifying_target_minutes: todayLog.qualifyingTargetMinutes,
-          completed_seconds: todayLog.completedSeconds,
-          completed_minutes: todayLog.completedMinutes,
-          qualified: todayLog.qualified,
-          qualified_at: todayLog.qualifiedAt,
-          celebrated_at: todayLog.celebratedAt,
-          activity_breakdown: todayLog.activityBreakdown,
-          updated_at: new Date().toISOString(),
-        }),
-        supabase.from("study_streak_settings").upsert({
-          user_id: userId,
-          daily_goal_minutes: state.dailyGoalMinutes,
-          timezone: state.timezone,
-          sound_enabled: state.soundEnabled,
-          animations_enabled: state.animationsEnabled,
-          current_streak: payload.currentStreak,
-          longest_streak: payload.longestStreak,
-          longest_streak_date: payload.longestStreakDate,
-          total_study_seconds: payload.statistics.totalStudySeconds,
-          total_study_days: payload.statistics.totalStudyDays,
-          updated_at: new Date().toISOString(),
-        }),
-        creditedSeconds > 0 && creditedSeconds <= 120
-          ? supabase.from("study_activity_heartbeats").insert({
-              user_id: userId,
-              session_id: String(req.body?.sessionId || "web-session"),
-              activity_type: ["tutor", "workspace", "notes", "flashcards", "quiz", "pdf", "study-session"].includes(
-                activityType
-              )
-                ? activityType
-                : "workspace",
-              subject,
-              duration_seconds: creditedSeconds,
-              study_date: todayStr,
-            })
-          : Promise.resolve(),
-      ]).catch(() => {});
+    // Persist synchronously before responding so immediate logins on other devices see exact updated totals
+    if (newlyQualifiedToday || isManualSession || creditedSeconds >= 10) {
+      await persistStreakStateToSupabase(supabase, userId, state, payload, {
+        dateStr: todayStr,
+        heartbeat: {
+          sessionId: String(req.body?.sessionId || "web-session"),
+          activityType,
+          subject,
+          durationSeconds: creditedSeconds,
+        },
+      });
     }
 
     return res.json({
@@ -847,30 +981,9 @@ streakRouter.post("/settings", async (req, res) => {
 
     const payload = buildClientPayload(state, newlyQualifiedToday);
 
-    if (supabase && userId !== "local-scholar") {
-      Promise.allSettled([
-        supabase.from("study_streak_settings").upsert({
-          user_id: userId,
-          daily_goal_minutes: state.dailyGoalMinutes,
-          timezone: state.timezone,
-          sound_enabled: state.soundEnabled,
-          animations_enabled: state.animationsEnabled,
-          current_streak: payload.currentStreak,
-          longest_streak: payload.longestStreak,
-          longest_streak_date: payload.longestStreakDate,
-          total_study_seconds: payload.statistics.totalStudySeconds,
-          total_study_days: payload.statistics.totalStudyDays,
-          updated_at: new Date().toISOString(),
-        }),
-        supabase
-          .from("profiles")
-          .update({
-            daily_goal_minutes: state.dailyGoalMinutes,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", userId),
-      ]).catch(() => {});
-    }
+    await persistStreakStateToSupabase(supabase, userId, state, payload, {
+      dateStr: todayStr,
+    });
 
     return res.json({ success: true, streak: payload });
   } catch (err: any) {
@@ -898,22 +1011,10 @@ streakRouter.post("/acknowledge-celebration", async (req, res) => {
 
     const payload = buildClientPayload(state, false);
 
-    if (supabase && userId !== "local-scholar" && state.dailyLogs[dateStr]) {
-      supabase
-        .from("study_daily_logs")
-        .upsert({
-          user_id: userId,
-          study_date: dateStr,
-          qualifying_target_minutes: state.dailyLogs[dateStr].qualifyingTargetMinutes,
-          completed_seconds: state.dailyLogs[dateStr].completedSeconds,
-          completed_minutes: state.dailyLogs[dateStr].completedMinutes,
-          qualified: state.dailyLogs[dateStr].qualified,
-          qualified_at: state.dailyLogs[dateStr].qualifiedAt,
-          celebrated_at: state.dailyLogs[dateStr].celebratedAt,
-          activity_breakdown: state.dailyLogs[dateStr].activityBreakdown,
-          updated_at: new Date().toISOString(),
-        })
-        .catch(() => {});
+    if (state.dailyLogs[dateStr]) {
+      await persistStreakStateToSupabase(supabase, userId, state, payload, {
+        dateStr,
+      });
     }
 
     return res.json({ success: true, streak: payload });

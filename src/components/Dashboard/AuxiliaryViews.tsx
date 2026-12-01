@@ -1422,7 +1422,7 @@ export function ResourcesView({ workspaces = [], isLoading: externalLoading }: {
 // 6. ANALYTICS VIEW
 // ==========================================
 export function AnalyticsView() {
-  const { currentStreak, studyHoursFormatted, isStudyingLive, todayMinutes, activeToday } = useStudyStats();
+  const { currentStreak, studyHoursFormatted, isStudyingLive, todayMinutes, activeToday, statistics } = useStudyStats();
 
   return (
     <div className="space-y-6 text-left text-xs sm:text-sm">
@@ -1444,7 +1444,10 @@ export function AnalyticsView() {
             )}
           </div>
           <p className="font-black text-2xl text-slate-900 dark:text-white mt-1 tabular-nums">{studyHoursFormatted} hrs</p>
-          <span className="text-[10px] text-emerald-500 font-bold mt-1 block">{todayMinutes}m logged today</span>
+          <span className="text-[10px] text-emerald-500 font-bold mt-1 block">
+            {todayMinutes}m logged today
+            {statistics.totalStudyMinutes > todayMinutes ? ` · ${statistics.totalStudyHours}h total` : ''}
+          </span>
         </div>
 
         <div className="p-4 rounded-xl border border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">

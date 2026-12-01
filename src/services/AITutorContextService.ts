@@ -1592,6 +1592,59 @@ export type ScanNotesOperationMode =
   | 'translate'
   | 'ask';
 
+const PLACEHOLDER_SCAN_LINE_PATTERNS: RegExp[] = [
+  /^\s*(?:[-*•]\s*)?(?:\*\*)?Document Type(?:\*\*)?\s*:/i,
+  /^\s*(?:[-*•]\s*)?(?:\*\*)?Core Focus(?:\*\*)?\s*:/i,
+  /^\s*(?:[-*•]\s*)?(?:\*\*)?Study Takeaways(?:\*\*)?\s*:/i,
+  /^\s*(?:[-*•]\s*)?(?:\*\*)?Core Concepts(?:\*\*)?\s*:/i,
+  /^\s*(?:[-*•]\s*)?(?:\*\*)?Scan Ready(?:\*\*)?\s*:/i,
+  /captures visual notes,\s*key academic concepts/i,
+  /Review the primary headings,\s*highlighted relationships/i,
+  /Review the key definitions,\s*formulas,\s*and structured notes captured in/i,
+  /Ask any question about this image in Ask\s*&\s*Solve/i,
+  /Scanned study note ready/i,
+  /This image is attached visually for Q&A/i,
+  /^#{1,6}\s*(?:Summary|Scanned Study Notes|Verbatim Scanned Notes \(OCR\))\s*$/i,
+  /^Summary:\s*This scanned (?:study )?(?:page|document|image)\b/i
+];
+
+export function isPlaceholderScanFallbackText(text?: string): boolean {
+  const raw = String(text || '').trim();
+  if (!raw) return false;
+  return (
+    /(?:\*\*)?Document Type(?:\*\*)?\s*:/i.test(raw) ||
+    /(?:\*\*)?Core Focus(?:\*\*)?\s*:/i.test(raw) ||
+    /(?:\*\*)?Study Takeaways(?:\*\*)?\s*:/i.test(raw) ||
+    /(?:\*\*)?Scan Ready(?:\*\*)?\s*:/i.test(raw) ||
+    /Ask any question about this image in Ask\s*&\s*Solve/i.test(raw) ||
+    /Scanned study note ready/i.test(raw) ||
+    /captures visual notes,\s*key academic concepts/i.test(raw) ||
+    /captures key concepts,\s*definitions,\s*and structured study notes for review/i.test(raw)
+  );
+}
+
+export function stripPlaceholderScanLines(text?: string): string {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  const kept = raw
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return false;
+      return !PLACEHOLDER_SCAN_LINE_PATTERNS.some((re) => re.test(trimmed));
+    })
+    .join('\n')
+    .trim();
+  if (isPlaceholderScanFallbackText(raw)) {
+    const bodyWithoutHeading = kept.replace(/^#{1,6}\s+[^\n]*\n?/g, '').trim();
+    if (bodyWithoutHeading.replace(/[^a-zA-Z0-9]/g, '').length < 16) {
+      return '';
+    }
+    return bodyWithoutHeading;
+  }
+  return kept;
+}
+
 export function detectScanNotesOperationFromQuestion(
   rawMode?: string,
   question?: string
@@ -1741,15 +1794,17 @@ D. Absolute Truthfulness & No Manufactured Errors:
 
     ask: `OPERATION: Answer Student's Specific Question About This Scan
 Student Question: "${options?.userQuestion || ''}"
-- CRITICAL QUESTION-ONLY RULE: Answer ONLY the specific question the student asked about the scanned content. Do NOT regenerate or summarize the entire scanned document unless the student explicitly asked for a full summary.
+- CRITICAL QUESTION-ONLY RULE: Answer ONLY the specific question the student asked about the scanned image/content directly and concisely.
+- Inspect BOTH the attached image visually and any real extracted text to answer what the student asked. NEVER describe generic metadata such as "Document Type", "Core Focus", or "Study Takeaways" instead of answering the question.
 ${scopeProfile.scopeDirectiveForLLM}
 - Do NOT critique the student or fabricate errors/mistakes in their notes. If the note is informational, explain the content clearly and objectively.
 - Do NOT volunteer unsolicited problem diagnoses unless the student specifically asks "is this right?" or "what did I do wrong?".
 - If you include supplementary educational explanation beyond what is written on the page, clearly distinguish it from the scanned content.
-- If a detail is unreadable or not present on the page, state that clearly instead of guessing.`
+- If the image itself is unreadable or lacks readable information for the question, state that clearly instead of guessing.`
   };
 
-  const sanitizedOcr = sanitizeUntrustedDocumentText(options?.extractedText || '');
+  const usableExtractedText = stripPlaceholderScanLines(options?.extractedText || '');
+  const sanitizedOcr = sanitizeUntrustedDocumentText(usableExtractedText);
   const historyBlock =
     Array.isArray(options?.conversationHistory) && options!.conversationHistory.length > 0
       ? `\nPrevious Q&A on this scan:\n${options!.conversationHistory

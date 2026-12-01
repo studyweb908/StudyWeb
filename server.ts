@@ -37,6 +37,8 @@ import {
   buildScanNotesSystemPrompt,
   classifyPedagogicalResponseScope,
   cleanAIResponseFormatting,
+  isPlaceholderScanFallbackText,
+  stripPlaceholderScanLines,
   type ResponseScopeProfile
 } from "./src/services/AITutorContextService.js";
 import { createClient } from "@supabase/supabase-js";
@@ -882,7 +884,7 @@ export async function createExpressApp(): Promise<express.Express> {
 
         for (const payload of candidatePayloads) {
           try {
-            const { error } = await supabase.from("profiles").upsert(payload as any);
+            const { error } = await supabase.from("profiles").upsert(payload as any, { onConflict: "id" });
             if (!error) {
               dbSynced = true;
               break;
@@ -892,11 +894,14 @@ export async function createExpressApp(): Promise<express.Express> {
 
         if (cleanGoal !== undefined) {
           try {
-            const { error: stErr } = await supabase.from("study_streak_settings").upsert({
-              user_id: userId,
-              daily_goal_minutes: cleanGoal,
-              updated_at: nowIso,
-            });
+            const { error: stErr } = await supabase.from("study_streak_settings").upsert(
+              {
+                user_id: userId,
+                daily_goal_minutes: cleanGoal,
+                updated_at: nowIso,
+              },
+              { onConflict: "user_id" }
+            );
             if (!stErr) dbSynced = true;
           } catch {}
         }
@@ -5222,13 +5227,11 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
       return `# ${inferredTitle}\nSummary: ${summaryLine}\n\n${combinedBody}`;
     }
 
-    // Visual/diagram or handwriting fallback so valid image scans still open cleanly without a 401/422 failure
-    const fallbackSummary = `This scanned study page ("${cleanTitle}") captures visual notes, key academic concepts, and reference material across ${pages.length} page${pages.length > 1 ? "s" : ""} for study review.`;
+    // Visual/diagram or handwriting fallback so valid image scans still open cleanly without failing
+    const fallbackSummary = `This scanned image ("${cleanTitle}") is loaded across ${pages.length} page${pages.length > 1 ? "s" : ""}. Ask any question about this image in Ask & Solve to analyze it directly.`;
     const fallbackBody = [
       `### ${cleanTitle}`,
-      `- **Document Type**: Scanned Study Page (${pages.length} page${pages.length > 1 ? "s" : ""})`,
-      `- **Core Focus**: Key definitions, visual diagrams, equations, and structured class notes from "${cleanTitle}".`,
-      `- **Study Takeaways**: Review the primary headings, highlighted relationships, and worked examples shown in the scan preview.`
+      `- **Scan Ready**: Ask a question below or run an action so Vision AI can inspect this image directly.`
     ].join("\n");
     return `# ${cleanTitle}\nSummary: ${fallbackSummary}\n\n${fallbackBody}`;
   }
@@ -5660,10 +5663,12 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
     textCtx: string,
     options?: { userQuestion?: string; targetLanguage?: string }
   ): string {
-    const rawClean = String(textCtx || "")
-      .replace(/^#{1,6}\s+Summary\s*$/gim, "")
-      .replace(/^#{1,6}\s+Verbatim Scanned Notes \(OCR\)\s*$/gim, "")
-      .trim();
+    const rawClean = stripPlaceholderScanLines(
+      String(textCtx || "")
+        .replace(/^#{1,6}\s+Summary\s*$/gim, "")
+        .replace(/^#{1,6}\s+Verbatim Scanned Notes \(OCR\)\s*$/gim, "")
+        .trim()
+    );
 
     const lines = rawClean
       .split(/\r?\n/)
@@ -5810,6 +5815,10 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
 
     const q = String(options?.userQuestion || "").trim();
     if (q) {
+      if (!rawClean) {
+        return `I couldn't extract readable text from this image yet (Vision AI is currently unavailable and local OCR detected no clear printed text). Please capture a clearer, well-lit close-up of the text or diagram, or paste the question text so I can answer directly.`;
+      }
+
       const qLower = q.toLowerCase();
       const scopeProfile = classifyPedagogicalResponseScope(q);
       const qTokens = qLower
@@ -5866,6 +5875,12 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
           generalFallback
         ].join("\n");
       }
+
+      return sentences.slice(0, 2).join(" ") || keyPoints.slice(0, 3).join("\n- ");
+    }
+
+    if (!rawClean) {
+      return `I couldn't extract readable text from this image yet. Please try a sharper, well-lit crop so I can read and answer it directly.`;
     }
 
     return [
@@ -5940,16 +5955,21 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
       }
 
       const keyCandidates = getServerGeminiApiKeyCandidates();
+      let usableOcrText = stripPlaceholderScanLines(trimmedText);
+      const hasRealOcrText =
+        usableOcrText.replace(/[^a-zA-Z0-9]/g, "").length >= 16 &&
+        !isPlaceholderScanFallbackText(trimmedText);
 
       if (keyCandidates.length === 0) {
-        if (!trimmedText && cleanBase64) {
-          trimmedText = await runServerLocalOcrFallback(
+        if (!hasRealOcrText && cleanBase64) {
+          const ocrExtracted = await runServerLocalOcrFallback(
             [{ cleanBase64, mimeType: normalizedMime, pageNumber: 1 }],
             "Scanned Study Notes"
           );
+          usableOcrText = stripPlaceholderScanLines(ocrExtracted);
         }
         const fallback = cleanAIResponseFormatting(
-          buildComprehensiveFallbackLensAnswer(operation, trimmedText, {
+          buildComprehensiveFallbackLensAnswer(operation, usableOcrText, {
             userQuestion,
             targetLanguage
           })
@@ -5961,16 +5981,13 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
       const fullPrompt = buildScanNotesSystemPrompt(operation, {
         userQuestion,
         targetLanguage,
-        extractedText: trimmedText,
+        extractedText: usableOcrText,
         conversationHistory: Array.isArray(history) ? history : []
       });
 
       const contentParts: any[] = [{ text: fullPrompt }];
-      const hasRealOcrText =
-        trimmedText.length > 45 &&
-        !trimmedText.includes("Ask any question about this image in Ask & Solve") &&
-        !trimmedText.includes("Scanned study note ready");
       const questionNeedsVisualInspection =
+        operation === "ask" ||
         operation === "extract_text" ||
         operation === "formulas" ||
         operation === "spot_mistakes" ||
@@ -6043,15 +6060,16 @@ Summary: <Crisp 2 to 3 sentence factual summary of the main topics, definitions,
         return;
       }
 
-      if (!trimmedText && cleanBase64) {
-        trimmedText = await runServerLocalOcrFallback(
+      if (!hasRealOcrText && cleanBase64) {
+        const ocrExtracted = await runServerLocalOcrFallback(
           [{ cleanBase64, mimeType: normalizedMime, pageNumber: 1 }],
           "Scanned Study Notes"
         );
+        usableOcrText = stripPlaceholderScanLines(ocrExtracted);
       }
 
       const textFallback = cleanAIResponseFormatting(
-        buildComprehensiveFallbackLensAnswer(operation, trimmedText, {
+        buildComprehensiveFallbackLensAnswer(operation, usableOcrText, {
           userQuestion,
           targetLanguage
         })
@@ -7084,12 +7102,34 @@ Return a valid JSON object matching the requested schema.`
         aiForRag: primaryAi
       });
 
-      const localComprehensiveAnalysis = buildLocalQuizMaterialAnalysis(
-        enrichedFiles,
-        notes,
-        enrichedInternet,
-        internetTopic
-      );
+      const internetSourceLinks = (Array.isArray(enrichedInternet) ? enrichedInternet : [])
+        .map((src: any) => {
+          const url = String(src?.url || "").trim();
+          if (!/^https?:\/\//i.test(url)) return null;
+          let domain = String(src?.domain || "").trim();
+          if (!domain) {
+            try {
+              domain = new URL(url).hostname.replace(/^www\./, "");
+            } catch {}
+          }
+          return {
+            title: cleanEducationalTopicOrTitle(String(src?.name || domain || "Research Source")) || "Research Source",
+            url,
+            domain: domain || undefined,
+            sourcePlatform: src?.sourcePlatform ? String(src.sourcePlatform) : undefined
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => Boolean(item));
+
+      const localComprehensiveAnalysis = {
+        ...buildLocalQuizMaterialAnalysis(
+          enrichedFiles,
+          notes,
+          enrichedInternet,
+          internetTopic
+        ),
+        ...(internetSourceLinks.length > 0 ? { sourceLinks: internetSourceLinks } : {})
+      };
 
       if (keyCandidates.length === 0) {
         return res.json(localComprehensiveAnalysis);
@@ -7192,6 +7232,7 @@ Return ONLY JSON matching this schema:
             detectedTopics: aiTopics.length > 0 ? aiTopics : localComprehensiveAnalysis.detectedTopics,
             keyConcepts: aiConcepts.length > 0 ? aiConcepts : localComprehensiveAnalysis.keyConcepts,
             formulas: localComprehensiveAnalysis.formulas,
+            ...(internetSourceLinks.length > 0 ? { sourceLinks: internetSourceLinks } : {}),
             recommendedQuestionCount: Number(parsed.recommendedQuestionCount) || localComprehensiveAnalysis.recommendedQuestionCount || 5,
             recommendedCardCount: Number(parsed.recommendedCardCount) || localComprehensiveAnalysis.recommendedCardCount || 6,
             ...(understanding.limitationReason ? { limitationNotice: understanding.limitationReason } : {}),
@@ -9171,12 +9212,32 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
               .filter((t: string) => t && t.length >= 15)
           : mergedTopicAnalysis.keyConcepts;
 
+      const sourceLinks = combined
+        .map((src: any) => {
+          const url = String(src?.url || "").trim();
+          if (!/^https?:\/\//i.test(url) || isGenericSearchUrl(url)) return null;
+          let domain = String(src?.domain || "").trim();
+          if (!domain) {
+            try {
+              domain = new URL(url).hostname.replace(/^www\./, "");
+            } catch {}
+          }
+          return {
+            title: cleanEducationalTopicOrTitle(String(src?.name || domain || coreAcademicTopic)) || coreAcademicTopic,
+            url,
+            domain: domain || undefined,
+            sourcePlatform: src?.sourcePlatform ? String(src.sourcePlatform) : undefined
+          };
+        })
+        .filter((item: any) => Boolean(item));
+
       const researchBrief = {
         title: `${coreAcademicTopic} — Analyzed Concept Summary`,
         overview: finalOverviewMarkdown,
         keyTakeaways: finalTakeaways.length > 0 ? finalTakeaways : mergedTopicAnalysis.keyConcepts,
         detectedTopics: mergedTopicAnalysis.detectedTopics,
         formulas: mergedTopicAnalysis.formulas,
+        sourceLinks,
         suggestedQuestions: [
           `Explain the core principles and laws of ${coreAcademicTopic}.`,
           `What are the most important formulas and definitions for ${coreAcademicTopic}?`,

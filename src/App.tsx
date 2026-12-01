@@ -99,6 +99,7 @@ import FlashcardStudySession from './components/Dashboard/FlashcardStudySession'
 import CameraNoteScannerModal from './components/Dashboard/CameraNoteScannerModal';
 import ToastContainer from './components/ToastContainer';
 import { PendingQuizIntent, hydrateQuizHistoryFromCloud, clearAllLocalQuizDataOnLogout } from './utils/quizHistoryStorage';
+import { hydrateXpFromCloud } from './utils/xpStorage';
 
 const StudyPlannerView = lazyWithRetry(() => import('./components/Dashboard/AuxiliaryViews').then(m => ({ default: m.StudyPlannerView })));
 const SubjectsView = lazyWithRetry(() => import('./components/Dashboard/AuxiliaryViews').then(m => ({ default: m.SubjectsView })));
@@ -388,12 +389,14 @@ export default function App() {
           // Clear any leftover guest workspaces so stale local guest data is never pushed to the user's account
           clearGuestWorkspaces();
 
-          // Fetch user's profile, workspaces, quiz history, and recent activities in parallel from Supabase
+          // Fetch user's profile, workspaces, quiz history, activities, study hours/streak, and XP in parallel from Supabase
           const [remoteWorkspaces, reconciledProfileRes] = await Promise.all([
             WorkspaceSyncService.fetchWorkspaces(userId, true),
             fetchAndReconcileSupabaseProfile(true),
             hydrateQuizHistoryFromCloud(userId),
-            hydrateUserActivitiesFromCloud(userId)
+            hydrateUserActivitiesFromCloud(userId),
+            StudyTrackerService.syncWithBackend(true),
+            hydrateXpFromCloud()
           ]);
 
           const reconciledProfile = reconciledProfileRes?.profile;
@@ -501,9 +504,22 @@ export default function App() {
     window.addEventListener('studyweb-login-success', handleAuthChange);
     window.addEventListener('studyweb-signup-success', handleAuthChange);
 
+    let lastFocusSyncAt = Date.now();
+    const handleFocusSync = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 20_000) return;
+      lastFocusSyncAt = now;
+      handleAuthChange();
+    };
+    window.addEventListener('focus', handleFocusSync);
+    document.addEventListener('visibilitychange', handleFocusSync);
+
     return () => {
       window.removeEventListener('studyweb-login-success', handleAuthChange);
       window.removeEventListener('studyweb-signup-success', handleAuthChange);
+      window.removeEventListener('focus', handleFocusSync);
+      document.removeEventListener('visibilitychange', handleFocusSync);
       if (authSubscription) {
         authSubscription.unsubscribe();
       }
