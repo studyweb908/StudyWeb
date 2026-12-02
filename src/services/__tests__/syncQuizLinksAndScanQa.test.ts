@@ -6,6 +6,12 @@ import {
   stripPlaceholderScanLines,
   buildScanNotesSystemPrompt
 } from '../AITutorContextService.js';
+import {
+  cleanSourceAnnouncements,
+  stripVideoAndScraperJunk
+} from '../studyGenerationEngine.js';
+import { TranscriptProcessor } from '../TranscriptProcessor.js';
+import { generateReliableStudyFallback } from '../studyMaterialPipeline.js';
 
 const BASE_URL = 'http://localhost:3000';
 
@@ -209,6 +215,123 @@ async function main() {
     const ans2 = String(qaRes2.data?.answer || '');
     assert.ok(!/document type\s*:/i.test(ans2), `Answer must not leak Document Type: ${ans2}`);
     assert.ok(ans2.includes('F = m a'), `Expected direct equation answer from image content, got: ${ans2}`);
+  });
+
+  // 7. Unit: Sanitize multi-word YouTube titles, channel names & boilerplate while preserving concepts/primary docs
+  await runTest('7. Unit: Video titles, channels & boilerplate stripped from summaries while preserving subject terms', () => {
+    const raw = [
+      'Video Title: Quantum Entanglement Explained Simply',
+      'Educator / Creator: Veritasium',
+      'Video URL: https://www.youtube.com/watch?v=abc123xyz00',
+      'According to Quantum Entanglement Explained Simply, in this video Veritasium explains Bell inequalities and correlated spin measurements.',
+      'Uploaded video resource indexed in your study workspace.'
+    ].join('\n');
+
+    const cleaned = cleanSourceAnnouncements(
+      stripVideoAndScraperJunk(raw),
+      ['Quantum Entanglement Explained Simply', 'Veritasium']
+    );
+
+    assert.ok(!/quantum entanglement explained simply/i.test(cleaned), `Video title leaked: ${cleaned}`);
+    assert.ok(!/veritasium/i.test(cleaned), `Channel name leaked: ${cleaned}`);
+    assert.ok(!/in this video/i.test(cleaned), `Self-referential phrase leaked: ${cleaned}`);
+    assert.ok(!/uploaded video resource/i.test(cleaned), `Upload boilerplate leaked: ${cleaned}`);
+    assert.ok(!/youtube\.com/i.test(cleaned), `URL leaked: ${cleaned}`);
+    assert.ok(/bell inequalities/i.test(cleaned) && /spin measurements/i.test(cleaned), `Academic concepts lost: ${cleaned}`);
+
+    const preserved = cleanSourceAnnouncements(
+      'The U.S. Constitution establishes separation of powers while photosynthesis converts light energy into glucose.',
+      ['Biology Video']
+    );
+    assert.ok(/U\.S\. Constitution/i.test(preserved), `Primary historical doc stripped: ${preserved}`);
+    assert.ok(/photosynthesis/i.test(preserved), `Core concept stripped: ${preserved}`);
+  });
+
+  // 8. Unit: extractCleanSpokenTranscript & generateReliableStudyFallback avoid headers and video titles
+  await runTest('8. Unit: Clean spoken transcript extraction and fallback summary omit video title/creator headers', () => {
+    const sampleSpoken = [
+      '[00:00] A square matrix with linearly independent columns has a unique inverse.',
+      '[00:22] Elementary row operations transform an invertible matrix to reduced row echelon form.'
+    ].join('\n');
+
+    const spoken = TranscriptProcessor.extractCleanSpokenTranscript({
+      videoId: 'linAlg12345',
+      normalizedUrl: 'https://www.youtube.com/watch?v=linAlg12345',
+      platform: 'youtube',
+      title: 'MIT OpenCourseWare Linear Algebra Lecture 1',
+      author: 'Gilbert Strang',
+      durationSeconds: 2710,
+      durationFormatted: '45:10',
+      description: 'Video description',
+      keywords: ['linear algebra', 'matrices'],
+      chapters: [],
+      language: 'en',
+      hasCaptions: true,
+      hasRealCaptions: true,
+      sourceStrategy: 'innertube_captions',
+      segments: [],
+      groupedSegments: [],
+      plainText: 'A square matrix with linearly independent columns has a unique inverse.',
+      timestampedText: sampleSpoken,
+      richContext: `Video Title: MIT OpenCourseWare Linear Algebra Lecture 1\nEducator / Creator: Gilbert Strang\n\n${sampleSpoken}`,
+      wordCount: 22,
+      isValidWordCount: true
+    });
+
+    assert.ok(spoken.includes('square matrix'), `Expected spoken content, got: ${spoken}`);
+    assert.ok(!/Video Title:/i.test(spoken), `Header leaked in spoken transcript: ${spoken}`);
+    assert.ok(!/Gilbert Strang/i.test(spoken), `Creator leaked in spoken transcript: ${spoken}`);
+
+    const fallback = generateReliableStudyFallback(
+      'MIT OpenCourseWare Linear Algebra Lecture 1',
+      'video',
+      spoken,
+      'https://www.youtube.com/watch?v=linAlg12345'
+    );
+    const combinedSummary = `${fallback.summary}\n${fallback.detailedNotes}`;
+    assert.ok(/square matrix|row operations/i.test(combinedSummary), `Expected transcript facts in fallback: ${combinedSummary}`);
+    assert.ok(!/MIT OpenCourseWare/i.test(combinedSummary), `Video title leaked in fallback summary: ${combinedSummary}`);
+    assert.ok(!/Comprehensive study analysis/i.test(combinedSummary), `Boilerplate intro leaked: ${combinedSummary}`);
+    assert.ok(!/Uploaded video resource/i.test(combinedSummary), `Upload boilerplate leaked: ${combinedSummary}`);
+  });
+
+  // 9. Live API: Quiz analysis & study material processing strip video title/channel names from returned summaries
+  await runTest('9. Live API: Quiz analysis & workspace processing keep video titles out of summaries', async () => {
+    const mockSpokenTranscript = [
+      'Glycolysis occurs in the cytosol and converts a six-carbon glucose molecule into two three-carbon pyruvate molecules.',
+      'This anaerobic pathway produces a net gain of two ATP and two NADH before pyruvate enters the mitochondria for oxidative decarboxylation.'
+    ].join(' ');
+
+    const analyzeRes = await postJson('/api/analyze-quiz-materials', {
+      internetTopic: 'Cellular Respiration',
+      internetSources: [
+        {
+          id: 'vid-test-1',
+          name: 'Cellular Respiration Crash Course Full Lecture',
+          author: 'Dr Science Channel',
+          type: 'video',
+          url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          hasRealTranscript: true,
+          transcription: mockSpokenTranscript
+        }
+      ]
+    });
+    assert.equal(analyzeRes.status, 200);
+    const quizSummary = `${analyzeRes.data?.summary || ''}\n${analyzeRes.data?.detailedNotes || ''}`;
+    assert.ok(/glycolysis|pyruvate|atp/i.test(quizSummary), `Expected transcript concepts in quiz summary, got: ${quizSummary}`);
+    assert.ok(!/Cellular Respiration Crash Course Full Lecture/i.test(quizSummary), `Video title leaked in quiz analysis: ${quizSummary}`);
+    assert.ok(!/Dr Science Channel/i.test(quizSummary), `Channel leaked in quiz analysis: ${quizSummary}`);
+
+    const matRes = await postJson('/api/study-materials/process', {
+      name: 'Glycolysis Deep Dive Lecture',
+      type: 'video',
+      contentText: mockSpokenTranscript
+    });
+    assert.equal(matRes.status, 200);
+    const matSummary = String(matRes.data?.material?.summary || '');
+    assert.ok(/glycolysis|glucose|pyruvate|atp/i.test(matSummary), `Expected core concepts in material summary, got: ${matSummary}`);
+    assert.ok(!/Glycolysis Deep Dive Lecture/i.test(matSummary), `Video title leaked in material summary: ${matSummary}`);
+    assert.ok(!/Comprehensive study analysis/i.test(matSummary), `Generic template intro leaked in material summary: ${matSummary}`);
   });
 
   const passedCount = results.filter((r) => r.passed).length;

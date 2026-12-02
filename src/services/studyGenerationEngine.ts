@@ -75,6 +75,7 @@ export interface ExtractedConcept {
 export interface InternalSourceProvenance {
   id: string;
   label: string;
+  rawName?: string;
   kind: 'file' | 'note' | 'rag' | 'web';
   domain?: string;
   url?: string;
@@ -224,6 +225,8 @@ export function cleanEducationalTopicOrTitle(raw: string): string {
 export function stripVideoAndScraperJunk(raw: string): string {
   if (!raw) return '';
   return String(raw)
+    .replace(/^(?:Video Title|Educator \/ Creator|Creator \/ Channel|Video URL|Duration|YouTube Channel|Source URL|Web Page\/Video Title):[^\n]*$/gim, '')
+    .replace(/^(?:Video Description & Overview|Full Timestamped Video Transcript[^:]*|Extracted Video Content & Context|Video Chapters & Timeline):/gim, '')
     .replace(/\*\*(?:Channel|Duration|Direct Video Link|Direct PDF URL|Authors):\*\*[^\n]*/gi, ' ')
     .replace(/(?:Exact Article URL|Printable PDF Edition|Direct Downloadable PDF URL|Direct PDF Link):\s*https?:\/\/[^\s]+/gi, ' ')
     .replace(/https?:\/\/[^\s]+/gi, '')
@@ -233,9 +236,10 @@ export function stripVideoAndScraperJunk(raw: string): string {
     .replace(/\bpresented\s+by\s+[^\n.!?]+?direct\s+watch\s*&\s*in-app\s+embed\s+available[.!?]?/gi, ' ')
     .replace(/\beducational\s+(?:youtube\s+)?(?:video\s+)?lecture\s+covering\s+[^\n.!?]*[.!?]?/gi, ' ')
     .replace(/\bdirect\s+youtube\s+video\s+lecture[^\n.!?]*[.!?]?/gi, ' ')
+    .replace(/\buploaded\s+(?:video|doc|pdf|url|image|audio|study)?\s*resource\b[^\n.!?]*[.!?]?/gi, ' ')
     .replace(/\b(uploaded by|subscribe(?:d)? (?:to|our|the)|channel|subscribers|views|watch (?:full )?(?:video|lecture)|video tutorial|playlist|patreon|like and subscribe|leave a comment|comment below)\b[^\n.!?]*[.!?]?/gi, '')
     .replace(/\b(lecturer:|instructor:|professor:|presented by:|speaker:|channel reveal:?|account:?)\b[^\n.!?]*[.!?]?/gi, '')
-    .replace(/\b(?:vedantu|byju'?s|unacademy|physics\s*wallah|magnet\s*brains|learnohub|edumantra)\b/gi, '')
+    .replace(/\b(?:vedantu|byju'?s|unacademy|physics\s*wallah|magnet\s*brains|learnohub|edumantra|khan\s*academy)\b/gi, '')
     .replace(/@[\w.-]+/g, '')
     .replace(/#[\w.-]+/g, ' ')
     .replace(/<[^>]+>/g, ' ')
@@ -389,11 +393,18 @@ export function cleanSourceAnnouncements(
     if (!changed) break;
   }
 
-  // Strip leaked internal filenames / document titles wrapped with prepositions
+  // Strip generic self-referential video/resource phrases ("in this video", "from the YouTube lecture", etc.)
+  text = text
+    .replace(/\b(?:in|throughout|within|during|from)\s+(?:this|the)\s+(?:youtube\s+)?(?:video|lecture|recording|lesson|tutorial|resource|clip|transcript|document)\b\s*,?\s*/gi, '')
+    .replace(/\b(?:the\s+)?(?:speaker|lecturer|presenter|educator|narrator|video|youtube\s+video)\s+(?:explains|discusses|demonstrates|shows|teaches|mentions|states|covers|highlights|walks\s+through)\s+(?:that|how|why)?\s*/gi, '')
+    .replace(/\b(?:comprehensive\s+study\s+analysis\s+of|uploaded\s+(?:video|doc|pdf|url|image|audio)?\s*resource)\s*["']?[^"':.?!\n]{3,80}["']?\s*[:—–-]?\s*/gi, '');
+
+  // Strip leaked internal filenames / video titles / document titles
   for (const srcName of internalSourceNames) {
     const rawStem = String(srcName || '').replace(/\.[^/.]+$/, '').trim();
     const baseName = rawStem.replace(/[_]+/g, '[\\s_]*').trim();
     if (rawStem.length < 4) continue;
+    if (hasProtectedPrimaryDoc && PROTECTED_PRIMARY_DOCUMENTS.test(rawStem)) continue;
     try {
       const escaped = baseName.replace(/[.*+?^${}()|[\]\\]/g, (ch) =>
         ch === '[' || ch === '\\' || ch === '*' ? ch : `\\${ch}`
@@ -409,15 +420,26 @@ export function cleanSourceAnnouncements(
           text = rest;
         }
       }
-      // Also strip trailing/embedded raw file names like "within CrashCourse_Mitosis_Video_Lecture_1080p" or "(CrashCourse ...)"
+      // Also strip multi-word / compound resource or video titles when they contain >= 3 words, underscores, pipes, or media suffixes
       const spacedStem = rawStem.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
-      if (spacedStem.length >= 8 && rawStem.includes('_')) {
+      const isCompoundTitle =
+        rawStem.includes('_') ||
+        rawStem.includes('|') ||
+        spacedStem.split(/\s+/).length >= 3 ||
+        /\b(?:lecture|video|chapter|notes|tutorial|guide|part\s*\d+|one\s*shot|class\s*\d+)\b/i.test(spacedStem);
+      if (spacedStem.length >= 10 && isCompoundTitle) {
         const escRaw = rawStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const escSpaced = spacedStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        text = text
-          .replace(new RegExp(`\\s*(?:from|within|in|of|per|on)\\s+["']?(?:${escRaw}|${escSpaced})["']?(?=\\s*[?.!:,;]|$)`, 'gi'), '')
-          .replace(new RegExp(`["']?(?:${escRaw}|${escSpaced})["']?`, 'gi'), '')
+        const candidateCleaned = text
+          .replace(new RegExp(`\\s*(?:from|within|in|of|per|on|by|involving|about)\\s+["']?(?:${escRaw}|${escSpaced})["']?(?=\\s*[?.!:,;]|$)`, 'gi'), '')
+          .replace(new RegExp(`["'](?:${escRaw}|${escSpaced})["']`, 'gi'), '')
+          .replace(new RegExp(`(?:^|[:—–\\-]\\s*)(?:${escRaw}|${escSpaced})(?=\\s*[:—–\\-]|$)`, 'gi'), '')
+          .replace(new RegExp(`(?:${escRaw}|${escSpaced})`, 'gi'), '')
+          .replace(/\s+/g, ' ')
           .trim();
+        if (candidateCleaned.split(/\s+/).length >= 3) {
+          text = candidateCleaned;
+        }
       }
     } catch {
       // Ignore regex errors from unusual filenames
@@ -726,13 +748,15 @@ export function buildSourceUnderstanding(params: {
       if (words < 8) return;
       totalWords += words;
 
+      const rawTitleCandidate = String(src?.rawSourceTitle || src?.name || src?.title || topic || `Domain ${idx + 1}`).trim();
       const subjectArea = cleanEducationalTopicOrTitle(
-        cleanSourceAnnouncements(String(src?.name || src?.title || topic || `Domain ${idx + 1}`))
+        cleanSourceAnnouncements(String(topic || src?.tags?.[0] || rawTitleCandidate || `Domain ${idx + 1}`))
       );
 
       provenance.push({
         id: String(src?.id || `web-${idx}`),
         label: subjectArea,
+        rawName: rawTitleCandidate,
         kind: 'web',
         domain: src?.domain,
         url: src?.url,
@@ -741,6 +765,10 @@ export function buildSourceUnderstanding(params: {
       });
 
       const { concepts, formulas } = extractStructuredConcepts(rawBody, subjectArea, src?.id);
+      const resolvedConceptArea =
+        concepts[0]?.topicLabel ||
+        cleanEducationalTopicOrTitle(String(topic || '').trim()) ||
+        subjectArea;
       pushConcepts(concepts);
       formulas.forEach((f) => allFormulas.add(f));
       if (Array.isArray(src?.formulas)) {
@@ -748,7 +776,7 @@ export function buildSourceUnderstanding(params: {
       }
 
       knowledgeBlocks.push(
-        `[CONCEPT AREA: ${subjectArea}]\n${rawBody.slice(0, 7500)}`
+        `[CONCEPT AREA: ${resolvedConceptArea}]\n${rawBody.slice(0, 7500)}`
       );
     });
 
@@ -844,14 +872,19 @@ export function buildSourceUnderstanding(params: {
       const meaningfulTag = Array.isArray(f?.tags)
         ? f.tags.find((t: any) => t && !/^(Reading|Study Material|Indexed|Processing|Visual Analysis|Lecture)$/i.test(String(t).trim()))
         : '';
+      const isVideoItem =
+        f?.type === 'video' ||
+        /(?:youtube\.com|youtu\.be)/i.test(String(f?.url || ''));
       const sanitizedFileTopic =
         cleanEducationalTopicOrTitle(String(meaningfulTag || '').trim()) ||
-        cleanEducationalTopicOrTitle(String(f?.name || `Subject Block ${idx + 1}`)) ||
+        (!isVideoItem ? cleanEducationalTopicOrTitle(String(f?.name || '')) : '') ||
+        cleanEducationalTopicOrTitle(String(f?.workspaceSubject || f?.subject || topic || '')) ||
         'Core Concepts';
 
       provenance.push({
         id: String(f?.id || `file-${idx}`),
         label: sanitizedFileTopic,
+        rawName: String(f?.rawSourceTitle || f?.name || ''),
         kind: 'file',
         readableWords: words
       });
@@ -1046,6 +1079,10 @@ export function buildComprehensiveTopicMarkdownAnalysis(params: {
   formulas: string[];
 } {
   const { understanding, rawQuery = '' } = params;
+  const rawNamesToStrip = understanding.internalProvenance
+    .flatMap((p) => [p.rawName || '', p.label || ''])
+    .map((s) => String(s || '').trim())
+    .filter((s) => s.length >= 4);
   const cleanTitle =
     cleanEducationalTopicOrTitle(rawQuery || understanding.resolvedTopic || 'Core Study Concepts') ||
     'Core Study Concepts';
@@ -1167,12 +1204,14 @@ export function buildComprehensiveTopicMarkdownAnalysis(params: {
   // Build rich keyConcepts array ("Term: Full explanation of what it means")
   const keyConcepts = primaryDefinitions.slice(0, 8).map((c) => {
     const cleanTerm = cleanEducationalTopicOrTitle(c.term) || c.term;
-    const cleanDet = cleanSourceAnnouncements(stripVideoAndScraperJunk(c.detail)).replace(/[.]+$/, '');
+    const cleanDet = cleanSourceAnnouncements(stripVideoAndScraperJunk(c.detail), rawNamesToStrip).replace(/[.]+$/, '');
     return `${cleanTerm}: ${cleanDet.charAt(0).toUpperCase() + cleanDet.slice(1)}.`;
   });
 
+  const cleanSummaryMd = cleanMarkdownPreservingStructure(mdSections.join('\n\n'), rawNamesToStrip);
+
   return {
-    summary: mdSections.join('\n\n'),
+    summary: cleanSummaryMd || mdSections.join('\n\n'),
     detectedTopics: Array.from(cleanTopicSet).slice(0, 7),
     keyConcepts:
       keyConcepts.length > 0

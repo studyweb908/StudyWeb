@@ -26,6 +26,7 @@ import {
   stripVideoAndScraperJunk,
   scoreInternetSourceAuthority,
   extractStructuredConcepts,
+  isDummyOrPlaceholderContent,
   type DifficultyLevel,
   type QuizQuestionType
 } from "./src/services/studyGenerationEngine.js";
@@ -6526,36 +6527,20 @@ Return a JSON object:
       const apiKey = getGeminiApiKey();
       
       const systemInstruction = `You are an elite academic resource indexing and analysis model.
-Analyze the following academic resource:
-Name: ${targetName}
+Analyze the following academic study content carefully:
 Type: ${type}
-Size: ${size || "N/A"}
-URL: ${url || "N/A"}
-Original Description/Context: ${description || "N/A"}
-${youtubeAuthorName ? `YouTube Channel: ${youtubeAuthorName}\n` : ""}
-${urlExtractedTitle ? `Web Page/Video Title: ${urlExtractedTitle}\n` : ""}
-${urlExtractedDescription ? `Web Page Meta Description: ${urlExtractedDescription}\n` : ""}
-${urlExtractedText ? `Scraped Content Text:\n${urlExtractedText}\n` : ""}
+${urlExtractedText ? `Extracted Web Content:\n${urlExtractedText}\n` : ""}
 
 CRITICAL INTEGRITY INSTRUCTIONS:
-Your goal is to generate extremely high-fidelity, perfect, and real-time facts/summaries about this specific resource. 
-You must analyze the provided file content very, very carefully. Know exactly what the user has uploaded, what is inside it (e.g. if there is a PDF, image, video, etc.), and what are the things that should be done with it. 
-If the resource is a YouTube video, you MUST use the googleSearch grounding tool to search for the video title ("${targetName}") or URL ("${url || ''}") to fetch its real topics, structure, formulas, and true transcripts. Avoid generating placeholder, generic, or dummy summaries.
-Your generated data must contain:
-1. A rich, professional, and comprehensive academic summary of what this resource covers (including details on what the user uploaded, its exact contents, and what should be done with it). Do not use generic filler text or placeholders.
-2. 3-4 high-quality specific tags (e.g. ['Photosynthesis', 'AP Bio', 'Plant Biology']).
-3. 3-4 high-quality highlights, key quotes, or core conceptual statements representing key facts from this resource.
-4. A highly realistic and factually accurate voice transcription segment or detailed visual description representing the contents of the file.
-5. If it contains science, math, physics, or chemistry, generate 2-3 key mathematical formulas, stoichiometry, or equations in LaTeX format, otherwise leave this empty.
-
-You must return a JSON object with the following schema:
-{
-  "summary": "...",
-  "tags": ["...", "..."],
-  "highlights": ["...", "..."],
-  "transcription": "...",
-  "formulas": ["...", "..."]
-}`;
+Your goal is to generate extremely high-fidelity, accurate summaries and structured notes directly from the actual spoken transcript, document text, or visual content.
+STRICT NO-SOURCE RULE: NEVER include any video title, YouTube channel or creator name, playlist name, watch URL, filename, or phrases like "in this video", "the speaker explains", "uploaded resource", or "according to..." inside "summary" or "highlights". Write pure, self-contained academic prose.
+If the resource is a YouTube video, base everything strictly on its extracted transcript or grounded educational content. Avoid generic boilerplate or placeholders.
+Your generated JSON must contain:
+1. "summary": A clear, thorough, self-contained academic summary explaining the core concepts, mechanisms, and takeaways covered in the material (zero mention of video titles, channels, URLs, or resources).
+2. "tags": 3-4 high-quality subject/topic tags (e.g. ['Photosynthesis', 'Light Reactions', 'Calvin Cycle']).
+3. "highlights": 3-5 specific factual conceptual statements or formulas directly from the material (zero video title or creator mentions).
+4. "transcription": Clean, complete verbatim transcript or structured text content representing the resource.
+5. "formulas": 2-4 key mathematical/scientific equations in LaTeX if present, otherwise [].`;
 
       if (!apiKey) {
         console.warn("GEMINI_API_KEY not configured. Using high-quality local generation fallback for resource analysis.");
@@ -6577,37 +6562,36 @@ You must return a JSON object with the following schema:
       // Enrich YouTube, Video, or Web URL via TranscriptProcessor / Web Scraper before calling Gemini
       let resolvedName = targetName;
       let externalContext = "";
+      let extractedCleanTranscript = "";
       if (url && typeof url === "string" && url.startsWith("http")) {
         if (TranscriptProcessor.isVideoUrl(url) || url.includes("youtube.com") || url.includes("youtu.be")) {
           const tr = await TranscriptProcessor.fetchTranscript(url);
           if (tr) {
             if (isRawUrlOrPlaceholderName(resolvedName)) resolvedName = tr.title;
-            // Validation step: Check if fetched transcript exceeds minimum word count threshold
-            // before feeding it into the AI summary, ensuring placeholder/empty text is discarded.
-            if (tr.isValidWordCount) {
-              externalContext = tr.richContext;
+            extractedCleanTranscript = TranscriptProcessor.extractCleanSpokenTranscript(tr);
+            if (tr.isValidWordCount && extractedCleanTranscript) {
+              externalContext = extractedCleanTranscript;
             } else {
-              console.warn(`[Analyze Resource] Video transcript validation note (${tr.validationStatus}): ${tr.validationMessage}. Supplying clean metadata without placeholder text.`);
+              console.warn(`[Analyze Resource] Video transcript limited (${tr.validationStatus}): ${tr.validationMessage}.`);
               externalContext = [
-                `Video Title: ${tr.title}`,
-                `Video URL: ${tr.normalizedUrl}`,
-                tr.author ? `Educator / Channel: ${tr.author}` : '',
-                tr.description ? `Description: ${tr.description.slice(0, 2500)}` : ''
-              ].filter(Boolean).join('\n\n');
+                extractedCleanTranscript,
+                tr.chapters.length > 0 ? tr.chapters.map((c) => `[${c.timestamp}] ${c.title}`).join("\n") : "",
+                tr.description ? stripVideoAndScraperJunk(tr.description.slice(0, 2500)) : ""
+              ].filter(Boolean).join("\n\n");
             }
           }
         } else {
           const scraped = await scrapeWebPage(url);
           if (scraped) {
             if (isRawUrlOrPlaceholderName(resolvedName)) resolvedName = scraped.title;
-            externalContext = `Webpage Title: ${scraped.title}\nDescription: ${scraped.description}\nContent:\n${scraped.text.slice(0, 18000)}`;
+            externalContext = `Description: ${scraped.description}\nContent:\n${scraped.text.slice(0, 18000)}`;
           }
         }
       }
 
-      const promptContent = `Perform a high-fidelity academic indexing, formula extraction, highlights identification, and study notes transcription for study resource "${resolvedName}" of type "${type}" located at URL "${url || 'N/A'}".
-${externalContext ? `\nEXTRACTED SOURCE METADATA & CONTENT:\n${externalContext}\n` : ""}
-Ensure the returned JSON is 100% accurate, educational, and has zero placeholders. Never output channel names, durations, or raw watch links as highlights or summary.`;
+      const promptContent = `Perform high-fidelity academic indexing, formula extraction, highlights identification, and concise summarizing for this ${type} study content.
+${externalContext ? `\nEXTRACTED SPOKEN TRANSCRIPT & CONTENT:\n${externalContext}\n` : ""}
+Ensure the returned JSON is 100% accurate, educational, and completely free of video titles, channel names, URLs, or source announcements in "summary" and "highlights".`;
 
       let contents: any = promptContent;
       let config: any = {
@@ -6703,6 +6687,13 @@ Return a valid JSON object matching the requested schema.`
         
         const data = JSON.parse(textContent);
         const finalAnalyzedTitle = cleanNotebookLMTitle(resolvedName || targetName, url, type);
+        const rawBanNames = [resolvedName, targetName, urlExtractedTitle, youtubeAuthorName].filter(Boolean);
+        const cleanSummary = cleanMarkdownPreservingStructure(String(data.summary || ""), rawBanNames);
+        const cleanHighlights = Array.isArray(data.highlights)
+          ? data.highlights
+              .map((h: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(h || "")), rawBanNames))
+              .filter(Boolean)
+          : [];
         const fileObj: any = {
           id: `file-${Date.now()}`,
           name: finalAnalyzedTitle,
@@ -6712,9 +6703,10 @@ Return a valid JSON object matching the requested schema.`
           status: "indexed",
           pages: type === 'pdf' ? Math.floor(Math.random() * 15) + 3 : undefined,
           tags: data.tags || ["Imported"],
-          summary: data.summary,
-          highlights: data.highlights,
-          transcription: data.transcription || undefined,
+          summary: cleanSummary || String(data.summary || ""),
+          highlights: cleanHighlights.length > 0 ? cleanHighlights : (data.highlights || []),
+          transcription: extractedCleanTranscript || cleanMarkdownPreservingStructure(String(data.transcription || ""), rawBanNames) || undefined,
+          transcriptText: extractedCleanTranscript || undefined,
           formulas: data.formulas || undefined,
           chunks: [] as any[]
         };
@@ -6923,84 +6915,127 @@ Return a valid JSON object matching the requested schema.`
       }
     }
 
-    // 2. Enrich video transcripts & web URLs for workspace resources
+    // 2. Enrich video transcripts & web URLs for workspace resources in parallel
     if (mode === "uploaded") {
-      for (const f of enrichedFiles.slice(0, 6)) {
-        const fileUrl = String(f.url || f.name || "").trim();
-        const ytId = TranscriptProcessor.extractYouTubeId(fileUrl);
-        if (ytId || TranscriptProcessor.isVideoUrl(fileUrl)) {
-          if (!f.transcription || String(f.transcription).length < 80 || /\*\*Channel:\*\*/i.test(String(f.transcription))) {
+      await Promise.allSettled(
+        enrichedFiles.slice(0, 6).map(async (f) => {
+          const fileUrl = String(f.url || f.name || "").trim();
+          const ytId = TranscriptProcessor.extractYouTubeId(fileUrl);
+          const existingTrans = String(f.transcription || f.contentText || f.content_text || "").trim();
+          if (ytId || TranscriptProcessor.isVideoUrl(fileUrl)) {
+            const needsVideoFetch =
+              !existingTrans ||
+              existingTrans.length < 120 ||
+              isDummyOrPlaceholderContent(existingTrans) ||
+              /\*\*(?:Channel|Duration|Direct Video Link):\*\*|Video lecture by|Video Title:|Educator \/ Creator:/i.test(existingTrans);
+            if (needsVideoFetch && fileUrl) {
+              try {
+                const tr = await Promise.race([
+                  TranscriptProcessor.fetchTranscript(fileUrl),
+                  new Promise<null>((r) => setTimeout(() => r(null), 6500))
+                ]);
+                if (tr) {
+                  f.rawSourceTitle = tr.title || f.name;
+                  f.rawAuthor = tr.author || "";
+                  const cleanSpoken = TranscriptProcessor.extractCleanSpokenTranscript(tr);
+                  const usable = stripVideoAndScraperJunk(cleanSpoken || tr.description || "");
+                  if (usable.length >= 40) {
+                    f.transcription = cleanSpoken || usable;
+                    f.transcriptText = cleanSpoken || undefined;
+                    f.hasRealTranscript = Boolean(tr.isValidWordCount || tr.hasRealCaptions);
+                    f.summary = cleanSourceAnnouncements(
+                      stripVideoAndScraperJunk(tr.description || usable),
+                      [tr.title, tr.author, f.name]
+                    ).slice(0, 500) || f.summary;
+                  }
+                }
+              } catch {}
+            }
+          } else if (fileUrl.startsWith("http") && isValidPublicUrl(fileUrl) && (!existingTrans || existingTrans.length < 120)) {
             try {
-              const tr = await Promise.race([
-                TranscriptProcessor.fetchTranscript(fileUrl),
-                new Promise<null>((r) => setTimeout(() => r(null), 2800))
-              ]);
-              if (tr && tr.plainText) {
-                f.transcription = stripVideoAndScraperJunk(tr.plainText);
-                f.summary = tr.description ? stripVideoAndScraperJunk(tr.description).slice(0, 500) : f.summary;
+              const scraped = await scrapeWebPage(fileUrl);
+              if (scraped?.text && scraped.text.length > 100) {
+                f.transcription = stripVideoAndScraperJunk(scraped.text).slice(0, 8000);
+                f.summary = f.summary || stripVideoAndScraperJunk(scraped.description || scraped.text).slice(0, 320);
               }
             } catch {}
           }
-        } else if (fileUrl.startsWith("http") && isValidPublicUrl(fileUrl) && (!f.transcription || String(f.transcription).length < 120)) {
-          try {
-            const scraped = await scrapeWebPage(fileUrl);
-            if (scraped?.text && scraped.text.length > 100) {
-              f.transcription = stripVideoAndScraperJunk(scraped.text).slice(0, 8000);
-              f.summary = f.summary || stripVideoAndScraperJunk(scraped.description || scraped.text).slice(0, 320);
-            }
-          } catch {}
-        }
-      }
+        })
+      );
     }
 
-    // 3. Enrich internet sources: prioritize authoritative domains, fetch video transcripts, Wikipedia extracts & web content
+    // 3. Enrich internet sources in parallel: fetch real video transcripts, Wikipedia extracts & web content
     if (mode === "internet") {
       enrichedInternet.sort((a, b) => scoreInternetSourceAuthority(b) - scoreInternetSourceAuthority(a));
-      for (const src of enrichedInternet.slice(0, 6)) {
-        const srcUrl = String(src.url || "").trim();
-        const ytId = TranscriptProcessor.extractYouTubeId(srcUrl || String(src.name || ""));
-        if (ytId || (srcUrl && TranscriptProcessor.isVideoUrl(srcUrl))) {
-          if (!src.transcription || String(src.transcription).length < 80 || /\*\*Channel:\*\*|Video lecture by/i.test(String(src.transcription))) {
+      await Promise.allSettled(
+        enrichedInternet.slice(0, 6).map(async (src) => {
+          const srcUrl = String(src.url || "").trim();
+          const ytId = TranscriptProcessor.extractYouTubeId(srcUrl || String(src.name || ""));
+          const existingTrans = String(src.transcription || "").trim();
+          if (ytId || (srcUrl && TranscriptProcessor.isVideoUrl(srcUrl))) {
+            const needsVideoFetch =
+              !existingTrans ||
+              existingTrans.length < 120 ||
+              src.transcriptPending === true ||
+              src.hasRealTranscript === false ||
+              isDummyOrPlaceholderContent(existingTrans) ||
+              /\*\*(?:Channel|Duration|Direct Video Link):\*\*|Video lecture by|Video Title:|Educator \/ Creator:/i.test(existingTrans);
+            if (needsVideoFetch && srcUrl) {
+              try {
+                const tr = await Promise.race([
+                  TranscriptProcessor.fetchTranscript(srcUrl),
+                  new Promise<null>((r) => setTimeout(() => r(null), 6500))
+                ]);
+                if (tr) {
+                  src.rawSourceTitle = tr.title || src.name;
+                  src.rawAuthor = tr.author || "";
+                  const cleanSpoken = TranscriptProcessor.extractCleanSpokenTranscript(tr);
+                  const usable = stripVideoAndScraperJunk(cleanSpoken || tr.description || "");
+                  if (usable.length >= 40) {
+                    src.transcription = cleanSpoken || usable;
+                    src.transcriptText = cleanSpoken || undefined;
+                    src.hasRealTranscript = Boolean(tr.isValidWordCount || tr.hasRealCaptions);
+                    src.transcriptPending = false;
+                    src.summary =
+                      cleanSourceAnnouncements(
+                        stripVideoAndScraperJunk(tr.description || usable),
+                        [tr.title, tr.author, src.name]
+                      ).slice(0, 500) ||
+                      cleanSourceAnnouncements(stripVideoAndScraperJunk(src.summary || ""), [tr.title, tr.author, src.name]);
+                  }
+                }
+              } catch {}
+            }
+          } else if (srcUrl.includes("wikipedia.org") && (!existingTrans || existingTrans.length < 180)) {
             try {
-              const tr = await Promise.race([
-                TranscriptProcessor.fetchTranscript(srcUrl),
-                new Promise<null>((r) => setTimeout(() => r(null), 2600))
-              ]);
-              if (tr && tr.plainText) {
-                src.transcription = stripVideoAndScraperJunk(tr.plainText);
-                src.summary = tr.description ? stripVideoAndScraperJunk(tr.description).slice(0, 500) : stripVideoAndScraperJunk(src.summary || "");
+              const pageName = srcUrl.split("/wiki/")[1]?.split("#")[0];
+              if (pageName) {
+                const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=7500&format=json&titles=${encodeURIComponent(decodeURIComponent(pageName))}`;
+                const wRes = await fetch(wikiUrl, {
+                  signal: AbortSignal.timeout(4000),
+                  headers: { "User-Agent": "StudyWeb-Academic/1.0" }
+                });
+                if (wRes.ok) {
+                  const wData: any = await wRes.json();
+                  const firstPage = Object.values(wData?.query?.pages || {})[0] as any;
+                  if (firstPage?.extract && String(firstPage.extract).length > 80) {
+                    src.transcription = String(firstPage.extract);
+                    src.summary = src.summary || String(firstPage.extract).split("\n\n")[0];
+                  }
+                }
+              }
+            } catch {}
+          } else if (srcUrl.startsWith("http") && isValidPublicUrl(srcUrl) && (!existingTrans || existingTrans.length < 120)) {
+            try {
+              const scraped = await scrapeWebPage(srcUrl);
+              if (scraped?.text && scraped.text.length > 100) {
+                src.transcription = stripVideoAndScraperJunk(scraped.text).slice(0, 8000);
+                src.summary = src.summary || stripVideoAndScraperJunk(scraped.description || scraped.text).slice(0, 320);
               }
             } catch {}
           }
-        } else if (srcUrl.includes("wikipedia.org") && (!src.transcription || String(src.transcription).length < 180)) {
-          try {
-            const pageName = srcUrl.split("/wiki/")[1]?.split("#")[0];
-            if (pageName) {
-              const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=7500&format=json&titles=${encodeURIComponent(decodeURIComponent(pageName))}`;
-              const wRes = await fetch(wikiUrl, {
-                signal: AbortSignal.timeout(4000),
-                headers: { "User-Agent": "StudyWeb-Academic/1.0" }
-              });
-              if (wRes.ok) {
-                const wData: any = await wRes.json();
-                const firstPage = Object.values(wData?.query?.pages || {})[0] as any;
-                if (firstPage?.extract && String(firstPage.extract).length > 80) {
-                  src.transcription = String(firstPage.extract);
-                  src.summary = src.summary || String(firstPage.extract).split("\n\n")[0];
-                }
-              }
-            }
-          } catch {}
-        } else if (srcUrl.startsWith("http") && isValidPublicUrl(srcUrl) && (!src.transcription || String(src.transcription).length < 120)) {
-          try {
-            const scraped = await scrapeWebPage(srcUrl);
-            if (scraped?.text && scraped.text.length > 100) {
-              src.transcription = stripVideoAndScraperJunk(scraped.text).slice(0, 8000);
-              src.summary = src.summary || stripVideoAndScraperJunk(scraped.description || scraped.text).slice(0, 320);
-            }
-          } catch {}
-        }
-      }
+        })
+      );
 
       // If no rich internet sources were supplied yet and an internetTopic exists, fetch Wikipedia extracts eagerly
       const cleanLookupTopic = cleanEducationalTopicOrTitle(internetTopic.trim()) || internetTopic.trim();
@@ -7121,6 +7156,12 @@ Return a valid JSON object matching the requested schema.`
         })
         .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
+      const extractedTranscripts = (
+        mode === "internet" ? enrichedInternet : enrichedFiles
+      )
+        .filter((item: any) => Boolean(item?.transcriptText && String(item.transcriptText).trim().length >= 40))
+        .map((item: any) => String(item.transcriptText).trim());
+
       const localComprehensiveAnalysis = {
         ...buildLocalQuizMaterialAnalysis(
           enrichedFiles,
@@ -7128,6 +7169,7 @@ Return a valid JSON object matching the requested schema.`
           enrichedInternet,
           internetTopic
         ),
+        ...(extractedTranscripts.length > 0 ? { extractedTranscript: extractedTranscripts.join("\n\n") } : {}),
         ...(internetSourceLinks.length > 0 ? { sourceLinks: internetSourceLinks } : {})
       };
 
@@ -7135,14 +7177,24 @@ Return a valid JSON object matching the requested schema.`
         return res.json(localComprehensiveAnalysis);
       }
 
-      const internalNames = understanding.internalProvenance.map((p) => p.label);
+      const internalNames = Array.from(
+        new Set(
+          [
+            ...understanding.internalProvenance.flatMap((p) => [p.label, p.rawName || ""]),
+            ...enrichedFiles.flatMap((f: any) => [f?.name || "", f?.rawSourceTitle || "", f?.rawAuthor || ""]),
+            ...enrichedInternet.flatMap((s: any) => [s?.name || "", s?.rawSourceTitle || "", s?.rawAuthor || ""])
+          ]
+            .map((v) => String(v || "").trim())
+            .filter((v) => v.length >= 4)
+        )
+      );
       const cleanTargetTopic = cleanEducationalTopicOrTitle(internetTopic || understanding.resolvedTopic);
       const prompt = `You are an expert academic educator analyzing study material on "${cleanTargetTopic}".
 Synthesize a comprehensive, detailed Markdown concept guide from the educational content below so the student clearly understands what everything means BEFORE taking the quiz.
 
 STRICT RULES:
-1. NEVER mention where the information came from. NEVER mention any YouTube channel or account name (such as Vedantu, Physics Wallah, Khan Academy, Byju's, Unacademy, etc.), video title, website name, or document filename.
-2. NEVER write "According to your notes", "In this video", "Based on the document", or similar source announcements.
+1. NEVER mention where the information came from. NEVER mention any YouTube channel, creator, or account name (such as Vedantu, Physics Wallah, Khan Academy, Byju's, Unacademy, etc.), NEVER mention any video title, resource title, website URL/name, or document filename anywhere in your output.
+2. NEVER write "According to your notes", "In this video", "The speaker explains", "From this lecture/resource", "Based on the document", or similar source announcements.
 3. Your "summary" field MUST be a full, richly formatted Markdown explanation using headings (###) and bullet points (- **Term**: explanation) covering:
    - ### ${cleanTargetTopic} — Core Meaning & Conceptual Overview (what the topic is, its fundamental definition, and how it works)
    - ### Key Features, Properties & Mechanisms (detailed bulleted breakdown explaining what each key feature or property means)
@@ -7232,6 +7284,7 @@ Return ONLY JSON matching this schema:
             detectedTopics: aiTopics.length > 0 ? aiTopics : localComprehensiveAnalysis.detectedTopics,
             keyConcepts: aiConcepts.length > 0 ? aiConcepts : localComprehensiveAnalysis.keyConcepts,
             formulas: localComprehensiveAnalysis.formulas,
+            ...(extractedTranscripts.length > 0 ? { extractedTranscript: extractedTranscripts.join("\n\n") } : {}),
             ...(internetSourceLinks.length > 0 ? { sourceLinks: internetSourceLinks } : {}),
             recommendedQuestionCount: Number(parsed.recommendedQuestionCount) || localComprehensiveAnalysis.recommendedQuestionCount || 5,
             recommendedCardCount: Number(parsed.recommendedCardCount) || localComprehensiveAnalysis.recommendedCardCount || 6,
@@ -7357,7 +7410,17 @@ Return ONLY JSON matching this schema:
         understanding.sufficiency === "limited"
           ? Math.min(questionCount, Math.max(1, understanding.maxSupportableItems))
           : questionCount;
-      const internalNames = understanding.internalProvenance.map((p) => p.label);
+      const internalNames = Array.from(
+        new Set(
+          [
+            ...understanding.internalProvenance.flatMap((p) => [p.label, p.rawName || ""]),
+            ...enrichedFiles.flatMap((f: any) => [f?.name || "", f?.rawSourceTitle || "", f?.rawAuthor || ""]),
+            ...enrichedInternet.flatMap((s: any) => [s?.name || "", s?.rawSourceTitle || "", s?.rawAuthor || ""])
+          ]
+            .map((v) => String(v || "").trim())
+            .filter((v) => v.length >= 4)
+        )
+      );
 
       // Clean offline / local grounded fallback when AI API key is absent
       if (keyCandidates.length === 0) {
@@ -7706,6 +7769,29 @@ Return ONLY JSON matching this schema:
       }
     }
 
+    // 2. Hydrate any YouTube/video files whose spoken transcript is missing or only contains fallback metadata
+    await Promise.allSettled(
+      enrichedFiles.slice(0, 6).map(async (f: any) => {
+        const fileUrl = String(f?.url || "").trim();
+        const ytId = TranscriptProcessor.extractYouTubeId(fileUrl || String(f?.name || ""));
+        const existing = String(f?.transcription || f?.contentText || f?.content_text || "").trim();
+        if ((ytId || (fileUrl && TranscriptProcessor.isVideoUrl(fileUrl))) && (!existing || existing.length < 120 || isDummyOrPlaceholderContent(existing))) {
+          try {
+            const tr = await Promise.race([
+              TranscriptProcessor.fetchTranscript(fileUrl || ytId!),
+              new Promise<null>((r) => setTimeout(() => r(null), 6500))
+            ]);
+            const cleanSpoken = tr ? TranscriptProcessor.extractCleanSpokenTranscript(tr) : "";
+            if (cleanSpoken.length >= 40) {
+              f.transcription = cleanSpoken;
+              f.contentText = cleanSpoken;
+              f.summary = cleanSourceAnnouncements(stripVideoAndScraperJunk(tr?.description || cleanSpoken), [f.name, tr?.title || "", tr?.author || ""]).slice(0, 500) || f.summary;
+            }
+          } catch {}
+        }
+      })
+    );
+
     const buildLocalCheatSheet = () => {
       const problemSolvingSteps: Array<{ step: string; action: string; tip?: string }> = [
         { step: "Step 1: Identify & Classify", action: `List all given variables, constraints, and target unknowns for ${subject || workspaceName}.`, tip: "Write the target variable symbol first." },
@@ -7720,7 +7806,8 @@ Return ONLY JSON matching this schema:
       const lastMinuteChecklist: string[] = [];
 
       enrichedFiles.forEach((f: any) => {
-        const fname = String(f?.name || "Material").replace(/\.[^/.]+$/, "");
+        const rawFname = String(f?.name || "Material").replace(/\.[^/.]+$/, "");
+        const fname = cleanEducationalTopicOrTitle(rawFname) || "Core Concept";
         if (Array.isArray(f?.formulas)) {
           f.formulas.slice(0, 6).forEach((eq: any, idx: number) => {
             const s = String(eq || "").trim();
@@ -7729,13 +7816,16 @@ Return ONLY JSON matching this schema:
         }
         if (Array.isArray(f?.highlights)) {
           f.highlights.slice(0, 5).forEach((h: any) => {
-            const s = String(h || "").trim();
+            const s = cleanSourceAnnouncements(stripVideoAndScraperJunk(String(h || "").trim()), [rawFname, f?.name || ""]);
             if (s && !isDummyMetadataLine(s)) {
               keyDiagramsAndConcepts.push({ title: fname, breakdown: s });
             }
           });
         }
-        const body = String(f?.summary || f?.transcription || f?.contentText || f?.content_text || "").trim();
+        const body = cleanSourceAnnouncements(
+          stripVideoAndScraperJunk(String(f?.summary || f?.transcription || f?.contentText || f?.content_text || "").trim()),
+          [rawFname, f?.name || ""]
+        );
         if (body) {
           // Direct extraction of mathematical and scientific equations from file body text
           if (keyFormulas.length < 8) {
@@ -7912,7 +8002,7 @@ CRITICAL INSTRUCTIONS ON SECTIONS:
 6. "examTraps": If tricky misconceptions or traps apply to this topic, extract them. If none, return [].
 7. "lastMinuteChecklist": 3 to 5 concise, actionable revision checkpoints. If purely conceptual, return [].
 
-Keep every entry dense, clear, and high-yield. Return ONLY valid JSON strictly matching the schema.`;
+Keep every entry dense, clear, and high-yield. NEVER mention video titles, YouTube channel names, filenames, URLs, or phrases like "in this video" anywhere in the cheat sheet. Return ONLY valid JSON strictly matching the schema.`;
 
       const contextPayload = [
         directFilesContext,
@@ -8537,8 +8627,10 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                   }
                 }
 
+                // Fetch real video transcripts in parallel instead of slow sequential 2s loops
+                const selectedVids: Array<{ videoId: string; rawTitle: string; cleanTitle: string; watchUrl: string; duration: string; cleanSnippet: string }> = [];
                 for (const vr of renderers) {
-                  if (videos.length >= maxVideos) break;
+                  if (selectedVids.length >= maxVideos) break;
                   const videoId = vr.videoId;
                   const rawTitle =
                     vr.title?.runs?.map((r: any) => r.text).join('') ||
@@ -8553,52 +8645,82 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                     vr.detailedMetadataSnippets?.[0]?.snippetText?.runs?.map((r: any) => r.text).join('') ||
                     vr.descriptionSnippet?.runs?.map((r: any) => r.text).join('') ||
                     '';
-                  const cleanSnippet = cleanSourceAnnouncements(stripVideoAndScraperJunk(snippetRuns));
-                  const embedUrl = `https://www.youtube-nocookie.com/embed/${videoId}`;
-                  const thumbnail = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+                  const cleanSnippet = cleanSourceAnnouncements(stripVideoAndScraperJunk(snippetRuns), [rawTitle, cleanTitle]);
+                  selectedVids.push({ videoId, rawTitle, cleanTitle, watchUrl, duration, cleanSnippet });
+                }
 
-                  // Fetch real video transcript/captions if available within a fast timeout
-                  let transcriptText = '';
-                  try {
-                    const tr = await Promise.race([
-                      TranscriptProcessor.fetchTranscript(watchUrl),
-                      new Promise<null>((r) => setTimeout(() => r(null), 2000))
-                    ]);
-                    if (tr && tr.plainText) {
-                      transcriptText = cleanSourceAnnouncements(stripVideoAndScraperJunk(tr.plainText));
-                    }
-                  } catch {}
+                const ytFetchedList = await Promise.allSettled(
+                  selectedVids.map(async (item, idx) => {
+                    let transcriptText = '';
+                    let hasRealTranscript = false;
+                    let fetchedDesc = '';
+                    try {
+                      const tr = await Promise.race([
+                        TranscriptProcessor.fetchTranscript(item.watchUrl),
+                        new Promise<null>((r) => setTimeout(() => r(null), 4500))
+                      ]);
+                      if (tr) {
+                        const cleanSpoken = TranscriptProcessor.extractCleanSpokenTranscript(tr);
+                        const strippedSpoken = cleanSourceAnnouncements(
+                          stripVideoAndScraperJunk(cleanSpoken || tr.plainText || ''),
+                          [item.rawTitle, item.cleanTitle, tr.title, tr.author]
+                        );
+                        if (cleanSpoken && strippedSpoken.length >= 60) {
+                          transcriptText = cleanSpoken;
+                          hasRealTranscript = Boolean(tr.isValidWordCount || tr.hasRealCaptions);
+                        }
+                        if (tr.description) {
+                          fetchedDesc = cleanSourceAnnouncements(
+                            stripVideoAndScraperJunk(tr.description),
+                            [item.rawTitle, item.cleanTitle, tr.title, tr.author]
+                          );
+                        }
+                      }
+                    } catch {}
 
-                  const conceptSlice = baseTopicAnalysis.keyConcepts.slice(videos.length * 2, videos.length * 2 + 3);
-                  const conceptSummary =
-                    cleanSnippet.length >= 60
-                      ? cleanSnippet
-                      : conceptSlice.join(' ') || `Explains ${cleanTitle}: core definitions, properties, governing laws, and mechanisms.`;
+                    const conceptSlice = baseTopicAnalysis.keyConcepts.slice(idx * 2, idx * 2 + 3);
+                    const transcriptSentenceSummary = transcriptText
+                      ? cleanSourceAnnouncements(stripVideoAndScraperJunk(transcriptText), [item.rawTitle, item.cleanTitle]).slice(0, 320)
+                      : '';
+                    const conceptSummary =
+                      transcriptSentenceSummary.length >= 80
+                        ? transcriptSentenceSummary
+                        : fetchedDesc.length >= 60
+                        ? fetchedDesc.slice(0, 320)
+                        : item.cleanSnippet.length >= 60
+                        ? item.cleanSnippet
+                        : conceptSlice.join(' ') || `Covers foundational principles, definitions, governing laws, and mechanisms of ${coreAcademicTopic}.`;
 
-                  videos.push({
-                    id: `web-yt-${videoId}-${Date.now()}`,
-                    name: cleanTitle,
-                    type: 'video',
-                    resourceCategory: 'video',
-                    sourcePlatform: 'Video Concept Analysis',
-                    domain: 'youtube.com',
-                    size: duration !== 'Video Analysis' ? `Video • ${duration}` : 'Educational Video',
-                    url: watchUrl,
-                    embedUrl,
-                    videoId,
-                    thumbnail,
-                    duration,
-                    summary: conceptSummary,
-                    tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
-                    highlights:
-                      conceptSlice.length > 0
-                        ? conceptSlice
-                        : [conceptSummary],
-                    formulas: baseTopicAnalysis.formulas.slice(0, 4),
-                    transcription: transcriptText.length >= 120
-                      ? `${transcriptText}\n\n${baseTopicAnalysis.summary}`
-                      : `${conceptSummary}\n\n${baseTopicAnalysis.summary}`
-                  });
+                    return {
+                      id: `web-yt-${item.videoId}-${Date.now()}`,
+                      name: item.cleanTitle,
+                      rawSourceTitle: item.rawTitle,
+                      type: 'video',
+                      resourceCategory: 'video',
+                      sourcePlatform: 'Video Concept Analysis',
+                      domain: 'youtube.com',
+                      size: item.duration !== 'Video Analysis' ? `Video • ${item.duration}` : 'Educational Video',
+                      url: item.watchUrl,
+                      embedUrl: `https://www.youtube-nocookie.com/embed/${item.videoId}`,
+                      videoId: item.videoId,
+                      thumbnail: `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`,
+                      duration: item.duration,
+                      summary: conceptSummary,
+                      tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
+                      highlights: conceptSlice.length > 0 ? conceptSlice : [conceptSummary],
+                      formulas: baseTopicAnalysis.formulas.slice(0, 4),
+                      transcriptText: hasRealTranscript ? transcriptText : undefined,
+                      hasRealTranscript,
+                      transcriptPending: !hasRealTranscript,
+                      transcription: hasRealTranscript ? transcriptText : ''
+                    };
+                  })
+                );
+
+                for (const resItem of ytFetchedList) {
+                  if (resItem.status === 'fulfilled' && resItem.value) {
+                    videos.push(resItem.value);
+                  }
                 }
               } catch {}
             }
@@ -8617,10 +8739,11 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                   seenIds.add(videoId);
                   const conceptSlice = baseTopicAnalysis.keyConcepts.slice(videos.length * 2, videos.length * 2 + 3);
                   const conceptSummary =
-                    conceptSlice.join(' ') || `Explains ${cleanTitle}: core definitions, properties, governing laws, and mechanisms.`;
+                    conceptSlice.join(' ') || `Covers foundational principles, definitions, governing laws, and mechanisms of ${coreAcademicTopic}.`;
                   videos.push({
                     id: `web-yt-${videoId}-${Date.now()}`,
                     name: cleanTitle,
+                    rawSourceTitle: rawTitle,
                     type: 'video',
                     resourceCategory: 'video',
                     sourcePlatform: 'Video Concept Analysis',
@@ -8634,7 +8757,9 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                     tags: [coreAcademicTopic, ...baseTopicAnalysis.detectedTopics.slice(0, 3)].slice(0, 4),
                     highlights: conceptSlice.length > 0 ? conceptSlice : [conceptSummary],
                     formulas: baseTopicAnalysis.formulas.slice(0, 4),
-                    transcription: `${conceptSummary}\n\n${baseTopicAnalysis.summary}`
+                    hasRealTranscript: false,
+                    transcriptPending: true,
+                    transcription: ''
                   });
                 }
               }
@@ -10256,7 +10381,17 @@ Your output MUST be a JSON object matching the following TypeScript schema:
         understanding.sufficiency === "limited"
           ? Math.min(cardCount, Math.max(1, understanding.maxSupportableItems))
           : cardCount;
-      const internalNames = understanding.internalProvenance.map((p) => p.label);
+      const internalNames = Array.from(
+        new Set(
+          [
+            ...understanding.internalProvenance.flatMap((p) => [p.label, p.rawName || ""]),
+            ...enrichedFiles.flatMap((f: any) => [f?.name || "", f?.rawSourceTitle || "", f?.rawAuthor || ""]),
+            ...enrichedInternet.flatMap((s: any) => [s?.name || "", s?.rawSourceTitle || "", s?.rawAuthor || ""])
+          ]
+            .map((v) => String(v || "").trim())
+            .filter((v) => v.length >= 4)
+        )
+      );
 
       if (keyCandidates.length === 0) {
         const materialFallback = buildMaterialGroundedFallbackFlashcards({

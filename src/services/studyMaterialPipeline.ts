@@ -6,6 +6,12 @@ import { toValidUuid, isValidUuid, generateUuid } from '../utils/uuid.js';
 import { TranscriptProcessor, TranscriptResult, TranscriptValidationStatus, TranscriptValidationResult } from './TranscriptProcessor.js';
 import { cleanNotebookLMTitle, isRawUrlOrPlaceholderTitle, deriveAcademicTitleFromContent, isRawSystemFilename } from '../utils/notebookTitle.js';
 import { getServerGeminiApiKey } from '../utils/serverEnv.js';
+import {
+  cleanSourceAnnouncements,
+  cleanEducationalTopicOrTitle,
+  stripVideoAndScraperJunk,
+  cleanMarkdownPreservingStructure
+} from './studyGenerationEngine.js';
 
 export const studyMaterialRouter = express.Router();
 
@@ -759,17 +765,14 @@ Extract complete study notes, verbatim questions/text in "transcription", flashc
     ];
   } else if (isYouTube || isVideoFile || TranscriptProcessor.isVideoUrl(sourceUrl)) {
     const ytId = sourceUrl ? TranscriptProcessor.extractYouTubeId(sourceUrl) : null;
-    const videoPromptText = `Deeply analyze this educational video using its video stream, extracted spoken transcript, captions, chapters, and web context. Extract its complete academic content, summary, detailed lecture breakdown, key takeaways, and practice questions:
-Video Title: "${enrichedName}"
-Creator / Channel: "${youtubeAuthor || 'Educational Creator'}"
-Video URL: ${sourceUrl || 'N/A'}
-${enrichedSourceText ? `\nEXTRACTED VIDEO TRANSCRIPT, CAPTIONS, CHAPTERS & WEB GROUNDING:\n${enrichedSourceText.slice(0, 28000)}\n` : ''}
+    const videoPromptText = `Deeply analyze the spoken academic content and visual demonstrations from this educational lecture using the extracted transcript and video stream. Extract its complete subject matter, summary, detailed lecture breakdown, key takeaways, and practice questions:
+${enrichedSourceText ? `\nEXTRACTED SPOKEN TRANSCRIPT & LECTURE CONTENT:\n${enrichedSourceText.slice(0, 28000)}\n` : ''}
 
 Instructions:
-1. Base your analysis directly on the actual spoken content and visual demonstrations in this video. Explain clearly what is in this video and what it is about in the "summary" and "detailedNotes".
-2. Do NOT just list channel name, link, or duration—explain the actual subject matter, concepts, step-by-step mechanisms, examples, and lessons taught in "${enrichedName}" (including timestamp references where helpful).
-3. Provide 5-6 specific factual "keyTakeaways" and 4-5 content-based "practiceQuestions" (with answers and explanations) so a student can be quizzed on this video.
-4. In "transcription", preserve a comprehensive, timestamped section-by-section lecture walkthrough and spoken transcript covering the concepts taught in the video.`;
+1. Base your analysis 100% on the actual spoken transcript and visual concepts explained in this lesson. Explain clearly what the topic is and how each concept works in "summary" and "detailedNotes".
+2. NEVER mention any video title, YouTube channel or creator name, playlist name, watch URL, filename, or phrases such as "in this video", "the speaker says", or "uploaded resource" anywhere in "summary", "detailedNotes", "keyTakeaways", "conceptsAndDefinitions", or "practiceQuestions". Write purely in direct educational prose.
+3. Provide 5-6 specific factual "keyTakeaways" and 4-5 content-based "practiceQuestions" (with answers and explanations).
+4. In "transcription", preserve a clean, well-organized transcript and concept walkthrough of the spoken content (with zero video title or channel/creator metadata headers).`;
 
     if (ytId) {
       contents = [
@@ -843,26 +846,42 @@ Instructions:
             }
             const resolvedTitle = cleanNotebookLMTitle(candidateTitle, sourceUrl, type);
 
+            const rawBanNames = [name, enrichedName, youtubeAuthor].filter((s): s is string => Boolean(s && s.trim()));
+            const cleanSummary = cleanMarkdownPreservingStructure(String(parsed.summary || ''), rawBanNames);
+            const cleanDetailed = cleanMarkdownPreservingStructure(String(parsed.detailedNotes || parsed.summary || ''), rawBanNames);
+            const cleanTakeaways = Array.isArray(parsed.keyTakeaways) && parsed.keyTakeaways.length > 0
+              ? parsed.keyTakeaways.map((k: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(k || '')), rawBanNames)).filter(Boolean)
+              : [cleanSummary];
+            const cleanDefs = Array.isArray(parsed.conceptsAndDefinitions)
+              ? parsed.conceptsAndDefinitions.map((cd: any) => ({
+                  concept: cleanEducationalTopicOrTitle(cleanSourceAnnouncements(String(cd?.concept || ''), rawBanNames)),
+                  definition: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(cd?.definition || '')), rawBanNames)
+                })).filter((cd: any) => cd.concept && cd.definition)
+              : [];
+
             const structuredResult: StructuredStudyAnalysis = {
               title: resolvedTitle,
-              summary: parsed.summary,
-              detailedNotes: parsed.detailedNotes || parsed.summary,
+              summary: cleanSummary || parsed.summary,
+              detailedNotes: cleanDetailed || cleanSummary || parsed.summary,
               tags: Array.isArray(parsed.tags) && parsed.tags.length > 0 ? parsed.tags : [isImageFile ? 'Visual Analysis' : 'Study Material'],
               mainTopics: Array.isArray(parsed.mainTopics) ? parsed.mainTopics : [],
-              conceptsAndDefinitions: Array.isArray(parsed.conceptsAndDefinitions) ? parsed.conceptsAndDefinitions : [],
-              keyTakeaways: Array.isArray(parsed.keyTakeaways) && parsed.keyTakeaways.length > 0 ? parsed.keyTakeaways : [parsed.summary],
+              conceptsAndDefinitions: cleanDefs,
+              keyTakeaways: cleanTakeaways.length > 0 ? cleanTakeaways : [cleanSummary || parsed.summary],
               practiceQuestions: Array.isArray(parsed.practiceQuestions) ? parsed.practiceQuestions : [],
               flashcards: Array.isArray(parsed.flashcards) ? parsed.flashcards : [],
               revisionOutline: Array.isArray(parsed.revisionOutline) ? parsed.revisionOutline : [],
               formulas: Array.isArray(parsed.formulas) ? parsed.formulas : [],
-              transcription: parsed.transcription || parsed.detailedNotes || (enrichedSourceText ? enrichedSourceText.substring(0, 16000) : parsed.summary)
+              transcription: cleanMarkdownPreservingStructure(
+                String(parsed.transcription || parsed.detailedNotes || (enrichedSourceText ? enrichedSourceText.substring(0, 16000) : parsed.summary)),
+                rawBanNames
+              )
             };
 
             const baseStudyDoc = buildComprehensiveStudyDocument(structuredResult);
-            if (enrichedSourceText && enrichedSourceText.includes('Full Timestamped Video Transcript') && !baseStudyDoc.includes('Full Timestamped Video Transcript')) {
-              structuredResult.transcription = `${baseStudyDoc}\n\n## Verbatim Timestamped Video Captions\n${enrichedSourceText.slice(0, 24000)}`;
-            } else if (enrichedSourceText && enrichedSourceText.trim().length > 80) {
-              structuredResult.transcription = `${baseStudyDoc}\n\n## Verbatim Extracted Document Text\n${enrichedSourceText.slice(0, 24000)}`;
+            if (enrichedSourceText && enrichedSourceText.trim().length > 80) {
+              structuredResult.transcription = isYouTube || isVideoFile
+                ? `${enrichedSourceText.slice(0, 24000)}\n\n${baseStudyDoc}`
+                : `${baseStudyDoc}\n\n## Verbatim Extracted Document Text\n${enrichedSourceText.slice(0, 24000)}`;
             } else {
               structuredResult.transcription = baseStudyDoc;
             }
@@ -983,23 +1002,29 @@ export function generateReliableStudyFallback(
   sourceText?: string,
   sourceUrl?: string
 ): StructuredStudyAnalysis {
-  const snippet = sourceText ? sourceText.slice(0, 14000).trim() : '';
-  let derivedTitle = deriveAcademicTitleFromContent(snippet, name, type);
+  const rawSnippet = sourceText ? sourceText.slice(0, 14000).trim() : '';
+  const cleanedBody = cleanMarkdownPreservingStructure(
+    stripVideoAndScraperJunk(rawSnippet),
+    [name]
+  );
+  let derivedTitle = deriveAcademicTitleFromContent(cleanedBody || rawSnippet, name, type);
   if (isRawUrlOrPlaceholderName(derivedTitle) || isRawSystemFilename(derivedTitle)) {
     derivedTitle = cleanNotebookLMTitle(name, sourceUrl, type);
   }
+  const banNames = [name, derivedTitle].filter(Boolean);
+  const snippet = cleanMarkdownPreservingStructure(cleanedBody || rawSnippet, banNames);
 
   const pedagogicalTag = type === 'video' ? 'Lecture' : type === 'image' ? 'Visual Analysis' : 'Reading';
   const tags = [pedagogicalTag, 'Study Material', 'Indexed'];
 
   const lines = snippet
     .split(/\n+/)
-    .map(l => l.trim())
+    .map(l => cleanSourceAnnouncements(l.trim(), banNames))
     .filter(l => l.length > 3);
 
   const sentences = snippet
     .split(/(?<=[.!?])\s+|\n+/)
-    .map(s => s.trim())
+    .map(s => cleanSourceAnnouncements(s.trim(), banNames))
     .filter(s => s.length > 18);
 
   const keyTakeaways =
@@ -1007,7 +1032,7 @@ export function generateReliableStudyFallback(
       ? sentences.slice(0, 6)
       : lines.length > 0
       ? lines.slice(0, 6)
-      : [`Uploaded ${type} resource "${derivedTitle}" is indexed and ready for study in your workspace.`];
+      : ['Core definitions, mechanisms, and key relationships extracted for review.'];
 
   const conceptsAndDefinitions = keyTakeaways.slice(0, 4).map((item, idx) => {
     const colonParts = item.split(/:\s+/);
@@ -1018,21 +1043,21 @@ export function generateReliableStudyFallback(
       };
     }
     return {
-      concept: `${derivedTitle} — Key Point ${idx + 1}`,
+      concept: `Key Concept ${idx + 1}`,
       definition: item
     };
   });
 
   const practiceQuestions = [
     {
-      question: `What are the primary concepts and key details covered in "${derivedTitle}"?`,
+      question: `What are the foundational principles and definitions explained in these study concepts?`,
       answer: keyTakeaways.slice(0, 2).join(' '),
-      explanation: `These core takeaways summarize the primary information extracted from "${derivedTitle}".`
+      explanation: `These core points capture the central principles and definitions.`
     },
     {
-      question: `How can you apply or review the information presented in "${derivedTitle}"?`,
+      question: `How do the main mechanisms and laws described work together in practice?`,
       answer: keyTakeaways[1] || keyTakeaways[0],
-      explanation: `Reviewing the extracted notes and asking targeted questions in the AI Tutor reinforces mastery of "${derivedTitle}".`
+      explanation: `Connecting each underlying definition and relationship clarifies how the concept applies.`
     }
   ];
 
@@ -1042,33 +1067,36 @@ export function generateReliableStudyFallback(
     topic: derivedTitle
   }));
 
+  const summarySentences = sentences.slice(0, 4).join(' ').replace(/\s+/g, ' ').trim();
   const fallbackObj: StructuredStudyAnalysis = {
     title: derivedTitle,
-    summary: snippet
-      ? `Comprehensive study analysis of "${derivedTitle}": ${snippet.replace(/\s+/g, ' ').slice(0, 520)}`
-      : `Uploaded ${type} resource "${derivedTitle}" indexed in your study workspace.`,
+    summary:
+      summarySentences ||
+      (snippet
+        ? snippet.replace(/\s+/g, ' ').slice(0, 520)
+        : 'Core academic concepts, definitions, and relationships extracted for focused study.'),
     detailedNotes: snippet
-      ? `### Study Notes & Extracted Content: ${derivedTitle}\n\n${snippet}\n\n### Key Takeaways\n${keyTakeaways.map(k => `- ${k}`).join('\n')}`
-      : `### Uploaded Resource: ${derivedTitle}\n\nThis ${type} resource has been indexed in your workspace. Open it with the AI Tutor to explore or ask questions about "${derivedTitle}".`,
+      ? `### Conceptual Overview & Study Notes\n\n${snippet}\n\n### Key Takeaways\n${keyTakeaways.map(k => `- ${k}`).join('\n')}`
+      : `### Study Overview\n\nThis material is ready for interactive Q&A, summary exploration, flashcards, and quizzes.`,
     tags,
     mainTopics: [
-      { topic: derivedTitle, subtopics: ['Core Content', 'Key Takeaways', 'Review Questions'] }
+      { topic: 'Core Concepts', subtopics: ['Definitions', 'Key Takeaways', 'Review Questions'] }
     ],
     conceptsAndDefinitions,
     keyTakeaways,
     practiceQuestions,
     flashcards,
     revisionOutline: [
-      `1. Review the extracted notes and summary for "${derivedTitle}"`,
-      `2. Study the key takeaways and flashcard definitions`,
-      `3. Test your understanding with the practice questions or ask the AI Tutor`
+      '1. Review the summarized concepts and core definitions',
+      '2. Practice active recall with key takeaways and flashcards',
+      '3. Test mastery with targeted practice questions'
     ],
     formulas: [],
-    transcription: snippet || `Uploaded ${type} study material: ${derivedTitle}`
+    transcription: rawSnippet || snippet || ''
   };
 
   const baseDoc = buildComprehensiveStudyDocument(fallbackObj);
-  fallbackObj.transcription = snippet ? `${baseDoc}\n\n## Verbatim Extracted Content\n${snippet}` : baseDoc;
+  fallbackObj.transcription = rawSnippet ? rawSnippet : baseDoc;
   return fallbackObj;
 }
 
@@ -1180,27 +1208,20 @@ studyMaterialRouter.post('/process', async (req: Request, res: Response) => {
         materialName = yt.title;
       }
 
-      if (yt.isValidWordCount) {
+      const spokenTranscript = TranscriptProcessor.extractCleanSpokenTranscript(yt.transcriptResult);
+      if (yt.isValidWordCount && spokenTranscript) {
         console.log(`[Pipeline] Video transcript validated: ${yt.wordCount} words (status: ${yt.validationStatus}) for "${yt.title}"`);
-        if (!sourceText) {
-          sourceText = yt.richContext;
-        } else {
-          sourceText = `${sourceText}\n\n${yt.richContext}`;
-        }
+        sourceText = sourceText ? `${sourceText}\n\n${spokenTranscript}` : spokenTranscript;
       } else {
-        console.warn(`[Pipeline] Video transcript rejected prior to AI summary (${yt.validationStatus}): ${yt.validationMessage}. Word count: ${yt.wordCount}. Supplying verified metadata without placeholder captions.`);
-        const cleanMetadataContext = [
-          `Video Title: ${yt.title}`,
-          `Educator / Creator: ${yt.author}`,
-          `Video URL: ${yt.normalizedUrl}`,
-          yt.description ? `Video Description:\n${yt.description.slice(0, 3500)}` : '',
-          yt.chapters.length > 0 ? `Video Chapters & Timeline:\n${yt.chapters.join('\n')}` : ''
+        console.warn(`[Pipeline] Video transcript limited (${yt.validationStatus}): ${yt.validationMessage}. Word count: ${yt.wordCount}. Using available spoken/caption/description text without title/channel headers.`);
+        const cleanFallbackContext = [
+          spokenTranscript,
+          yt.chapters.length > 0 ? yt.chapters.join('\n') : '',
+          yt.description ? stripVideoAndScraperJunk(yt.description.slice(0, 3500)) : ''
         ].filter(Boolean).join('\n\n');
 
-        if (!sourceText) {
-          sourceText = cleanMetadataContext;
-        } else {
-          sourceText = `${sourceText}\n\n${cleanMetadataContext}`;
+        if (cleanFallbackContext) {
+          sourceText = sourceText ? `${sourceText}\n\n${cleanFallbackContext}` : cleanFallbackContext;
         }
       }
     } else if (sourceUrl && sourceUrl.startsWith('http')) {

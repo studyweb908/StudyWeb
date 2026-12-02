@@ -32,6 +32,12 @@ import { recordUserActivity } from '../../utils/userActivity';
 import { supabase } from '../../lib/supabase';
 import { AITutorBackgroundService, getChatHistoryKey } from '../../services/AITutorBackgroundService';
 import { WorkspaceChatCache } from '../../services/WorkspaceChatCache';
+import { TranscriptProcessor } from '../../services/TranscriptProcessor';
+import {
+  cleanMarkdownPreservingStructure,
+  cleanSourceAnnouncements,
+  stripVideoAndScraperJunk
+} from '../../services/studyGenerationEngine';
 import { FullScreenUploadOverlay } from './FullScreenUploadOverlay';
 import { loadStoredWorkspaces } from '../../utils/workspaceStorage';
 import { WorkspaceSyncService } from '../../services/WorkspaceSyncService';
@@ -1470,9 +1476,46 @@ export default function WorkspaceChat({
       summaryText = (mat.summary || '').trim();
       if (Array.isArray(mat.highlights)) highlightsList = mat.highlights;
 
+      const extraBlocked: string[] = [analyzedTitle, mat.author].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      );
+
+      if (
+        isYt &&
+        (!fullText ||
+          fullText.length < 80 ||
+          /^(?:video title|educator\s*\/\s*creator|video url)\s*:/im.test(fullText))
+      ) {
+        try {
+          const tr = await TranscriptProcessor.fetchTranscriptViaApi(normalizedUrl);
+          if (tr) {
+            if (!analyzedTitle || analyzedTitle.startsWith('http')) analyzedTitle = tr.title || analyzedTitle;
+            if (tr.title) extraBlocked.push(tr.title);
+            if (tr.author) extraBlocked.push(tr.author);
+            const cleanSpoken = TranscriptProcessor.extractCleanSpokenTranscript(tr);
+            if (cleanSpoken) {
+              fullText = cleanSpoken;
+            }
+          }
+        } catch {}
+      }
+
       if (!analyzedTitle || analyzedTitle.startsWith('http')) {
         analyzedTitle = isYt ? 'YouTube Video Study Guide' : 'Web Study Resource';
       }
+
+      const cleanContentText = cleanMarkdownPreservingStructure(
+        cleanSourceAnnouncements(stripVideoAndScraperJunk(fullText), extraBlocked)
+      ).trim();
+      const cleanSummaryText = cleanMarkdownPreservingStructure(
+        cleanSourceAnnouncements(
+          stripVideoAndScraperJunk(summaryText || cleanContentText.slice(0, 1200)),
+          extraBlocked
+        )
+      ).trim();
+      highlightsList = highlightsList
+        .map(h => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(h || '')), extraBlocked).trim())
+        .filter(Boolean);
 
       const newDraft: AttachedDraftFile = {
         id: `draft-link-${Date.now()}`,
@@ -1480,8 +1523,8 @@ export default function WorkspaceChat({
         size: isYt ? 'Full Video' : 'Web Article',
         type: isYt ? 'video' : 'doc',
         url: normalizedUrl,
-        content: fullText || summaryText || `Analyzed Source: ${analyzedTitle} (${normalizedUrl})`,
-        summary: summaryText || fullText.slice(0, 1200),
+        content: cleanContentText || cleanSummaryText || 'Attached study content analyzed and ready for questions.',
+        summary: cleanSummaryText || cleanContentText.slice(0, 1200) || 'Analyzed content ready for study Q&A.',
         highlights: highlightsList
       };
 

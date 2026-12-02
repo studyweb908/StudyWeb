@@ -67,6 +67,7 @@ import {
   buildComprehensiveTopicMarkdownAnalysis,
   cleanEducationalTopicOrTitle,
   cleanSourceAnnouncements,
+  cleanMarkdownPreservingStructure,
   stripVideoAndScraperJunk
 } from '../../services/studyGenerationEngine';
 
@@ -90,6 +91,7 @@ interface MaterialAnalysisResult {
   summary: string;
   detectedTopics: string[];
   keyConcepts: string[];
+  extractedTranscript?: string;
   sourceLinks?: SourceLinkRef[];
   recommendedQuestionCount?: number;
 }
@@ -97,6 +99,7 @@ interface MaterialAnalysisResult {
 interface InternetSourceItem {
   id: string;
   name: string;
+  rawSourceTitle?: string;
   type?: string;
   resourceCategory?: string;
   sourcePlatform?: string;
@@ -106,6 +109,9 @@ interface InternetSourceItem {
   pdfUrl?: string;
   summary?: string;
   transcription?: string;
+  transcriptText?: string;
+  hasRealTranscript?: boolean;
+  transcriptPending?: boolean;
   highlights?: string[];
   tags?: string[];
 }
@@ -727,30 +733,54 @@ export default function QuizCenterView({
         })
       });
 
+      const rawBanNames = [
+        ...filesToAnalyze.map((f) => f.name || ''),
+        ...notesToAnalyze.map((n) => n.title || ''),
+        ...internetList.flatMap((s) => [s.rawSourceTitle || '', s.name || ''])
+      ].filter(Boolean);
+
+      const extractedTranscripts = (mode === 'internet' ? internetList : filesToAnalyze)
+        .map((item: any) => String(item?.transcriptText || (item?.hasRealTranscript ? item?.transcription : '') || '').trim())
+        .filter((t) => t.length >= 40);
+
       const data = await res.json().catch(() => null);
+      const rawSummary = String((res.ok && data?.summary) ? data.summary : fallback.summary);
+      const cleanSummary = cleanMarkdownPreservingStructure(rawSummary, rawBanNames) || rawSummary;
+      const resolvedTranscript =
+        typeof data?.extractedTranscript === 'string' && data.extractedTranscript.trim().length >= 40
+          ? data.extractedTranscript.trim()
+          : extractedTranscripts.length > 0
+          ? extractedTranscripts.join('\n\n')
+          : undefined;
+
       const result: MaterialAnalysisResult =
         res.ok && data && (data.summary || Array.isArray(data.detectedTopics))
           ? {
-              summary: String(data.summary || fallback.summary),
+              summary: cleanSummary,
               detectedTopics:
                 Array.isArray(data.detectedTopics) && data.detectedTopics.length > 0
                   ? data.detectedTopics
-                      .map((t: any) => cleanEducationalTopicOrTitle(String(t || '')))
+                      .map((t: any) => cleanEducationalTopicOrTitle(cleanSourceAnnouncements(String(t || ''), rawBanNames)))
                       .filter(Boolean)
                   : fallback.detectedTopics,
               keyConcepts:
                 Array.isArray(data.keyConcepts) && data.keyConcepts.length > 0
                   ? data.keyConcepts
-                      .map((c: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(c || ''))))
+                      .map((c: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(c || '')), rawBanNames))
                       .filter(Boolean)
                   : fallback.keyConcepts,
+              ...(resolvedTranscript ? { extractedTranscript: resolvedTranscript } : {}),
               sourceLinks:
                 Array.isArray(data.sourceLinks) && data.sourceLinks.length > 0
                   ? data.sourceLinks
                   : fallback.sourceLinks,
               recommendedQuestionCount: Number(data.recommendedQuestionCount) || fallback.recommendedQuestionCount
             }
-          : fallback;
+          : {
+              ...fallback,
+              summary: cleanSummary,
+              ...(resolvedTranscript ? { extractedTranscript: resolvedTranscript } : {})
+            };
 
       setAnalysisResult(result);
       setSelectedFocusTopics([]);
@@ -802,12 +832,21 @@ export default function QuizCenterView({
       });
       const data = await res.json().catch(() => null);
       const rawFound: InternetSourceItem[] = Array.isArray(data?.sources) ? data.sources : [];
-      const found: InternetSourceItem[] = rawFound.map((s) => ({
-        ...s,
-        name: cleanEducationalTopicOrTitle(s.name || q) || cleanEducationalTopicOrTitle(q) || 'Study Resource',
-        summary: s.summary ? cleanSourceAnnouncements(stripVideoAndScraperJunk(s.summary)) : s.summary
-      }));
-      const briefText: string = String(data?.researchBrief?.overview || '');
+      const found: InternetSourceItem[] = rawFound.map((s) => {
+        const cleanName = cleanEducationalTopicOrTitle(s.name || q) || cleanEducationalTopicOrTitle(q) || 'Study Resource';
+        const ban = [s.rawSourceTitle || '', s.name || '', cleanName].filter(Boolean);
+        return {
+          ...s,
+          rawSourceTitle: s.rawSourceTitle || s.name,
+          name: cleanName,
+          summary: s.summary ? cleanSourceAnnouncements(stripVideoAndScraperJunk(s.summary), ban) : s.summary
+        };
+      });
+      const rawWebBanNames = found.flatMap((s) => [s.rawSourceTitle || '', s.name || '']).filter(Boolean);
+      const briefText: string = cleanMarkdownPreservingStructure(
+        String(data?.researchBrief?.overview || ''),
+        rawWebBanNames
+      );
 
       const synthesizeFallbackConceptSources = (
         topicRaw: string,
@@ -901,12 +940,20 @@ export default function QuizCenterView({
               sourcePlatform: s.sourcePlatform
             }));
 
+      const videoTranscripts = effectiveSources
+        .map((s) => String(s.transcriptText || (s.hasRealTranscript ? s.transcription : '') || '').trim())
+        .filter((t) => t.length >= 40);
+
       const immediateAnalysis: MaterialAnalysisResult = {
-        summary: briefText && briefText.length > 120 ? briefText : fallbackAnalysis.summary,
+        summary: cleanMarkdownPreservingStructure(
+          briefText && briefText.length > 120 ? briefText : fallbackAnalysis.summary,
+          rawWebBanNames
+        ),
         detectedTopics:
           serverTopics.length > 0 ? serverTopics : fallbackAnalysis.detectedTopics,
         keyConcepts:
           serverTakeaways.length > 0 ? serverTakeaways : fallbackAnalysis.keyConcepts,
+        ...(videoTranscripts.length > 0 ? { extractedTranscript: videoTranscripts.join('\n\n') } : {}),
         sourceLinks: serverSourceLinks,
         recommendedQuestionCount: fallbackAnalysis.recommendedQuestionCount || 10
       };
@@ -1398,23 +1445,34 @@ export default function QuizCenterView({
         }
       }
 
+      const quizBanNames = Array.from(
+        new Set(
+          [
+            ...filesToUse.map((f) => f.name || ''),
+            ...notesToUse.map((n) => n.title || ''),
+            ...internetList.flatMap((s) => [s.rawSourceTitle || '', s.name || ''])
+          ].filter(Boolean)
+        )
+      );
+
       const normalizedQuestions: QuizQuestionItem[] = rawQuestions.map((q: any, idx: number) => ({
         id: q.id || `quiz-${Date.now()}-${idx}`,
-        question: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(q.question || `Question ${idx + 1}`))),
+        question: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(q.question || `Question ${idx + 1}`)), quizBanNames),
         options: Array.isArray(q.options)
-          ? q.options.map((opt: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(opt || ''))))
+          ? q.options.map((opt: any) => cleanSourceAnnouncements(stripVideoAndScraperJunk(String(opt || '')), quizBanNames))
           : [],
         correctIndex: typeof q.correctIndex === 'number' ? q.correctIndex : 0,
         acceptedAnswers: Array.isArray(q.acceptedAnswers) ? q.acceptedAnswers.map(String) : undefined,
         pairs: Array.isArray(q.pairs)
           ? q.pairs.map((p: any, pIdx: number) => ({
               id: String(p.id || `p${pIdx + 1}`),
-              left: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(p.left || ''))),
-              right: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(p.right || '')))
+              left: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(p.left || '')), quizBanNames),
+              right: cleanSourceAnnouncements(stripVideoAndScraperJunk(String(p.right || '')), quizBanNames)
             }))
           : undefined,
         explanation: cleanSourceAnnouncements(
-          stripVideoAndScraperJunk(String(q.explanation || 'Review the core concept carefully.'))
+          stripVideoAndScraperJunk(String(q.explanation || 'Review the core concept carefully.')),
+          quizBanNames
         ),
         difficulty: (q.difficulty === 'Easy' || q.difficulty === 'Hard' ? q.difficulty : chosenDifficulty) as
           | 'Easy'
@@ -2011,9 +2069,19 @@ export default function QuizCenterView({
                         cleanEducationalTopicOrTitle(src.name || webQuery) ||
                         cleanEducationalTopicOrTitle(webQuery) ||
                         'Concept Analysis';
+                      const blockedSourceTerms = [src.name, (src as any).author].filter(
+                        (v): v is string => typeof v === 'string' && v.trim().length > 0
+                      );
                       const cleanSummary = src.summary
-                        ? cleanSourceAnnouncements(stripVideoAndScraperJunk(src.summary))
+                        ? cleanSourceAnnouncements(stripVideoAndScraperJunk(src.summary), blockedSourceTerms)
                         : '';
+                      const cleanCardTranscript =
+                        src.transcription &&
+                        ((src as any).hasRealTranscript ||
+                          src.type === 'video' ||
+                          /youtube\.com|youtu\.be/i.test(String(src.url || '')))
+                          ? cleanSourceAnnouncements(stripVideoAndScraperJunk(src.transcription), blockedSourceTerms)
+                          : '';
                       const safeUrl =
                         typeof src.url === 'string' && /^https?:\/\//i.test(src.url) ? src.url : '';
                       let hostLabel = src.domain || '';
@@ -2061,6 +2129,19 @@ export default function QuizCenterView({
                               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 line-clamp-3">
                                 {cleanSummary}
                               </p>
+                            )}
+                            {cleanCardTranscript && cleanCardTranscript.length >= 60 && (
+                              <details
+                                onClick={(e) => e.stopPropagation()}
+                                className="mt-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-2.5 py-1.5"
+                              >
+                                <summary className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                                  View Extracted Video Transcript ({cleanCardTranscript.split(/\s+/).length} words)
+                                </summary>
+                                <p className="mt-1.5 max-h-40 overflow-y-auto text-[11px] text-slate-600 dark:text-slate-300 whitespace-pre-wrap font-mono leading-relaxed">
+                                  {cleanCardTranscript}
+                                </p>
+                              </details>
                             )}
                             {safeUrl && (
                               <a
@@ -2151,42 +2232,16 @@ export default function QuizCenterView({
                 </div>
               )}
 
-              {((analysisResult.sourceLinks && analysisResult.sourceLinks.length > 0) ||
-                (sourceMode === 'internet' && webSources.some((s) => /^https?:\/\//i.test(String(s.url || ''))))) && (
-                <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                    Research Topic Sources
+              {analysisResult.extractedTranscript && analysisResult.extractedTranscript.trim().length > 0 && (
+                <details className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 text-xs">
+                  <summary className="font-bold text-slate-700 dark:text-slate-200 cursor-pointer select-none flex items-center gap-2">
+                    <FileText className="w-3.5 h-3.5 text-[#5145F5] dark:text-indigo-400 shrink-0" />
+                    <span>Extracted Video Transcript</span>
+                  </summary>
+                  <div className="mt-2.5 max-h-56 overflow-y-auto whitespace-pre-wrap text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 leading-relaxed pr-1">
+                    {analysisResult.extractedTranscript}
                   </div>
-                  <div className="flex flex-col gap-1.5">
-                    {(analysisResult.sourceLinks && analysisResult.sourceLinks.length > 0
-                      ? analysisResult.sourceLinks
-                      : webSources
-                          .filter((s) => typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
-                          .map((s) => ({
-                            title: cleanEducationalTopicOrTitle(s.name || s.domain || 'Research Source') || 'Research Source',
-                            url: String(s.url),
-                            domain: s.domain
-                          }))
-                    ).map((link, idx) => (
-                      <a
-                        key={`${link.url}-${idx}`}
-                        href={link.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 hover:border-[#5145F5] hover:text-[#5145F5] dark:hover:text-indigo-300 transition-colors"
-                      >
-                        <span className="inline-flex items-center gap-2 min-w-0">
-                          <Globe className="w-3.5 h-3.5 text-[#5145F5] dark:text-indigo-400 shrink-0" />
-                          <span className="font-semibold truncate">{link.title}</span>
-                          {link.domain && (
-                            <span className="text-[11px] text-slate-400 shrink-0">({link.domain})</span>
-                          )}
-                        </span>
-                        <ExternalLink className="w-3.5 h-3.5 shrink-0 text-[#5145F5] dark:text-indigo-400" />
-                      </a>
-                    ))}
-                  </div>
-                </div>
+                </details>
               )}
             </div>
           )}

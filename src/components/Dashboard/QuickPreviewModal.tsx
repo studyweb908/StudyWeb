@@ -16,6 +16,12 @@ import {
 } from 'lucide-react';
 import { WorkspaceFile } from './WorkspaceTypes';
 import { getNotebookLMDisplayTitle } from '../../utils/notebookTitle';
+import { TranscriptProcessor } from '../../services/TranscriptProcessor';
+import {
+  cleanMarkdownPreservingStructure,
+  cleanSourceAnnouncements,
+  stripVideoAndScraperJunk
+} from '../../services/studyGenerationEngine';
 import {
   OCRService,
   getCachedShortSummary,
@@ -75,47 +81,74 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
     (file.tags || []).some((t) => /scan|ocr|lens/i.test(t)) ||
     /scan/i.test(file.name || '');
 
+  const isVideo = file.type === 'video' || Boolean(file.url && (file.url.includes('youtube.com') || file.url.includes('youtu.be') || file.url.includes('vimeo.com') || file.url.endsWith('.mp4')));
+
+  const cleanPreviewText = (raw?: string, extraBlocked: string[] = []): string => {
+    if (!raw) return '';
+    const blocked = [file.name, getNotebookLMDisplayTitle(file), ...extraBlocked].filter(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0
+    );
+    return cleanMarkdownPreservingStructure(
+      cleanSourceAnnouncements(stripVideoAndScraperJunk(raw), blocked)
+    ).trim();
+  };
+
+  const getInitialVideoTranscript = (): string => {
+    if (!isVideo) return '';
+    const raw = file.transcription || file.contentText || '';
+    const cleaned = cleanPreviewText(raw);
+    if (cleaned.length < 60 || isPlaceholderScanSummary(cleaned)) return '';
+    return cleaned;
+  };
+
   const getInitialSummary = (): string => {
-    if (file.summary && !isPlaceholderScanSummary(file.summary)) {
-      const clean = file.summary.trim();
-      if (!clean.endsWith('...') && !clean.endsWith('…')) {
-        return file.summary;
+    const cleanedFileSummary = cleanPreviewText(file.summary);
+    if (cleanedFileSummary && !isPlaceholderScanSummary(cleanedFileSummary)) {
+      if (!cleanedFileSummary.endsWith('...') && !cleanedFileSummary.endsWith('…')) {
+        return cleanedFileSummary;
       }
     }
-    const cached = getCachedShortSummary(file.id);
-    if (cached && !cached.trim().endsWith('...') && !cached.trim().endsWith('…')) return cached;
-    return file.summary || '';
+    const cached = cleanPreviewText(getCachedShortSummary(file.id) || '');
+    if (cached && !isPlaceholderScanSummary(cached) && !cached.endsWith('...') && !cached.endsWith('…')) {
+      return cached;
+    }
+    return cleanedFileSummary || '';
   };
 
   const [autoSummary, setAutoSummary] = useState<string>(getInitialSummary);
   const [isSummarizing, setIsSummarizing] = useState<boolean>(false);
+  const [videoTranscript, setVideoTranscript] = useState<string>(getInitialVideoTranscript);
+  const [isFetchingTranscript, setIsFetchingTranscript] = useState<boolean>(false);
 
-  const runAutoSummary = async (forceRefresh = false) => {
-    const cached = !forceRefresh ? getCachedShortSummary(file.id) : null;
-    if (cached && !cached.trim().endsWith('...') && !cached.trim().endsWith('…')) {
+  const runAutoSummary = async (forceRefresh = false, overrideBodyText?: string) => {
+    const rawCached = !forceRefresh ? getCachedShortSummary(file.id) : null;
+    const cached = cleanPreviewText(rawCached || '');
+    if (cached && !isPlaceholderScanSummary(cached) && !cached.endsWith('...') && !cached.endsWith('…')) {
       setAutoSummary(cached);
       return;
     }
 
     setIsSummarizing(true);
     try {
-      let bodyText = file.transcription || file.contentText || '';
+      let bodyText = overrideBodyText || videoTranscript || cleanPreviewText(file.transcription || file.contentText || '');
       if (!bodyText && file.summary && !isPlaceholderScanSummary(file.summary)) {
-        bodyText = file.summary;
+        bodyText = cleanPreviewText(file.summary);
       }
       const generated = await OCRService.generateShortSummaryForScannedNote({
         id: forceRefresh ? undefined : file.id,
-        name: getNotebookLMDisplayTitle(file),
+        name: isVideo ? 'Video Topic' : getNotebookLMDisplayTitle(file),
         fileBase64: file.fileBase64,
         fileMimeType: file.fileMimeType,
-        imageUrl: file.url,
+        imageUrl: isVideo ? undefined : file.url,
         extractedText: bodyText
       });
       if (generated) {
-        const cleanGen = generated.replace(/\s*\.{3,}$/, '').trim();
-        setCachedShortSummary(file.id, cleanGen);
-        setAutoSummary(cleanGen);
-        onUpdateSummary?.(file.id, cleanGen);
+        const cleanGen = cleanPreviewText(generated.replace(/\s*\.{3,}$/, ''));
+        if (cleanGen) {
+          setCachedShortSummary(file.id, cleanGen);
+          setAutoSummary(cleanGen);
+          onUpdateSummary?.(file.id, cleanGen);
+        }
       }
     } finally {
       setIsSummarizing(false);
@@ -123,24 +156,52 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
   };
 
   useEffect(() => {
-    if (file.summary && !isPlaceholderScanSummary(file.summary)) {
-      const clean = file.summary.trim();
-      if (!clean.endsWith('...') && !clean.endsWith('…')) {
-        setAutoSummary(file.summary);
-        return;
+    let cancelled = false;
+    const initialTr = getInitialVideoTranscript();
+    setVideoTranscript(initialTr);
+
+    const cleanedSummary = cleanPreviewText(file.summary);
+    const hasUsableSummary =
+      Boolean(cleanedSummary && !isPlaceholderScanSummary(cleanedSummary) && !cleanedSummary.endsWith('...') && !cleanedSummary.endsWith('…'));
+
+    if (hasUsableSummary) {
+      setAutoSummary(cleanedSummary);
+    } else {
+      const cached = cleanPreviewText(getCachedShortSummary(file.id) || '');
+      if (cached && !isPlaceholderScanSummary(cached) && !cached.endsWith('...') && !cached.endsWith('…')) {
+        setAutoSummary(cached);
       }
     }
 
-    const cached = getCachedShortSummary(file.id);
-    if (cached && !cached.trim().endsWith('...') && !cached.trim().endsWith('…')) {
-      setAutoSummary(cached);
-      return;
+    if (isVideo && file.url && !initialTr && TranscriptProcessor.isVideoUrl(file.url)) {
+      setIsFetchingTranscript(true);
+      TranscriptProcessor.fetchTranscriptViaApi(file.url)
+        .then((tr) => {
+          if (cancelled || !tr) return;
+          const rawSpoken = TranscriptProcessor.extractCleanSpokenTranscript(tr) || tr.plainText || tr.description || '';
+          const cleanedTr = cleanPreviewText(rawSpoken, [tr.title, tr.author].filter(Boolean));
+          if (cleanedTr) {
+            setVideoTranscript(cleanedTr);
+            if (!hasUsableSummary) {
+              runAutoSummary(true, cleanedTr);
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setIsFetchingTranscript(false);
+        });
+    } else if (!hasUsableSummary) {
+      const cached = cleanPreviewText(getCachedShortSummary(file.id) || '');
+      if (!cached || isPlaceholderScanSummary(cached) || cached.endsWith('...') || cached.endsWith('…')) {
+        runAutoSummary(false);
+      }
     }
 
-    runAutoSummary(false);
-  }, [file.id, file.summary]);
-
-  const isVideo = file.type === 'video' || Boolean(file.url && (file.url.includes('youtube.com') || file.url.includes('youtu.be') || file.url.includes('vimeo.com') || file.url.endsWith('.mp4')));
+    return () => {
+      cancelled = true;
+    };
+  }, [file.id, file.summary, file.url]);
 
   const getYouTubeEmbedUrl = (url: string) => {
     try {
@@ -303,7 +364,7 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
               </div>
             ) : (
               <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed font-medium break-words whitespace-pre-line">
-                {autoSummary || file.summary || 'Summary ready for review in workspace.'}
+                {autoSummary || cleanPreviewText(file.summary) || 'Summary ready for review in workspace.'}
               </p>
             )}
           </div>
@@ -322,6 +383,33 @@ export default function QuickPreviewModal({ file, onClose, onExplore, onUpdateSu
               ) : (
                 <video src={file.url} controls className="w-full max-h-[360px] object-contain" />
               )}
+            </div>
+          )}
+
+          {/* Extracted Video Transcript Panel */}
+          {isVideo && (
+            <div className="bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                  <FileText className="w-3.5 h-3.5 text-indigo-500" />
+                  <span>Extracted Video Transcript</span>
+                </div>
+                {isFetchingTranscript && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-indigo-500">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    Extracting captions...
+                  </span>
+                )}
+              </div>
+              {videoTranscript ? (
+                <div className="max-h-56 overflow-y-auto text-xs text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-wrap font-mono bg-white/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800/80 rounded-xl p-3">
+                  {videoTranscript}
+                </div>
+              ) : !isFetchingTranscript ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400 italic">
+                  Spoken captions were not provided for this video link.
+                </p>
+              ) : null}
             </div>
           )}
 

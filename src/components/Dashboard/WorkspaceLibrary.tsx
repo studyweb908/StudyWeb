@@ -8,6 +8,11 @@ import { toValidUuid } from '../../utils/uuid';
 import { WorkspaceSyncService } from '../../services/WorkspaceSyncService';
 import { TranscriptProcessor } from '../../services/TranscriptProcessor';
 import {
+  cleanMarkdownPreservingStructure,
+  cleanSourceAnnouncements,
+  stripVideoAndScraperJunk
+} from '../../services/studyGenerationEngine';
+import {
   cleanNotebookLMTitle,
   getNotebookLMDisplayTitle,
   isRawUrlOrPlaceholderTitle,
@@ -1134,21 +1139,37 @@ export default function WorkspaceLibrary({
         console.warn(`[Study Material Pipeline] [${errCode}] ${errMsg}`);
       }
 
-      // If uploading a video URL and materialResult did not return a full transcript, fetch captions via TranscriptProcessor
-      if (url && TranscriptProcessor.isVideoUrl(url) && (!materialResult || !materialResult.transcription)) {
+      // If uploading a video URL and materialResult did not return a clean transcript, fetch captions via TranscriptProcessor
+      if (
+        url &&
+        TranscriptProcessor.isVideoUrl(url) &&
+        (
+          !materialResult ||
+          !materialResult.transcription ||
+          materialResult.transcription.trim().length < 80 ||
+          /^(?:video title|educator\s*\/\s*creator|video url)\s*:/im.test(materialResult.transcription)
+        )
+      ) {
         try {
           const tr = await TranscriptProcessor.fetchTranscriptViaApi(url);
           if (tr) {
-            const hasValidCaptions = Boolean(tr.isValidWordCount && tr.richContext);
+            const cleanSpoken = TranscriptProcessor.extractCleanSpokenTranscript(tr);
+            const hasValidCaptions = Boolean(tr.isValidWordCount && (cleanSpoken || tr.richContext));
+            const blockedNames = [tr.title, tr.author].filter(Boolean) as string[];
+            const transcriptBody = hasValidCaptions
+              ? (cleanSpoken || cleanSourceAnnouncements(stripVideoAndScraperJunk(tr.richContext), blockedNames))
+              : cleanSourceAnnouncements(stripVideoAndScraperJunk(tr.description || ''), blockedNames);
+            const rawSummaryBase =
+              materialResult?.summary ||
+              (hasValidCaptions ? transcriptBody.slice(0, 1200) : (tr.description || '').slice(0, 600));
+            const cleanVideoSummary = cleanMarkdownPreservingStructure(
+              cleanSourceAnnouncements(stripVideoAndScraperJunk(rawSummaryBase), blockedNames)
+            );
             materialResult = {
               ...materialResult,
               name: materialResult?.name || tr.title,
               url: tr.normalizedUrl,
-              summary:
-                materialResult?.summary ||
-                (tr.description
-                  ? `${tr.title} by ${tr.author}: ${tr.description.slice(0, 500)}`
-                  : `Video lecture "${tr.title}" by ${tr.author}.`),
+              summary: cleanVideoSummary,
               highlights:
                 materialResult?.highlights && materialResult.highlights.length > 0
                   ? materialResult.highlights
@@ -1157,8 +1178,8 @@ export default function WorkspaceLibrary({
                   : hasValidCaptions && tr.groupedSegments && tr.groupedSegments.length > 0
                   ? tr.groupedSegments.slice(0, 5).map(s => `[${s.timestamp}] ${s.text.slice(0, 140)}`)
                   : [],
-              transcription: hasValidCaptions ? tr.richContext : (tr.description || ''),
-              contentText: hasValidCaptions ? tr.richContext : (tr.description || '')
+              transcription: transcriptBody,
+              contentText: transcriptBody
             };
           }
         } catch (trErr) {
@@ -1183,17 +1204,44 @@ export default function WorkspaceLibrary({
       if (type === 'audio') generatedTags2.push('Audio', 'Transcript');
       if ((finalNotebookName || name || url || '').toLowerCase().includes('math')) generatedTags2.push('Mathematics');
 
-      const fallbackSummary =
+      const blockedNamesForFile = [finalNotebookName, rawBestTitle, name, materialResult?.name].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      );
+      const rawContentCandidate = materialResult?.transcription || materialResult?.contentText || rawTextContent || '';
+      const cleanTranscriptText = rawContentCandidate
+        ? cleanMarkdownPreservingStructure(
+            cleanSourceAnnouncements(stripVideoAndScraperJunk(rawContentCandidate), blockedNamesForFile)
+          )
+        : '';
+      const rawSummaryCandidate =
         materialResult?.summary ||
-        (rawTextContent
-          ? rawTextContent.slice(0, 450)
-          : `Uploaded ${type} resource "${finalNotebookName}" indexed in your study workspace.`);
-      const fallbackHighlights =
+        (cleanTranscriptText ? cleanTranscriptText.slice(0, 900) : '');
+      const cleanSummaryText = rawSummaryCandidate
+        ? cleanMarkdownPreservingStructure(
+            cleanSourceAnnouncements(stripVideoAndScraperJunk(rawSummaryCandidate), blockedNamesForFile)
+          )
+        : '';
+      const fallbackSummary =
+        cleanSummaryText ||
+        (cleanTranscriptText
+          ? cleanTranscriptText.slice(0, 600)
+          : type === 'video'
+          ? 'Video content indexed and ready for transcript review and study generation.'
+          : 'Study content indexed and ready for analysis, quizzes, and flashcards.');
+      const cleanedHighlights =
         materialResult?.highlights && materialResult.highlights.length > 0
           ? materialResult.highlights
-          : rawTextContent
-          ? [rawTextContent.slice(0, 220)]
-          : [`Uploaded ${type} resource "${finalNotebookName}" is ready for AI Tutor study and review.`];
+              .map((h: string) =>
+                cleanSourceAnnouncements(stripVideoAndScraperJunk(String(h || '')), blockedNamesForFile).trim()
+              )
+              .filter(Boolean)
+          : cleanTranscriptText
+          ? [cleanTranscriptText.slice(0, 220)]
+          : ['Indexed for AI Tutor Q&A, summary review, quizzes, and flashcards.'];
+      const fallbackHighlights =
+        cleanedHighlights.length > 0
+          ? cleanedHighlights
+          : ['Indexed for AI Tutor Q&A, summary review, quizzes, and flashcards.'];
 
       const fileData: WorkspaceFile = {
         id: materialResult?.id || `file-${Date.now()}`,
@@ -1208,8 +1256,8 @@ export default function WorkspaceLibrary({
         summary: fallbackSummary,
         highlights: fallbackHighlights,
         tags: (materialResult?.tags && materialResult.tags.length > 0) ? materialResult.tags : generatedTags2,
-        transcription: materialResult?.transcription || rawTextContent || fallbackSummary,
-        contentText: materialResult?.contentText || materialResult?.transcription || rawTextContent || fallbackSummary,
+        transcription: cleanTranscriptText || rawTextContent || (type === 'video' ? '' : fallbackSummary),
+        contentText: cleanTranscriptText || rawTextContent || (type === 'video' ? '' : fallbackSummary),
         formulas: materialResult?.formulas,
         extractedDiagrams: materialResult?.extractedDiagrams
       };
@@ -1765,7 +1813,10 @@ export default function WorkspaceLibrary({
                       </div>
                       {file.summary && (
                         <p className="text-xs text-slate-500 line-clamp-2 mt-1.5 leading-relaxed">
-                          {file.summary}
+                          {cleanSourceAnnouncements(
+                            stripVideoAndScraperJunk(file.summary),
+                            [file.name, cleanNotebookLMTitle(file.name, file.url, file.type)].filter(Boolean)
+                          ) || 'Indexed for study review.'}
                         </p>
                       )}
                     </div>

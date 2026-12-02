@@ -701,24 +701,34 @@ export class TranscriptProcessor {
   } | null> {
     const clients = [
       {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        userAgent: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'
+      },
+      {
         clientName: 'ANDROID',
-        clientVersion: '19.09.37',
-        androidSdkVersion: 30,
-        userAgent: 'com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip'
+        clientVersion: '19.29.37',
+        androidSdkVersion: 31,
+        userAgent: 'com.google.android.youtube/19.29.37 (Linux; U; Android 12) gzip'
       },
       {
         clientName: 'IOS',
-        clientVersion: '19.09.3',
-        userAgent: 'com.google.ios.youtube/19.09.3 (iPhone14,3; U; CPU iOS 15_6 like Mac OS X)'
+        clientVersion: '19.29.1',
+        userAgent: 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5 like Mac OS X)'
+      },
+      {
+        clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+        clientVersion: '2.0',
+        userAgent: DEFAULT_USER_AGENT
       },
       {
         clientName: 'WEB',
-        clientVersion: '2.20240726.00.00',
+        clientVersion: '2.20250101.00.00',
         userAgent: DEFAULT_USER_AGENT
       }
     ];
 
-    let bestMeta = {
+    const bestMeta = {
       title: '',
       author: '',
       description: '',
@@ -726,71 +736,105 @@ export class TranscriptProcessor {
       keywords: [] as string[]
     };
 
-    for (const clientCfg of clients) {
-      try {
+    const clientResults = await Promise.allSettled(
+      clients.map(async (clientCfg) => {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 6500);
-        const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST',
-          signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': clientCfg.userAgent,
-            'Accept-Language': 'en-US,en;q=0.9'
-          },
-          body: JSON.stringify({
-            videoId,
-            context: {
-              client: {
-                hl: preferredLang,
-                gl: 'US',
-                clientName: clientCfg.clientName,
-                clientVersion: clientCfg.clientVersion,
-                ...(clientCfg.androidSdkVersion
-                  ? { androidSdkVersion: clientCfg.androidSdkVersion }
+        const timer = setTimeout(() => controller.abort(), 4500);
+        try {
+          const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': clientCfg.userAgent,
+              'Accept-Language': 'en-US,en;q=0.9'
+            },
+            body: JSON.stringify({
+              videoId,
+              context: {
+                client: {
+                  hl: preferredLang,
+                  gl: 'US',
+                  clientName: clientCfg.clientName,
+                  clientVersion: clientCfg.clientVersion,
+                  ...(clientCfg.androidSdkVersion
+                    ? { androidSdkVersion: clientCfg.androidSdkVersion }
+                    : {})
+                },
+                ...(clientCfg.clientName === 'TVHTML5_SIMPLY_EMBEDDED_PLAYER'
+                  ? { thirdParty: { embedUrl: `https://www.youtube.com/embed/${videoId}` } }
                   : {})
               }
+            })
+          });
+          clearTimeout(timer);
+
+          if (!res.ok) return null;
+          const data = (await res.json()) as any;
+
+          const vd = data?.videoDetails;
+          const meta = {
+            title: vd?.title ? String(vd.title).trim() : '',
+            author: vd?.author ? String(vd.author).trim() : '',
+            description: vd?.shortDescription ? String(vd.shortDescription).trim() : '',
+            durationSeconds: vd?.lengthSeconds ? parseInt(String(vd.lengthSeconds), 10) || 0 : 0,
+            keywords: Array.isArray(vd?.keywords)
+              ? vd.keywords.map((k: any) => String(k).trim()).filter(Boolean)
+              : []
+          };
+
+          const captionTracks: any[] =
+            data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+          if (Array.isArray(captionTracks) && captionTracks.length > 0) {
+            const preferred = this.selectBestCaptionTrack(captionTracks, preferredLang);
+            const orderedTracks = preferred
+              ? [preferred, ...captionTracks.filter((t) => t !== preferred)]
+              : captionTracks;
+
+            for (const track of orderedTracks.slice(0, 3)) {
+              const rawBaseUrl = String(track?.baseUrl || '').replace(/\\u0026/g, '&');
+              if (!rawBaseUrl) continue;
+              const candidateSegments = await this.downloadAndParseTrackUrl(rawBaseUrl);
+              const val = this.validateTranscript(candidateSegments, 15);
+              if (val.isValid && candidateSegments.length > 0) {
+                return {
+                  segments: candidateSegments,
+                  language: track.languageCode || preferredLang,
+                  ...meta
+                };
+              }
             }
-          })
-        });
-        clearTimeout(timer);
+          }
 
-        if (!res.ok) continue;
-        const data = (await res.json()) as any;
-
-        const vd = data?.videoDetails;
-        if (vd) {
-          if (vd.title && !bestMeta.title) bestMeta.title = String(vd.title).trim();
-          if (vd.author && !bestMeta.author) bestMeta.author = String(vd.author).trim();
-          if (vd.shortDescription && !bestMeta.description) {
-            bestMeta.description = String(vd.shortDescription).trim();
-          }
-          if (vd.lengthSeconds && !bestMeta.durationSeconds) {
-            bestMeta.durationSeconds = parseInt(String(vd.lengthSeconds), 10) || 0;
-          }
-          if (Array.isArray(vd.keywords) && bestMeta.keywords.length === 0) {
-            bestMeta.keywords = vd.keywords.map((k: any) => String(k).trim()).filter(Boolean);
-          }
+          return { segments: [] as TranscriptSegment[], language: preferredLang, ...meta };
+        } catch {
+          clearTimeout(timer);
+          return null;
         }
+      })
+    );
 
-        const captionTracks =
-          data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-        if (Array.isArray(captionTracks) && captionTracks.length > 0) {
-          const track = this.selectBestCaptionTrack(captionTracks, preferredLang);
-          if (track && track.baseUrl) {
-            const candidateSegments = await this.downloadAndParseTrackUrl(track.baseUrl);
-            const val = this.validateTranscript(candidateSegments, 15);
-            if (val.isValid && candidateSegments.length > 0) {
-              return {
-                segments: candidateSegments,
-                language: track.languageCode || preferredLang,
-                ...bestMeta
-              };
-            }
-          }
-        }
-      } catch {
-        // Try next client profile
+    for (const r of clientResults) {
+      if (r.status !== 'fulfilled' || !r.value) continue;
+      const item = r.value;
+      if (item.title && !bestMeta.title) bestMeta.title = item.title;
+      if (item.author && !bestMeta.author) bestMeta.author = item.author;
+      if (item.description && !bestMeta.description) bestMeta.description = item.description;
+      if (item.durationSeconds && !bestMeta.durationSeconds) bestMeta.durationSeconds = item.durationSeconds;
+      if (item.keywords.length > 0 && bestMeta.keywords.length === 0) bestMeta.keywords = item.keywords;
+    }
+
+    for (const r of clientResults) {
+      if (r.status === 'fulfilled' && r.value && r.value.segments.length > 0) {
+        return {
+          segments: r.value.segments,
+          language: r.value.language || preferredLang,
+          title: bestMeta.title || r.value.title,
+          author: bestMeta.author || r.value.author,
+          description: bestMeta.description || r.value.description,
+          durationSeconds: bestMeta.durationSeconds || r.value.durationSeconds,
+          keywords: bestMeta.keywords.length > 0 ? bestMeta.keywords : r.value.keywords
+        };
       }
     }
 
@@ -848,8 +892,11 @@ export class TranscriptProcessor {
       const chapters: VideoChapter[] = [];
 
       // Extract ytInitialPlayerResponse JSON object safely
-      const playerMarker = 'var ytInitialPlayerResponse = ';
-      const playerIdx = html.indexOf(playerMarker);
+      const playerMarkerIdx = html.indexOf('ytInitialPlayerResponse = ');
+      const playerIdx =
+        html.indexOf('var ytInitialPlayerResponse = ') !== -1
+          ? html.indexOf('var ytInitialPlayerResponse = ')
+          : playerMarkerIdx;
       if (playerIdx !== -1) {
         const jsonStart = html.indexOf('{', playerIdx);
         if (jsonStart !== -1) {
@@ -902,9 +949,16 @@ export class TranscriptProcessor {
                 playerData?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
               if (Array.isArray(tracks) && tracks.length > 0) {
                 const chosen = this.selectBestCaptionTrack(tracks, preferredLang);
-                if (chosen?.baseUrl) {
-                  language = chosen.languageCode || preferredLang;
-                  segments = await this.downloadAndParseTrackUrl(chosen.baseUrl);
+                const ordered = chosen ? [chosen, ...tracks.filter((t: any) => t !== chosen)] : tracks;
+                for (const track of ordered.slice(0, 3)) {
+                  const baseUrl = String(track?.baseUrl || '').replace(/\\u0026/g, '&');
+                  if (!baseUrl) continue;
+                  const parsed = await this.downloadAndParseTrackUrl(baseUrl);
+                  if (parsed.length > 0) {
+                    language = track.languageCode || preferredLang;
+                    segments = parsed;
+                    break;
+                  }
                 }
               }
             } catch {
@@ -921,9 +975,10 @@ export class TranscriptProcessor {
           if (ctMatch && ctMatch[1]) {
             const tracks = JSON.parse(ctMatch[1]);
             const chosen = this.selectBestCaptionTrack(tracks, preferredLang);
-            if (chosen?.baseUrl) {
+            const baseUrl = String(chosen?.baseUrl || '').replace(/\\u0026/g, '&');
+            if (baseUrl) {
               language = chosen.languageCode || preferredLang;
-              segments = await this.downloadAndParseTrackUrl(chosen.baseUrl);
+              segments = await this.downloadAndParseTrackUrl(baseUrl);
             }
           }
         } catch {
@@ -1217,7 +1272,7 @@ export class TranscriptProcessor {
       let chapters: VideoChapter[] = [];
       let sourceStrategy: TranscriptResult['sourceStrategy'] = 'metadata_and_chapters_synthesis';
 
-      // 1. Try Innertube Player API first (fastest & provides both captionTracks and full videoDetails)
+      // 1. Try Innertube Player API first (parallel across Android/iOS/VR/Embed/Web profiles)
       const innertubeRes = await this.fetchViaInnertubeApi(ytId, preferredLang);
       if (innertubeRes) {
         title = innertubeRes.title || title;
@@ -1232,9 +1287,14 @@ export class TranscriptProcessor {
         }
       }
 
-      // 2. If captions weren't obtained from Innertube, try Watch Page captionTracks
-      if (segments.length === 0 || !title || !description) {
-        const watchRes = await this.fetchViaWatchPage(ytId, preferredLang);
+      // 2 & 3. Run Watch Page captionTracks + External Transcript APIs concurrently when Innertube lacked segments
+      if (segments.length === 0) {
+        const [watchOutcome, extOutcome] = await Promise.allSettled([
+          this.fetchViaWatchPage(ytId, preferredLang),
+          this.fetchViaExternalTranscriptApis(ytId, preferredLang)
+        ]);
+
+        const watchRes = watchOutcome.status === 'fulfilled' ? watchOutcome.value : null;
         if (watchRes) {
           if (!title && watchRes.title) title = watchRes.title;
           if (!author && watchRes.author) author = watchRes.author;
@@ -1245,34 +1305,33 @@ export class TranscriptProcessor {
           if (keywords.length === 0 && watchRes.keywords.length > 0) {
             keywords = watchRes.keywords;
           }
-          if (segments.length === 0 && watchRes.segments.length > 0) {
+          if (watchRes.segments.length > 0) {
             segments = watchRes.segments;
             language = watchRes.language || preferredLang;
             sourceStrategy = 'watch_page_captions';
           }
         }
-      }
 
-      // 3. If still no caption segments, query External Transcript Downloader APIs
-      if (segments.length === 0) {
-        const extSegments = await this.fetchViaExternalTranscriptApis(ytId, preferredLang);
-        if (extSegments.length > 0) {
+        const extSegments = extOutcome.status === 'fulfilled' ? extOutcome.value : [];
+        if (segments.length === 0 && extSegments.length > 0) {
           segments = extSegments;
           sourceStrategy = 'external_transcript_api';
         }
       }
 
-      // 4. Enrich with oEmbed & Search Index chapters if needed
-      const supplemental = await this.fetchYouTubeSupplementalMetadata(ytId, title);
-      if (!title && supplemental.title) title = supplemental.title;
-      if (!author && supplemental.author) author = supplemental.author;
-      if (!description && supplemental.descriptionSnippet) {
-        description = supplemental.descriptionSnippet;
-      }
-      if (supplemental.chapters.length > 0) {
-        chapters = supplemental.chapters;
-      } else if (description) {
-        chapters = this.extractChaptersFromDescription(description);
+      // 4. Enrich with oEmbed & Search Index chapters only if metadata/chapters are still missing
+      if (!title || !description || chapters.length === 0) {
+        const supplemental = await this.fetchYouTubeSupplementalMetadata(ytId, title);
+        if (!title && supplemental.title) title = supplemental.title;
+        if (!author && supplemental.author) author = supplemental.author;
+        if (!description && supplemental.descriptionSnippet) {
+          description = supplemental.descriptionSnippet;
+        }
+        if (supplemental.chapters.length > 0) {
+          chapters = supplemental.chapters;
+        } else if (description) {
+          chapters = this.extractChaptersFromDescription(description);
+        }
       }
 
       // 5. If YouTube datacenter IP restrictions blocked raw timedtext XML, extract real timestamped captions via Gemini native YouTube stream understanding
@@ -1596,6 +1655,16 @@ Include all specific examples, names, numbers, stories, facts, definitions, form
 
     const joined = sections.join('\n\n');
     return joined.length > maxChars ? joined.slice(0, maxChars) : joined;
+  }
+
+  /**
+   * Returns ONLY the extracted spoken transcript content (timestamped or plain text)
+   * without video title, channel creator, or watch URL headers.
+   */
+  public static extractCleanSpokenTranscript(result: TranscriptResult, maxChars = 28000): string {
+    const raw = (result.timestampedText || result.plainText || '').trim();
+    if (!raw) return '';
+    return raw.length > maxChars ? raw.slice(0, maxChars) : raw;
   }
 
   /**
