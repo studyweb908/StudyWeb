@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   resolveAITutorContext,
+  classifyPedagogicalResponseScope,
   sanitizeUntrustedDocumentText,
   detectScanNotesOperationFromQuestion,
   buildScanNotesSystemPrompt
@@ -555,6 +556,131 @@ async function main() {
     assert.equal(data.tutorMode, 'MODE_B_WORKSPACE_STUDY');
     const answerText = String(data.reply || data.text || '');
     assert.ok(answerText.toLowerCase().includes('atp') || answerText.toLowerCase().includes('mitochondri'));
+  });
+
+  await runTest('19. Live API: /api/ai-tutor answers "separation of powers" genuinely with zero dummy placeholder text', async () => {
+    const res = await fetch('http://localhost:3000/api/ai-tutor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'test-student-1',
+        prompt: 'What is the principle of separation of powers?',
+        tutorMode: 'general',
+        workspaceId: 'general-study',
+        allWorkspaces: [],
+        attachedFiles: []
+      })
+    });
+    const data: any = await res.json();
+    if (res.status === 200) {
+      const reply = String(data.reply || data.text || '');
+      assert.ok(!/is a fundamental academic concept/i.test(reply), `Dummy boilerplate leaked: ${reply}`);
+      assert.ok(
+        /legislative|executive|judicial|branches|government/i.test(reply),
+        `Expected real separation of powers concepts, got: ${reply.slice(0, 200)}`
+      );
+    } else {
+      assert.equal(res.status, 503);
+      assert.equal(data.retryable, true);
+      assert.ok(String(data.error || '').length > 10);
+    }
+  });
+
+  await runTest('20. Live API: /api/ai-tutor answers "Explain Newton\'s second law of motion." & follow-up without dummy text', async () => {
+    const res = await fetch('http://localhost:3000/api/ai-tutor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'test-student-1',
+        prompt: "Explain Newton's second law of motion.",
+        tutorMode: 'general',
+        workspaceId: 'general-study',
+        allWorkspaces: [],
+        attachedFiles: []
+      })
+    });
+    assert.equal(res.status, 200);
+    const data: any = await res.json();
+    const reply = String(data.reply || '');
+    assert.ok(!/is a fundamental academic concept/i.test(reply), `Dummy boilerplate leaked: ${reply}`);
+    assert.ok(/force|mass|acceleration|F\s*=|momentum/i.test(reply), `Expected F=ma explanation, got: ${reply}`);
+
+    const followRes = await fetch('http://localhost:3000/api/ai-tutor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'test-student-1',
+        prompt: 'Can you explain the second point in more detail?',
+        history: [
+          { role: 'user', content: 'What is the principle of separation of powers?' },
+          { role: 'model', content: 'Separation of powers divides government authority among the legislative, executive, and judicial branches so that checks and balances prevent abuse of power.' }
+        ],
+        tutorMode: 'general',
+        workspaceId: 'general-study'
+      })
+    });
+    const followData: any = await followRes.json();
+    const followBody = String(followData.reply || followData.error || '');
+    assert.ok(!/is a fundamental academic concept/i.test(followBody), `Follow-up leaked dummy text: ${followBody}`);
+
+    const ordinalFollowScope = classifyPedagogicalResponseScope(
+      'Can you explain the second point in more detail?',
+      [
+        { role: 'user', content: 'What is the principle of separation of powers?' },
+        {
+          role: 'model',
+          content:
+            '1. Legislative branch makes laws. 2. Executive branch enforces laws. 3. Judicial branch interprets laws.'
+        }
+      ]
+    );
+    assert.equal(ordinalFollowScope.isFollowUp, true, 'Ordinal follow-up like "second point" must track prior turn');
+    assert.ok(
+      ordinalFollowScope.resolvedPromptWithHistory.toLowerCase().includes('separation of powers') &&
+        ordinalFollowScope.resolvedPromptWithHistory.toLowerCase().includes('executive'),
+      `Expected resolvedPromptWithHistory to keep topic and enumerated points: ${ordinalFollowScope.resolvedPromptWithHistory}`
+    );
+  });
+
+  await runTest('21. Live API: /api/ai-tutor NEVER returns dummy "is a fundamental academic concept" when AI service cannot answer', async () => {
+    const res = await fetch('http://localhost:3000/api/ai-tutor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'test-student-1',
+        prompt: 'What is the fundamental principle and mechanism explaining the horizontal distribution of power?',
+        tutorMode: 'general',
+        workspaceId: 'general-study'
+      })
+    });
+    const data: any = await res.json();
+    const combinedText = `${data.reply || ''} ${data.text || ''} ${data.error || ''}`;
+    assert.ok(!/is a fundamental academic concept/i.test(combinedText), `Dummy template MUST NOT appear: ${combinedText}`);
+    assert.ok(!/a power law is a functional relationship/i.test(combinedText), `Unrelated math article MUST NOT match civic query: ${combinedText}`);
+    if (res.status !== 200) {
+      assert.equal(res.status, 503);
+      assert.equal(data.errorCode, 'AI_SERVICE_UNAVAILABLE');
+      assert.equal(data.retryable, true);
+    }
+
+    // Explicitly unresolvable query when AI key is absent must return 503 honest error, NEVER dummy 200
+    const unavailableRes = await fetch('http://localhost:3000/api/ai-tutor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'test-student-1',
+        prompt: 'Explain Zqxwvutrponmlk Theorem 994812',
+        tutorMode: 'general',
+        workspaceId: 'general-study'
+      })
+    });
+    const unavailableData: any = await unavailableRes.json();
+    assert.ok(!/is a fundamental academic concept/i.test(`${unavailableData.reply || ''}`), 'Must never fabricate answer');
+    if (unavailableRes.status !== 200) {
+      assert.equal(unavailableRes.status, 503);
+      assert.equal(unavailableData.retryable, true);
+      assert.ok(String(unavailableData.error || '').length > 10);
+    }
   });
 
   const passedCount = results.filter((r) => r.passed).length;

@@ -7,7 +7,7 @@ import { knowledgeRouter } from "./src/knowledge-engine/api.js";
 import { studyMaterialRouter, extractYouTubeInfo, scrapeWebPage, enrichUrlWithGeminiWebGrounding, isRawUrlOrPlaceholderName } from "./src/services/studyMaterialPipeline.js";
 import { TranscriptProcessor } from "./src/services/TranscriptProcessor.js";
 import { cleanNotebookLMTitle, deriveAcademicTitleFromContent, isRawUrlOrPlaceholderTitle, isRawSystemFilename } from "./src/utils/notebookTitle.js";
-import { toValidUuid } from "./src/utils/uuid.js";
+import { toValidUuid, isValidUuid } from "./src/utils/uuid.js";
 import { getServerGeminiApiKey, getServerGeminiApiKeyCandidates, diagnoseServerGeminiApiKey } from "./src/utils/serverEnv.js";
 import {
   buildSourceUnderstanding,
@@ -322,13 +322,15 @@ export function recordModelQuotaCooldown(model: string, err?: any): void {
 }
 
 export function getAvailableCandidateModels(preferredModels: string[]): string[] {
-  // Ensure universally supported fast Gemini models are prioritized
+  // Ensure universally supported fast Gemini models are prioritized, with GA Gemini 2.5 fallback
   const normalized = Array.from(
     new Set(
       [
         ...preferredModels,
         "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite"
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite"
       ].filter(Boolean)
     )
   );
@@ -338,7 +340,9 @@ export function getAvailableCandidateModels(preferredModels: string[]): string[]
       if (m === "gemini-3-flash-preview") return 1;
       if (m === "gemini-3.1-flash-lite") return 2;
       if (m === "gemini-4-hydrogen") return 3;
-      return 4;
+      if (m === "gemini-2.5-flash") return 4;
+      if (m === "gemini-2.5-flash-lite") return 5;
+      return 6;
     };
     return rank(a) - rank(b);
   });
@@ -2128,20 +2132,23 @@ function isImageOrDiagramRequest(prompt: string): boolean {
 }
 
 function extractCleanTopicLabel(prompt: string): string {
-  let cleaned = prompt
+  const cleaned = prompt
     .replace(/https?:\/\/[^\s]+/gi, "")
     .replace(/^(hi|hello|hey|bro|please|can you|could you|will you|tell me about|tell me|explain to me|explain|what is|what's|what are|how does|how do|define|describe|generate an? image of|create an? image of|make an? image of|draw a? diagram of|draw an? image of|generate a? diagram of|create a? diagram of|illustrate|show me an? image of|show me a? diagram of|give me an? explanation of|about)\s+/i, "")
+    .replace(/^(?:the\s+|an?\s+)?(?:fundamental\s+|core\s+|basic\s+|main\s+)?(?:principle|concept|idea|theory|law|mechanism)\s+(?:and\s+(?:mechanism|principle|concept)\s+)?(?:explaining|of|behind)\s+/i, "")
     .replace(/^(what|how|why|the|a|an)\s+/i, "")
     .replace(/\s+(is like|works|work|in detail|in simple words|for me|please|and generate an? image|with a? diagram|with an? image)\??$/i, "")
     .replace(/[?!.]+$/g, "")
     .trim();
-  if (!cleaned || cleaned.length < 2) {
-    cleaned = prompt.trim().replace(/[?!.]+$/g, "").slice(0, 60);
+  const base = !cleaned || cleaned.length < 2
+    ? prompt.trim().replace(/[?!.]+$/g, "").slice(0, 60)
+    : cleaned;
+  if (base.length > 60) {
+    const wordBound = base.slice(0, 60).replace(/\s+\S*$/, "").trim();
+    const label = wordBound.length >= 12 ? wordBound : base.slice(0, 60).trim();
+    return label.charAt(0).toUpperCase() + label.slice(1);
   }
-  if (cleaned.length > 60) {
-    cleaned = cleaned.slice(0, 57).trim() + "...";
-  }
-  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  return base.charAt(0).toUpperCase() + base.slice(1);
 }
 
 function escapeSvgText(str: string): string {
@@ -2455,6 +2462,30 @@ async function generateTutorVisualIfNeeded(
         }
       }
     }
+    const topicTokensForRelevance = queryTerm
+      .toLowerCase()
+      .split(/\s+/)
+      .map((w) => w.replace(/[^a-z0-9]/g, ""))
+      .filter(
+        (w) =>
+          w.length >= 4 &&
+          !new Set([
+            "what", "does", "explain", "describe", "tell", "about", "define",
+            "fundamental", "principle", "principles", "mechanism", "mechanisms",
+            "concept", "concepts", "explaining", "theory", "basic", "core"
+          ]).has(w)
+      );
+    const isRelevantTextForQuery = (candidateText: string): boolean => {
+      if (topicTokensForRelevance.length < 2) return true;
+      const lower = candidateText.toLowerCase();
+      const matchedCount = topicTokensForRelevance.filter((tok) => lower.includes(tok)).length;
+      const requiredMatches =
+        topicTokensForRelevance.length <= 3
+          ? topicTokensForRelevance.length
+          : Math.max(3, Math.ceil(topicTokensForRelevance.length * 0.75));
+      return matchedCount >= requiredMatches;
+    };
+
     let primaryWikiText = "";
     for (const hit of wikiSearchHits.slice(0, 3)) {
       const candidateTitle = String(hit?.title || "").trim();
@@ -2483,7 +2514,7 @@ async function generateTutorVisualIfNeeded(
           /\bmay refer to\s*:/i.test(bestExtract) ||
           candidateTitle.toLowerCase().includes("(disambiguation)");
 
-        if (!isDisambiguation && bestExtract.length > 40) {
+        if (!isDisambiguation && isRelevantTextForQuery(`${candidateTitle} ${bestExtract}`) && bestExtract.length > 40) {
           const pageUrl = wikiSummary?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${slug}`;
           const paragraphs = bestExtract
             .split(/\n+/)
@@ -2509,9 +2540,14 @@ async function generateTutorVisualIfNeeded(
 
     // 3. DuckDuckGo Instant Answer & Related Context (adds extra clarity & related points cleanly)
     const ddgAbstract = String(ddgData?.AbstractText || "").trim();
+    const ddgHeading = String(ddgData?.Heading || queryTerm).trim();
     const ddgUrl = String(ddgData?.AbstractURL || "").trim();
-    if (ddgAbstract && ddgAbstract.length > 30 && !primaryWikiText.includes(ddgAbstract.slice(0, 45))) {
-      const ddgHeading = String(ddgData?.Heading || queryTerm).trim();
+    if (
+      ddgAbstract &&
+      ddgAbstract.length > 30 &&
+      isRelevantTextForQuery(`${ddgHeading} ${ddgAbstract}`) &&
+      !primaryWikiText.includes(ddgAbstract.slice(0, 45))
+    ) {
       sections.push(`### Key Context\n\n${ddgAbstract}`);
       contextChunks.push(`Web Reference (${ddgHeading}):\n${ddgAbstract}`);
       webCitations.push({
@@ -2524,7 +2560,7 @@ async function generateTutorVisualIfNeeded(
 
     // 4. Add concise related concepts from DuckDuckGo RelatedTopics or secondary Wikipedia hits if helpful
     const ddgTopics: string[] = [];
-    if (Array.isArray(ddgData?.RelatedTopics)) {
+    if (Array.isArray(ddgData?.RelatedTopics) && sections.length > 0) {
       for (const rt of ddgData.RelatedTopics.slice(0, 6)) {
         const text = String(rt?.Text || "").trim();
         if (text && text.length > 25 && !text.toLowerCase().includes("category:") && ddgTopics.length < 4) {
@@ -2537,7 +2573,11 @@ async function generateTutorVisualIfNeeded(
       sections.push(`### Related Concepts & Details\n\n${ddgTopics.join("\n")}`);
       contextChunks.push(`Related Points:\n${ddgTopics.join("\n")}`);
     } else if (sections.length === 0 && wikiSearchHits.length > 0) {
-      const snippetBullets = wikiSearchHits
+      const relevantHits = wikiSearchHits.filter((h: any) => {
+        const cleanSnip = String(h?.snippet || "").replace(/<[^>]+>/g, "").trim();
+        return h?.title && cleanSnip && isRelevantTextForQuery(`${h.title} ${cleanSnip}`);
+      });
+      const snippetBullets = relevantHits
         .slice(0, 3)
         .map((h: any) => {
           const cleanSnip = String(h?.snippet || "").replace(/<[^>]+>/g, "").trim();
@@ -2652,7 +2692,8 @@ async function generateTutorVisualIfNeeded(
       return scopeProfile.allowMultiSectionHeadings ? `### ${cleanTopic}\n\n${cleanCtx}` : cleanCtx;
     }
 
-    return `**${cleanTopic}** is a fundamental academic concept. In this context, it refers to the governing principles, relationships, and mechanisms that explain how ${cleanTopic.toLowerCase()} operates and applies to real-world examples.`;
+    // Never return fabricated placeholder sentences ("...is a fundamental academic concept...") when no genuine answer exists
+    return "";
   }
 
   function generateLocalAITutorResponse(
@@ -2767,7 +2808,8 @@ async function generateTutorVisualIfNeeded(
           }
           return `**Formula** *[Source: ${bestFormula.sourceName}]*:\n${bestFormula.text}${discrepancyNote}`;
         }
-        return `${buildGeneralAcademicTopicKnowledge(effectivePrompt, scopeProfile, webKnowledge)}${discrepancyNote}`;
+        const fallbackKnowledge = buildGeneralAcademicTopicKnowledge(effectivePrompt, scopeProfile, webKnowledge);
+        return fallbackKnowledge ? `${fallbackKnowledge}${discrepancyNote}` : "";
       }
 
       // 2B. Definition-only request in Workspace Mode -> return ONLY the concise definition from the workspace material
@@ -3394,24 +3436,28 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
               }
             }
 
+            const safeUserUuid = resolvedUserId && isValidUuid(String(resolvedUserId)) ? String(resolvedUserId) : undefined;
+            const candidateWsLookupId = normalizedActiveWsUuid || workspaceId;
+            const safeWsUuid = isRealWorkspaceId && candidateWsLookupId && isValidUuid(candidateWsLookupId) ? candidateWsLookupId : undefined;
+
             const runQueries = async (client: NonNullable<ReturnType<typeof getSupabaseServerClient>>) => Promise.all([
-              resolvedUserId
-                ? client.from('profiles').select('full_name, school, grade, learning_goal').eq('id', resolvedUserId).maybeSingle()
+              safeUserUuid
+                ? client.from('profiles').select('full_name, school, grade, learning_goal').eq('id', safeUserUuid).maybeSingle()
                 : Promise.resolve({ data: null, error: null }),
-              resolvedUserId
-                ? client.from('workspaces').select('id, name, subject, description, files, notes, flashcards, quizzes').eq('user_id', resolvedUserId)
-                : (isRealWorkspaceId
-                    ? client.from('workspaces').select('id, name, subject, description, files, notes, flashcards, quizzes').eq('id', normalizedActiveWsUuid || workspaceId)
+              safeUserUuid
+                ? client.from('workspaces').select('id, name, subject, description, files, notes, flashcards, quizzes').eq('user_id', safeUserUuid)
+                : (safeWsUuid
+                    ? client.from('workspaces').select('id, name, subject, description, files, notes, flashcards, quizzes').eq('id', safeWsUuid)
                     : Promise.resolve({ data: null, error: null })),
-              resolvedUserId
-                ? client.from('workspace_files').select('*').eq('user_id', resolvedUserId)
-                : (isRealWorkspaceId
-                    ? client.from('workspace_files').select('*').eq('workspace_id', normalizedActiveWsUuid || workspaceId)
+              safeUserUuid
+                ? client.from('workspace_files').select('*').eq('user_id', safeUserUuid)
+                : (safeWsUuid
+                    ? client.from('workspace_files').select('*').eq('workspace_id', safeWsUuid)
                     : Promise.resolve({ data: null, error: null })),
-              resolvedUserId
-                ? client.from('study_notes').select('id, title, content, workspace_id').eq('user_id', resolvedUserId).limit(30)
-                : (isRealWorkspaceId
-                    ? client.from('study_notes').select('id, title, content, workspace_id').eq('workspace_id', normalizedActiveWsUuid || workspaceId).limit(20)
+              safeUserUuid
+                ? client.from('study_notes').select('id, title, content, workspace_id').eq('user_id', safeUserUuid).limit(30)
+                : (safeWsUuid
+                    ? client.from('study_notes').select('id, title, content, workspace_id').eq('workspace_id', safeWsUuid).limit(20)
                     : Promise.resolve({ data: null, error: null }))
             ]);
 
@@ -4394,13 +4440,16 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         sanitizeUntrustedDocumentText(groundedSourceContext).cleanText
       ].filter(Boolean).join('\n\n');
 
-      // Verified active Gemini models — hydrogen (thinking) first for accuracy, flash as fallback
+      // Verified active Gemini models — hydrogen (thinking) first for accuracy, flash + GA fallbacks next
       const baseCandidateModels: string[] = [
         "gemini-4-hydrogen",
         "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite"
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite"
       ];
       const candidateModels: string[] = getAvailableCandidateModels(baseCandidateModels);
+      const hasConfiguredGeminiKey = Boolean(getGeminiApiKey());
 
       let responseText = "";
       let responseSource = "";
@@ -4556,24 +4605,24 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                 !isCasualGreeting &&
                 !isGoogleSearchOnCooldown();
 
-              const buildTutorModelConfig = (useSearch: boolean): Record<string, any> => ({
+              const buildTutorModelConfig = (useSearch: boolean, includeThinking = true): Record<string, any> => ({
                 systemInstruction: pass <= 1
                   ? systemInstruction
                   : [resolvedTutorContext.systemInstruction, coreSystemInstruction, fileOverviewContext, groundedSourceContext].filter(Boolean).join('\n\n'),
                 ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
                 ...(isHydrogen ? {} : { temperature: 0.3 }),
-                ...(isHydrogen
+                ...(includeThinking && isHydrogen
                   ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                  : supportsMinimalThinking
+                  : includeThinking && supportsMinimalThinking
                   ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
                   : {})
               });
 
-              const invokeTutorCall = async (useSearch: boolean) => {
+              const invokeTutorCall = async (useSearch: boolean, includeThinking = true) => {
                 const genPromise = ai.models.generateContent({
                   model: currentModel,
                   contents: contentsPayload,
-                  config: buildTutorModelConfig(useSearch)
+                  config: buildTutorModelConfig(useSearch, includeThinking)
                 });
                 const modelTimeout = new Promise<never>((_, reject) => {
                   timeoutHandle = setTimeout(() => reject(new Error(`Model ${currentModel} timed out after ${timeoutMs}ms`)), timeoutMs);
@@ -4587,20 +4636,22 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               };
 
               try {
-                response = await invokeTutorCall(shouldUseWebGrounding);
+                response = await invokeTutorCall(shouldUseWebGrounding, true);
               } catch (firstErr: any) {
                 if (timeoutHandle) {
                   clearTimeout(timeoutHandle);
                   timeoutHandle = null;
                 }
-                // If Google Search grounding tool quota is exhausted (429), immediately retry without tools on the same model!
-                if (
-                  shouldUseWebGrounding &&
-                  (isQuotaOrRateLimitError(firstErr) || /tool|search|grounding/i.test(String(firstErr?.message || "")))
-                ) {
-                  recordGoogleSearchCooldown();
-                  console.warn(`[AI Tutor][${correlationId}] Google Search grounding unavailable on ${currentModel}; retrying directly without search tool.`);
-                  response = await invokeTutorCall(false);
+                const errMsgStr = String(firstErr?.message || "");
+                const isKeyErr = isAuthOrInvalidApiKeyError(firstErr);
+                const isThinkingErr = !isKeyErr && (isHydrogen || supportsMinimalThinking) && /thinking|400|invalid_argument/i.test(errMsgStr);
+                const isToolErr = !isKeyErr && shouldUseWebGrounding && (isQuotaOrRateLimitError(firstErr) || /tool|search|grounding|400|invalid_argument/i.test(errMsgStr));
+                if (isToolErr || isThinkingErr) {
+                  if (shouldUseWebGrounding && isQuotaOrRateLimitError(firstErr)) {
+                    recordGoogleSearchCooldown();
+                  }
+                  console.warn(`[AI Tutor][${correlationId}] Retrying ${currentModel} without optional tool/thinking config (${summarizeModelError(firstErr)}).`);
+                  response = await invokeTutorCall(isToolErr ? false : shouldUseWebGrounding, !isThinkingErr);
                 } else {
                   throw firstErr;
                 }
@@ -4634,10 +4685,12 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               throw new Error("Empty response from model");
             }
           } catch (err: any) {
-            if (isAuthOrInvalidApiKeyError(err) || err?.message?.includes("GEMINI_API_KEY is not configured")) {
+            const authFailure = isAuthOrInvalidApiKeyError(err);
+            if (authFailure || err?.message?.includes("GEMINI_API_KEY is not configured")) {
               lastError = {
                 model: currentModel,
                 status: err?.status || 401,
+                isAuthError: authFailure,
                 message: summarizeModelError(err)
               };
               break;
@@ -4650,43 +4703,70 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
             lastError = {
               model: currentModel,
               status: err?.status || err?.statusCode || 500,
+              isAuthError: false,
               message: cleanNote
             };
           }
         }
-        if (lastError && (lastError.status === 401 || String(lastError.message).includes("GEMINI_API_KEY"))) {
+        if (lastError && (lastError.isAuthError || lastError.status === 401 || String(lastError.message).includes("GEMINI_API_KEY"))) {
           break;
         }
       }
 
-      // Use real conversational, workspace, or web knowledge synthesis when Gemini is unavailable
+      // Handle failed Gemini invocation or keyless synthesis safely without dummy placeholders
       if (!responseText) {
-        const localDocSynthesis = generateLocalAITutorResponse(
-          prompt,
-          hasRelevantWorkspaceMaterial ? searchableMaterials : [],
-          groundedSourceContext,
-          workspaceNotice,
-          webKnowledge,
-          {
-            isConversational: isCasualGreeting,
-            isWorkspaceAnalysis: isWorkspaceAnalysisQuery || isOverviewQuery,
-            retrievedSegments,
-            responseScopeProfile,
-            isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
-            selectedMode: resolvedTutorContext.selectedMode,
-            allWorkspaceFiles: searchableMaterials,
-            conversationHistory: Array.isArray(history) ? history : []
+        if (isCasualGreeting) {
+          responseText = buildConversationalChatGPTReply(prompt, hasRelevantWorkspaceMaterial ? searchableMaterials.length : 0);
+          responseSource = "AI Assistant";
+        } else if (hasConfiguredGeminiKey) {
+          // A Gemini API key is configured, but Gemini failed across all retries (quota, auth error, outage, timeout)
+          console.error(`[AI Tutor Error][${correlationId}] Gemini failed cleanly without fallback masking:`, {
+            model: lastError?.model,
+            status: lastError?.status,
+            isAuthError: Boolean(lastError?.isAuthError),
+            message: lastError?.message
+          });
+          return res.status(503).json({
+            error: "The AI Tutor could not generate a response from the AI service right now. Please try again.",
+            errorCode: lastError?.isAuthError ? "AI_AUTH_ERROR" : "AI_SERVICE_UNAVAILABLE",
+            retryable: true,
+            correlationId
+          });
+        } else {
+          // Keyless server: only use grounded workspace RAG or verified encyclopedic reference; never invent placeholder templates
+          const localDocSynthesis = generateLocalAITutorResponse(
+            prompt,
+            hasRelevantWorkspaceMaterial ? searchableMaterials : [],
+            groundedSourceContext,
+            workspaceNotice,
+            webKnowledge,
+            {
+              isConversational: isCasualGreeting,
+              isWorkspaceAnalysis: isWorkspaceAnalysisQuery || isOverviewQuery,
+              retrievedSegments,
+              responseScopeProfile,
+              isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
+              selectedMode: resolvedTutorContext.selectedMode,
+              allWorkspaceFiles: searchableMaterials,
+              conversationHistory: Array.isArray(history) ? history : []
+            }
+          );
+          if (localDocSynthesis && localDocSynthesis.trim()) {
+            responseText = localDocSynthesis;
+            responseSource = hasRelevantWorkspaceMaterial
+              ? "Workspace Analysis Engine"
+              : webKnowledge.summaryMarkdown
+              ? "Web Knowledge Search"
+              : "StudyWeb Reference";
+          } else {
+            console.error(`[AI Tutor Error][${correlationId}] No Gemini API key configured and no grounded local/web synthesis available.`);
+            return res.status(503).json({
+              error: "The AI Tutor service is unavailable right now (AI model key not configured or offline). Please configure GEMINI_API_KEY or try again.",
+              errorCode: "AI_SERVICE_UNAVAILABLE",
+              retryable: true,
+              correlationId
+            });
           }
-        );
-        if (localDocSynthesis) {
-          responseText = localDocSynthesis;
-          responseSource = isCasualGreeting
-            ? "AI Assistant"
-            : hasRelevantWorkspaceMaterial
-            ? "Workspace Analysis Engine"
-            : webKnowledge.summaryMarkdown
-            ? "Web Knowledge Search"
-            : "StudyWeb AI";
         }
       }
 
@@ -8598,19 +8678,27 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
 
         try {
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 4000);
+          const timer = setTimeout(() => controller.abort(), 4500);
           const ytQuery = `${coreAcademicTopic} ${subject ? subject + ' ' : ''}${activeAngle.ytSuffix}`.trim();
-          const ytRes = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(ytQuery)}&hl=en`, {
-            signal: controller.signal,
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-              'Accept-Language': 'en-US,en;q=0.9'
+          let html = '';
+          let ytOk = false;
+          try {
+            const ytRes = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(ytQuery)}&hl=en`, {
+              signal: controller.signal,
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                'Accept-Language': 'en-US,en;q=0.9'
+              }
+            });
+            ytOk = ytRes.ok;
+            if (ytOk) {
+              html = await ytRes.text();
             }
-          });
-          clearTimeout(timer);
+          } finally {
+            clearTimeout(timer);
+          }
 
-          if (ytRes.ok) {
-            const html = await ytRes.text();
+          if (ytOk && html) {
             const initDataMatch = html.match(/var ytInitialData = (\{[\s\S]*?\});<\/script>/);
             if (initDataMatch && initDataMatch[1]) {
               try {
@@ -8628,7 +8716,7 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                 }
 
                 // Fetch real video transcripts in parallel instead of slow sequential 2s loops
-                const selectedVids: Array<{ videoId: string; rawTitle: string; cleanTitle: string; watchUrl: string; duration: string; cleanSnippet: string }> = [];
+                const selectedVids: Array<{ videoId: string; rawTitle: string; rawAuthor: string; cleanTitle: string; watchUrl: string; duration: string; cleanSnippet: string }> = [];
                 for (const vr of renderers) {
                   if (selectedVids.length >= maxVideos) break;
                   const videoId = vr.videoId;
@@ -8636,6 +8724,10 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                     vr.title?.runs?.map((r: any) => r.text).join('') ||
                     vr.title?.simpleText ||
                     `${coreAcademicTopic} Concept Explanation`;
+                  const rawAuthor =
+                    vr.ownerText?.runs?.[0]?.text ||
+                    vr.longBylineText?.runs?.[0]?.text ||
+                    '';
                   const cleanTitle = cleanEducationalTopicOrTitle(rawTitle) || `${coreAcademicTopic} — Visual Concept Analysis`;
                   const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
                   if (isSourceExcluded(watchUrl, cleanTitle)) continue;
@@ -8645,8 +8737,8 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                     vr.detailedMetadataSnippets?.[0]?.snippetText?.runs?.map((r: any) => r.text).join('') ||
                     vr.descriptionSnippet?.runs?.map((r: any) => r.text).join('') ||
                     '';
-                  const cleanSnippet = cleanSourceAnnouncements(stripVideoAndScraperJunk(snippetRuns), [rawTitle, cleanTitle]);
-                  selectedVids.push({ videoId, rawTitle, cleanTitle, watchUrl, duration, cleanSnippet });
+                  const cleanSnippet = cleanSourceAnnouncements(stripVideoAndScraperJunk(snippetRuns), [rawTitle, cleanTitle, rawAuthor]);
+                  selectedVids.push({ videoId, rawTitle, rawAuthor, cleanTitle, watchUrl, duration, cleanSnippet });
                 }
 
                 const ytFetchedList = await Promise.allSettled(
@@ -8657,13 +8749,14 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                     try {
                       const tr = await Promise.race([
                         TranscriptProcessor.fetchTranscript(item.watchUrl),
-                        new Promise<null>((r) => setTimeout(() => r(null), 4500))
+                        new Promise<null>((r) => setTimeout(() => r(null), 5000))
                       ]);
                       if (tr) {
+                        const blockedVideoNames = [item.rawTitle, item.cleanTitle, item.rawAuthor, tr.title, tr.author].filter(Boolean);
                         const cleanSpoken = TranscriptProcessor.extractCleanSpokenTranscript(tr);
                         const strippedSpoken = cleanSourceAnnouncements(
                           stripVideoAndScraperJunk(cleanSpoken || tr.plainText || ''),
-                          [item.rawTitle, item.cleanTitle, tr.title, tr.author]
+                          blockedVideoNames
                         );
                         if (cleanSpoken && strippedSpoken.length >= 60) {
                           transcriptText = cleanSpoken;
@@ -8672,15 +8765,16 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
                         if (tr.description) {
                           fetchedDesc = cleanSourceAnnouncements(
                             stripVideoAndScraperJunk(tr.description),
-                            [item.rawTitle, item.cleanTitle, tr.title, tr.author]
+                            blockedVideoNames
                           );
                         }
                       }
                     } catch {}
 
+                    const blockedNames = [item.rawTitle, item.cleanTitle, item.rawAuthor].filter(Boolean);
                     const conceptSlice = baseTopicAnalysis.keyConcepts.slice(idx * 2, idx * 2 + 3);
                     const transcriptSentenceSummary = transcriptText
-                      ? cleanSourceAnnouncements(stripVideoAndScraperJunk(transcriptText), [item.rawTitle, item.cleanTitle]).slice(0, 320)
+                      ? cleanSourceAnnouncements(stripVideoAndScraperJunk(transcriptText), blockedNames).slice(0, 320)
                       : '';
                     const conceptSummary =
                       transcriptSentenceSummary.length >= 80
@@ -8772,6 +8866,9 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
 
       // 2. Live Wikipedia API Fetch (resolves exact canonical article URLs + full multi-section plain-text extracts)
       const fetchWikipediaSources = async (): Promise<{ wikiArticles: any[]; wikiPdfs: any[] }> => {
+        if (requestedType === 'video') {
+          return { wikiArticles: [], wikiPdfs: [] };
+        }
         try {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 3500);
@@ -8819,11 +8916,13 @@ Analyze the student's incorrect quiz answers and provide a clear, encouraging ex
               try {
                 const [summaryRes, fullExtractRes] = await Promise.all([
                   fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, {
+                    signal: AbortSignal.timeout(3500),
                     headers: { 'User-Agent': 'StudyWeb-Academic-Notebook/1.0' }
                   }),
                   fetch(
                     `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=7000&format=json&titles=${slug}`,
                     {
+                      signal: AbortSignal.timeout(3500),
                       headers: { 'User-Agent': 'StudyWeb-Academic-Notebook/1.0' }
                     }
                   )
@@ -9259,13 +9358,17 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
       }
 
       if (combined.length === 0) {
-        [...wikiArticles, ...wikiPdfs, ...geminiData.sources, ...academicPdfs, ...ytSources].forEach((s) =>
-          pushUnique(s, true)
-        );
+        if (requestedType === 'video') {
+          ytSources.forEach((s) => pushUnique(s, true));
+        } else {
+          [...wikiArticles, ...wikiPdfs, ...geminiData.sources, ...academicPdfs, ...ytSources].forEach((s) =>
+            pushUnique(s, true)
+          );
+        }
       }
 
-      // Ensure at least 2 distinct concept sources exist so Internet Sources quiz generation can proceed immediately
-      if (combined.length < 2) {
+      // Ensure at least 2 distinct concept sources exist for non-video Internet Sources quiz generation
+      if (combined.length < 2 && requestedType !== 'video') {
         const cleanSlug = encodeURIComponent(coreAcademicTopic.replace(/\s+/g, '_'));
         pushUnique(
           {

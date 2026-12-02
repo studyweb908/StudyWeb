@@ -193,7 +193,8 @@ export function classifyPedagogicalResponseScope(
 
   const hasPronounReference =
     /\b(it|its|that|this\s+formula|that\s+law|that\s+concept|the\s+same|those|they|them)\b/i.test(lower) ||
-    /^(?:and\s+)?(?:why|how\s+about|what\s+about|what\s+if|give\s+an?\s+example|can\s+you\s+explain\s+more|explain\s+it|show\s+an?\s+example|what\s+are\s+its\s+units)/i.test(
+    /\b(?:the\s+)?(?:first|second|third|fourth|fifth|last|\d+(?:st|nd|rd|th)|that|this|next|previous)\s+(?:point|part|step|item|section|branch|example)\b/i.test(lower) ||
+    /^(?:and\s+)?(?:why|how\s+about|what\s+about|what\s+if|give\s+an?\s+example|can\s+you\s+explain\s+(?:more|that|this|the)|explain\s+(?:it|more|further)|show\s+an?\s+example|what\s+are\s+its\s+units)/i.test(
       trimmed
     );
 
@@ -204,6 +205,15 @@ export function classifyPedagogicalResponseScope(
       .slice(-2);
     if (recentUserTurns.length > 0) {
       previousTopicContext = recentUserTurns.map((t) => String(t.content || t.text).trim()).join(' | ');
+    }
+    if (/\b(?:point|part|step|item|section|branch|example)\b/i.test(lower)) {
+      const lastModelTurn = [...conversationHistory]
+        .reverse()
+        .find((h) => h && (h.role === 'model' || h.role === 'ai' || h.role === 'assistant') && String(h.content || h.text || '').trim().length > 0);
+      if (lastModelTurn) {
+        const modelPreview = String(lastModelTurn.content || lastModelTurn.text || '').trim().slice(0, 450);
+        previousTopicContext = [previousTopicContext, modelPreview].filter(Boolean).join(' | ');
+      }
     }
   }
 

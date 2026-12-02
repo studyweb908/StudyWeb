@@ -624,7 +624,10 @@ export class TranscriptProcessor {
   /**
    * Fetches and parses a YouTube caption track baseUrl (attempts JSON3 first, then XML/SRV)
    */
-  private static async downloadAndParseTrackUrl(baseUrl: string): Promise<TranscriptSegment[]> {
+  private static async downloadAndParseTrackUrl(
+    baseUrl: string,
+    userAgent = DEFAULT_USER_AGENT
+  ): Promise<TranscriptSegment[]> {
     if (!baseUrl) return [];
 
     // Try JSON3 format first
@@ -637,7 +640,7 @@ export class TranscriptProcessor {
       const res = await fetch(json3Url, {
         signal: controller.signal,
         headers: {
-          'User-Agent': DEFAULT_USER_AGENT,
+          'User-Agent': userAgent,
           'Accept-Language': 'en-US,en;q=0.9'
         }
       });
@@ -665,7 +668,7 @@ export class TranscriptProcessor {
       const res = await fetch(baseUrl, {
         signal: controller.signal,
         headers: {
-          'User-Agent': DEFAULT_USER_AGENT,
+          'User-Agent': userAgent,
           'Accept-Language': 'en-US,en;q=0.9'
         }
       });
@@ -701,20 +704,20 @@ export class TranscriptProcessor {
   } | null> {
     const clients = [
       {
-        clientName: 'ANDROID_VR',
-        clientVersion: '1.60.19',
-        userAgent: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)'
       },
       {
         clientName: 'ANDROID',
-        clientVersion: '19.29.37',
-        androidSdkVersion: 31,
-        userAgent: 'com.google.android.youtube/19.29.37 (Linux; U; Android 12) gzip'
+        clientVersion: '20.10.38',
+        androidSdkVersion: 34,
+        userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip'
       },
       {
-        clientName: 'IOS',
-        clientVersion: '19.29.1',
-        userAgent: 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5 like Mac OS X)'
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        userAgent: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'
       },
       {
         clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
@@ -739,7 +742,7 @@ export class TranscriptProcessor {
     const clientResults = await Promise.allSettled(
       clients.map(async (clientCfg) => {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 4500);
+        const timer = setTimeout(() => controller.abort(), 5500);
         try {
           const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
             method: 'POST',
@@ -767,7 +770,6 @@ export class TranscriptProcessor {
               }
             })
           });
-          clearTimeout(timer);
 
           if (!res.ok) return null;
           const data = (await res.json()) as any;
@@ -791,10 +793,10 @@ export class TranscriptProcessor {
               ? [preferred, ...captionTracks.filter((t) => t !== preferred)]
               : captionTracks;
 
-            for (const track of orderedTracks.slice(0, 3)) {
+            for (const track of orderedTracks.slice(0, 2)) {
               const rawBaseUrl = String(track?.baseUrl || '').replace(/\\u0026/g, '&');
               if (!rawBaseUrl) continue;
-              const candidateSegments = await this.downloadAndParseTrackUrl(rawBaseUrl);
+              const candidateSegments = await this.downloadAndParseTrackUrl(rawBaseUrl, clientCfg.userAgent);
               const val = this.validateTranscript(candidateSegments, 15);
               if (val.isValid && candidateSegments.length > 0) {
                 return {
@@ -808,8 +810,9 @@ export class TranscriptProcessor {
 
           return { segments: [] as TranscriptSegment[], language: preferredLang, ...meta };
         } catch {
-          clearTimeout(timer);
           return null;
+        } finally {
+          clearTimeout(timer);
         }
       })
     );
@@ -1319,8 +1322,8 @@ export class TranscriptProcessor {
         }
       }
 
-      // 4. Enrich with oEmbed & Search Index chapters only if metadata/chapters are still missing
-      if (!title || !description || chapters.length === 0) {
+      // 4. Enrich with oEmbed & Search Index chapters only when title/description are still missing
+      if (!title || !description) {
         const supplemental = await this.fetchYouTubeSupplementalMetadata(ytId, title);
         if (!title && supplemental.title) title = supplemental.title;
         if (!author && supplemental.author) author = supplemental.author;
@@ -1329,9 +1332,10 @@ export class TranscriptProcessor {
         }
         if (supplemental.chapters.length > 0) {
           chapters = supplemental.chapters;
-        } else if (description) {
-          chapters = this.extractChaptersFromDescription(description);
         }
+      }
+      if (chapters.length === 0 && description) {
+        chapters = this.extractChaptersFromDescription(description);
       }
 
       // 5. If YouTube datacenter IP restrictions blocked raw timedtext XML, extract real timestamped captions via Gemini native YouTube stream understanding
@@ -1400,7 +1404,9 @@ export class TranscriptProcessor {
       };
 
       result.richContext = this.formatForAITutor(result, maxContextLength);
-      this.cache.set(cacheKey, { timestamp: Date.now(), result });
+      if (hasRealCaptions) {
+        this.cache.set(cacheKey, { timestamp: Date.now(), result });
+      }
       return result;
     }
 

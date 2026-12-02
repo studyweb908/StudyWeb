@@ -227,6 +227,7 @@ export function stripVideoAndScraperJunk(raw: string): string {
   return String(raw)
     .replace(/^(?:Video Title|Educator \/ Creator|Creator \/ Channel|Video URL|Duration|YouTube Channel|Source URL|Web Page\/Video Title):[^\n]*$/gim, '')
     .replace(/^(?:Video Description & Overview|Full Timestamped Video Transcript[^:]*|Extracted Video Content & Context|Video Chapters & Timeline):/gim, '')
+    .replace(/\[?\s*CONCEPT\s+AREA(?:\s*:|\s+)[^\n\]]*\]?/gi, ' ')
     .replace(/\*\*(?:Channel|Duration|Direct Video Link|Direct PDF URL|Authors):\*\*[^\n]*/gi, ' ')
     .replace(/(?:Exact Article URL|Printable PDF Edition|Direct Downloadable PDF URL|Direct PDF Link):\s*https?:\/\/[^\s]+/gi, ' ')
     .replace(/https?:\/\/[^\s]+/gi, '')
@@ -239,6 +240,7 @@ export function stripVideoAndScraperJunk(raw: string): string {
     .replace(/\buploaded\s+(?:video|doc|pdf|url|image|audio|study)?\s*resource\b[^\n.!?]*[.!?]?/gi, ' ')
     .replace(/\b(uploaded by|subscribe(?:d)? (?:to|our|the)|channel|subscribers|views|watch (?:full )?(?:video|lecture)|video tutorial|playlist|patreon|like and subscribe|leave a comment|comment below)\b[^\n.!?]*[.!?]?/gi, '')
     .replace(/\b(lecturer:|instructor:|professor:|presented by:|speaker:|channel reveal:?|account:?)\b[^\n.!?]*[.!?]?/gi, '')
+    .replace(/\b(?:lecture\s+by|taught\s+by|complete\s+chapter\s+series|view\s+the\s+complete\s+course|more\s+information\s+at|license:\s*creative\s+commons(?:\s+by[-\w]*)?|\w*\s*app\s+link|download\s+(?:the\s+)?app|follow\s+us\s+on|join\s+(?:our|the)\s+telegram|timestamps?\s*[-:])\b[^\n.!?]*[.!?]?/gi, '')
     .replace(/\b(?:vedantu|byju'?s|unacademy|physics\s*wallah|magnet\s*brains|learnohub|edumantra|khan\s*academy)\b/gi, '')
     .replace(/@[\w.-]+/g, '')
     .replace(/#[\w.-]+/g, ' ')
@@ -670,11 +672,15 @@ export function extractStructuredConcepts(
         candidateWords.shift();
       }
       const candidateTerm = candidateWords.join(' ').replace(/[^A-Za-z0-9\s-]/g, '').trim();
-      const isBadFirstWord = /^(this|that|it|these|those|there|here|when|while|during|because|if|although|however|therefore)\b/i.test(
+      const isConversationalTranscriptLine =
+        /^(?:ok|okay|so|well|now|yeah|yes|no|hey|hi|hello|welcome|today|let'?s|i\s+(?:want|need|am|think|mean|would|just)|we\s+(?:are|can|need|will|just)|you\s+(?:can|will|see|know)|thank\s+you|please|actually|basically|right)\b/i.test(
+          s
+        ) || /^(?:PROFESSOR|SPEAKER|NARRATOR|HOST|INTERVIEWER)\s*:/i.test(s);
+      const isBadFirstWord = /^(this|that|it|these|those|there|here|when|while|during|because|if|although|however|therefore|so|well|ok|okay|now|yes|yeah|no|i|we|you|they|he|she|my|our|your|let|also|just|maybe|really|actually|basically|professor|speaker|welcome|hello|hey)\b/i.test(
         candidateTerm
       );
       const key = `fact::${s.toLowerCase().slice(0, 60)}`;
-      if (!isBadFirstWord && candidateTerm.length >= 4 && !seen.has(key)) {
+      if (!isConversationalTranscriptLine && !isBadFirstWord && candidateTerm.length >= 4 && !seen.has(key)) {
         seen.add(key);
         concepts.push({
           term: candidateTerm.charAt(0).toUpperCase() + candidateTerm.slice(1),
@@ -803,9 +809,7 @@ export function buildSourceUnderstanding(params: {
         src.formulas.forEach((f: any) => f && allFormulas.add(String(f).trim()));
       }
 
-      knowledgeBlocks.push(
-        `[CONCEPT AREA: ${resolvedConceptArea}]\n${rawBody.slice(0, 7500)}`
-      );
+      knowledgeBlocks.push(rawBody.slice(0, 7500));
     });
 
     // In internet mode: enrich with the authoritative peer-reviewed academic corpus for that subject

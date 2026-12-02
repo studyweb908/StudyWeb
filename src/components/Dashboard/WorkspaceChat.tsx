@@ -738,6 +738,7 @@ export default function WorkspaceChat({
       t.includes('Addressing your question directly, the primary focus is understanding the underlying principles') ||
       t.includes('Every component interacts systematically. In study problems of this nature') ||
       t.includes('Identify the key relationship or concept asked in') ||
+      t.includes('is a fundamental academic concept. In this context, it refers to') ||
       t.includes('Interactive Concept Sandbox') ||
       t.includes("I'm ready in **")
     );
@@ -2558,7 +2559,7 @@ export default function WorkspaceChat({
                         </span>
                       </div>
                       <p className="text-xs text-rose-700 dark:text-rose-300 font-normal leading-relaxed break-words">
-                        Something went wrong. There is a server error. Please try again.
+                        {msg.text || 'Something went wrong. There is a server error. Please try again.'}
                       </p>
                       <div className="flex flex-wrap items-center gap-2">
                         {msg.failedPrompt && (

@@ -220,6 +220,9 @@ class AITutorBackgroundManager {
     const executionPromise = (async (): Promise<TutorMessage> => {
       let data: any = null;
       let lastErrorText = '';
+      let lastServerErrorMessage = '';
+      let lastErrorCode: string | number = '';
+      let shouldSkipGetFallback = false;
 
       // Sanitize oversized browser cookies if service available
       try {
@@ -292,17 +295,26 @@ class AITutorBackgroundManager {
               break;
             } else if (parsed?.error || !postRes.ok) {
               const errCode = parsed?.errorCode || `HTTP_${postRes.status}`;
+              lastErrorCode = errCode;
+              lastServerErrorMessage = parsed?.error ? String(parsed.error) : '';
               lastErrorText = parsed?.error
                 ? `[${errCode}] ${parsed.error}`
                 : `[${errCode}] Request failed with status ${postRes.status}`;
+              if (postRes.status === 401 || postRes.status === 403 || postRes.status === 503) {
+                shouldSkipGetFallback = true;
+              }
               console.error('[AI Tutor Error][POST /api/ai-tutor]', {
                 code: errCode,
                 status: postRes.status,
                 message: parsed?.error || postRes.statusText
               });
+              if (postRes.status === 401 || parsed?.errorCode === 'AI_AUTH_ERROR') {
+                break;
+              }
             }
           } else if (!postRes.ok) {
             const errCode = `HTTP_${postRes.status}`;
+            lastErrorCode = errCode;
             lastErrorText = `[${errCode}] Server returned status ${postRes.status}`;
             console.error('[AI Tutor Error][POST /api/ai-tutor]', {
               code: errCode,
@@ -311,6 +323,7 @@ class AITutorBackgroundManager {
           }
         } catch (err: any) {
           const errCode = err?.code || 'NETWORK_ERR';
+          lastErrorCode = errCode;
           lastErrorText = `[${errCode}] ${err?.message || 'Network connection error'}`;
           console.error(`[AI Tutor Error] POST attempt ${attempt + 1} failed:`, {
             code: errCode,
@@ -320,8 +333,8 @@ class AITutorBackgroundManager {
         }
       }
 
-      // Secondary GET attempt with query params if POST failed
-      if (!data) {
+      // Secondary GET attempt ONLY for network/route errors, not explicit server AI failures
+      if (!data && !shouldSkipGetFallback) {
         try {
           const params = new URLSearchParams({
             prompt: userMsg.text.slice(0, 1200),
@@ -348,6 +361,12 @@ class AITutorBackgroundManager {
             if (parsed && (parsed.reply || parsed.text)) {
               data = parsed;
             }
+          } else if (contentType.includes('application/json')) {
+            const errJson = await getRes.json().catch(() => null);
+            if (errJson?.error) {
+              lastServerErrorMessage = String(errJson.error);
+              lastErrorCode = errJson.errorCode || `HTTP_${getRes.status}`;
+            }
           }
         } catch (err) {
           console.error('[AI Tutor Error] Secondary GET attempt failed:', err);
@@ -355,7 +374,7 @@ class AITutorBackgroundManager {
       }
 
       if (!data || (!data.reply && !data.text)) {
-        console.warn('[AI Tutor] Network/server fallback used:', lastErrorText);
+        console.warn('[AI Tutor] AI Tutor request failed:', lastErrorText);
       }
 
       // Guarantee 3 contextual follow-up questions for every single AI response
@@ -392,9 +411,11 @@ class AITutorBackgroundManager {
 
       const fallbackReply = isGreeting
         ? `Hi there! How can I help you today? Feel free to ask me any question, or upload files, notes, or links for me to analyze.`
-        : `Something went wrong. There is a server error. Please try again.`;
+        : lastServerErrorMessage || `Unable to get an AI response right now. Please try again.`;
 
-      // Format AI Message without surfacing raw API or load errors
+      const isFailureResponse = Boolean((!data || (!data.reply && !data.text)) && !isGreeting);
+
+      // Build AI or honest error message (never treat an API failure as a normal academic response)
       const aiMsg: TutorMessage = data && (data.reply || data.text)
         ? {
             id: `msg-ai-${Date.now()}`,
@@ -418,8 +439,12 @@ class AITutorBackgroundManager {
             text: fallbackReply,
             source: 'StudyWeb AI Tutor',
             activeWorkspaceContext: undefined,
-            followUpQuestions: rawFollowUps.slice(0, 3),
+            followUpQuestions: isFailureResponse ? [] : rawFollowUps.slice(0, 3),
             originalQuery: userMsg.text,
+            isError: isFailureResponse,
+            failedPrompt: isFailureResponse ? userMsg.text : undefined,
+            errorCode: isFailureResponse ? (lastErrorCode || 503) : undefined,
+            errorDetails: isFailureResponse ? lastErrorText : undefined,
             time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
           };
 
