@@ -420,16 +420,44 @@ export function cleanSourceAnnouncements(
           text = rest;
         }
       }
-      // Also strip multi-word / compound resource or video titles when they contain >= 3 words, underscores, pipes, or media suffixes
+      // Strip attribution or presenter framing even for concise creator/channel names (e.g. "Veritasium explains...", "by Veritasium")
+      const escRaw = rawStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const spacedStem = rawStem.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+      const escSpaced = spacedStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (spacedStem.length >= 4) {
+        const attrCleaned = text
+          .replace(
+            new RegExp(
+              `(?:^|[.!?,;\\n]\\s*)["']?(?:${escRaw}|${escSpaced})["']?(?:'s)?\\s+(?:(?:youtube\\s+)?(?:video|lecture|channel|tutorial)\\s+)?(?:explains|discusses|demonstrates|teaches|mentions|states|covers|highlights|walks\\s+through)\\s+(?:that|how|why)?\\s*`,
+              'gi'
+            ),
+            (full) => (full.startsWith('.') || full.startsWith('!') || full.startsWith('?') ? `${full[0]} ` : '')
+          )
+          .replace(
+            new RegExp(
+              `\\b(?:uploaded\\s+by|presented\\s+by|taught\\s+by|hosted\\s+by|by|via|channel|creator|educator|author|instructor|lecturer|presenter)\\s*[:—–-]?\\s*["']?(?:${escRaw}|${escSpaced})["']?(?=\\s|$|[.,:;!?)\\]])`,
+              'gi'
+            ),
+            ''
+          )
+          .replace(
+            new RegExp(`\\s*[-—–|(]\\s*["']?(?:${escRaw}|${escSpaced})["']?\\s*(?:\\)|$)`, 'gi'),
+            ''
+          )
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (attrCleaned.split(/\s+/).length >= 3) {
+          text = attrCleaned;
+        }
+      }
+
+      // Also strip multi-word / compound resource or video titles when they contain >= 3 words, underscores, pipes, or media suffixes
       const isCompoundTitle =
         rawStem.includes('_') ||
         rawStem.includes('|') ||
         spacedStem.split(/\s+/).length >= 3 ||
         /\b(?:lecture|video|chapter|notes|tutorial|guide|part\s*\d+|one\s*shot|class\s*\d+)\b/i.test(spacedStem);
       if (spacedStem.length >= 10 && isCompoundTitle) {
-        const escRaw = rawStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const escSpaced = spacedStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const candidateCleaned = text
           .replace(new RegExp(`\\s*(?:from|within|in|of|per|on|by|involving|about)\\s+["']?(?:${escRaw}|${escSpaced})["']?(?=\\s*[?.!:,;]|$)`, 'gi'), '')
           .replace(new RegExp(`["'](?:${escRaw}|${escSpaced})["']`, 'gi'), '')

@@ -275,7 +275,9 @@ async function main() {
       timestampedText: sampleSpoken,
       richContext: `Video Title: MIT OpenCourseWare Linear Algebra Lecture 1\nEducator / Creator: Gilbert Strang\n\n${sampleSpoken}`,
       wordCount: 22,
-      isValidWordCount: true
+      isValidWordCount: true,
+      validationStatus: 'valid',
+      validationMessage: 'Valid transcript'
     });
 
     assert.ok(spoken.includes('square matrix'), `Expected spoken content, got: ${spoken}`);
