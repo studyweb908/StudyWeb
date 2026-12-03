@@ -101,7 +101,7 @@ async function main() {
   });
 
   // 3. Upsert onConflict & cloud sync safety invariants
-  await runTest('3. Streak persistence uses explicit onConflict keys and monotonic merge guards', () => {
+  await runTest('3. Streak persistence uses explicit onConflict keys server-side and avoids browser CORS queries', () => {
     const serverEngineSrc = fs.readFileSync(
       path.resolve('src/services/streakEngineServer.ts'),
       'utf8'
@@ -114,8 +114,9 @@ async function main() {
     assert.ok(serverEngineSrc.includes('{ onConflict: "user_id,study_date" }'));
     assert.ok(serverEngineSrc.includes('{ onConflict: "user_id" }'));
     assert.ok(!serverEngineSrc.includes('if (Object.keys(state.dailyLogs).length > 0) return;'));
-    assert.ok(trackerSrc.includes("{ onConflict: 'user_id,study_date' }"));
-    assert.ok(trackerSrc.includes("{ onConflict: 'user_id' }"));
+    assert.ok(!trackerSrc.includes(".from('study_daily_logs')"));
+    assert.ok(!trackerSrc.includes(".from('study_streak_settings')"));
+    assert.ok(trackerSrc.includes('/api/streaks/status'));
     assert.ok(trackerSrc.includes('hasCompletedInitialCloudSync'));
   });
 
