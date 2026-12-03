@@ -184,8 +184,6 @@ export function ProfileSettingsHub() {
           supabase.from('workspace_files').delete().eq('user_id', userId),
           supabase.from('study_materials').delete().eq('user_id', userId),
           supabase.from('study_notes').delete().eq('user_id', userId),
-          supabase.from('study_streak_settings').delete().eq('user_id', userId),
-          supabase.from('user_streaks').delete().eq('user_id', userId),
           supabase.from('workspaces').delete().eq('user_id', userId)
         ]);
 

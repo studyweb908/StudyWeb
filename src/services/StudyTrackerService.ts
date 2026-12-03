@@ -1235,25 +1235,17 @@ class StudyTrackerManager {
       const meta = freshUser.user_metadata || {};
       const metaStats = meta.study_stats || {};
 
-      const [profileRes, settingsRes, dbLogsRes] = await Promise.allSettled([
-        supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
-        supabase.from('study_streak_settings').select('*').eq('user_id', uid).maybeSingle(),
-        supabase
-          .from('study_daily_logs')
-          .select('study_date, qualified, qualifying_target_minutes, completed_seconds, qualified_at, celebrated_at')
-          .eq('user_id', uid)
-          .order('study_date', { ascending: false })
-          .limit(730),
-      ]);
+      // Query only public.profiles via browser Supabase client; streak tables (study_streak_settings /
+      // study_daily_logs) are synced via same-origin /api/streaks/* so missing schema tables never trigger CORS errors.
+      const profileRes = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', uid)
+        .maybeSingle();
 
-      const profileRow =
-        profileRes.status === 'fulfilled' && !profileRes.value.error ? profileRes.value.data : null;
-      const settingsRow =
-        settingsRes.status === 'fulfilled' && !settingsRes.value.error ? settingsRes.value.data : null;
-      const dbLogs =
-        dbLogsRes.status === 'fulfilled' && !dbLogsRes.value.error && Array.isArray(dbLogsRes.value.data)
-          ? dbLogsRes.value.data
-          : [];
+      const profileRow = !profileRes.error ? profileRes.data : null;
+      const settingsRow: any = null;
+      const dbLogs: any[] = [];
 
       const remoteGoal =
         (Number(settingsRow?.daily_goal_minutes) >= 5 ? Number(settingsRow.daily_goal_minutes) : undefined) ??
@@ -2100,7 +2092,6 @@ class StudyTrackerManager {
       }
       if (!uid) return;
 
-      const todayStr = this.getTodayStr();
       const todayHoursLogged =
         Math.round((this.memoryStats.todaySeconds / 3600) * 100) / 100;
       const streakVal = this.memoryStats.currentStreak;
@@ -2110,10 +2101,6 @@ class StudyTrackerManager {
         0
       );
       const effectiveTotalSecs = Math.max(totalStudySecs, statsSummary.totalStudyMinutes * 60, this.memoryStats.todaySeconds);
-      const todayTarget =
-        this.memoryStats.historicalTargets?.[todayStr] || this.dailyGoalMinutes;
-      const todayMinutes = Math.floor(this.memoryStats.todaySeconds / 60);
-      const qualifiedToday = todayMinutes >= todayTarget;
       const nowIso = new Date().toISOString();
 
       const { error: profErr } = await supabase
@@ -2129,48 +2116,25 @@ class StudyTrackerManager {
         .eq('id', uid);
 
       if (profErr) {
-        await supabase
+        const { error: fallbackProfErr } = await supabase
           .from('profiles')
           .update({
             study_hours: todayHoursLogged,
-            streak: streakVal,
+            streak_days: streakVal,
+            daily_goal_minutes: this.dailyGoalMinutes,
             updated_at: nowIso,
           })
           .eq('id', uid);
+        if (fallbackProfErr) {
+          await supabase
+            .from('profiles')
+            .update({
+              study_hours: todayHoursLogged,
+              updated_at: nowIso,
+            })
+            .eq('id', uid);
+        }
       }
-
-      await Promise.allSettled([
-        supabase.from('study_daily_logs').upsert(
-          {
-            user_id: uid,
-            study_date: todayStr,
-            qualifying_target_minutes: todayTarget,
-            completed_seconds: this.memoryStats.todaySeconds,
-            completed_minutes: todayMinutes,
-            qualified: qualifiedToday,
-            qualified_at: qualifiedToday ? (this.memoryStats.dailyHistory?.[todayStr]?.qualifiedAt || nowIso) : null,
-            celebrated_at: this.memoryStats.celebratedDates?.includes(todayStr) ? nowIso : null,
-            updated_at: nowIso,
-          },
-          { onConflict: 'user_id,study_date' }
-        ),
-        supabase.from('study_streak_settings').upsert(
-          {
-            user_id: uid,
-            daily_goal_minutes: this.dailyGoalMinutes,
-            timezone: this.memoryStats.timezone,
-            sound_enabled: this.memoryStats.soundEnabled,
-            animations_enabled: this.memoryStats.animationsEnabled,
-            current_streak: streakVal,
-            longest_streak: Math.max(this.memoryStats.longestStreak, streakVal),
-            longest_streak_date: this.memoryStats.longestStreakDate,
-            total_study_seconds: effectiveTotalSecs,
-            total_study_days: statsSummary.totalStudyDays,
-            updated_at: nowIso,
-          },
-          { onConflict: 'user_id' }
-        ),
-      ]);
 
       const now = Date.now();
       if (isMilestone || now - this.lastAuthMetaSyncAt >= 60_000) {

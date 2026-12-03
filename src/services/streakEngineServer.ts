@@ -306,6 +306,26 @@ async function resolveAuthenticatedUser(
   };
 }
 
+const MISSING_STREAK_TABLES_COOLDOWN_MS = 10 * 60_000;
+const missingTableUntil = new Map<string, number>();
+
+function isTableTemporarilyUnavailable(table: string): boolean {
+  return (missingTableUntil.get(table) || 0) > Date.now();
+}
+
+function recordStreakTableResult<T extends { error?: any }>(table: string, res: T): T {
+  const err = res?.error;
+  if (
+    err &&
+    (err.code === "PGRST205" ||
+      err.code === "42P01" ||
+      /could not find the table|does not exist/i.test(String(err.message || "")))
+  ) {
+    missingTableUntil.set(table, Date.now() + MISSING_STREAK_TABLES_COOLDOWN_MS);
+  }
+  return res;
+}
+
 async function hydrateStateFromSupabaseIfNeeded(
   state: UserStreakServerState,
   supabase: any | null,
@@ -321,24 +341,30 @@ async function hydrateStateFromSupabaseIfNeeded(
   try {
     const todayStr = getDateStringInTimezone(new Date(), state.timezone);
 
-    // Fetch authoritative streak settings, profile summary, and daily logs in parallel
+    // Fetch authoritative streak settings, profile summary, and daily logs in parallel (skipping tables known missing)
     const [settingsRes, profRes, logsRes] = await Promise.allSettled([
-      supabase
-        .from("study_streak_settings")
-        .select("*")
-        .eq("user_id", state.userId)
-        .maybeSingle(),
+      isTableTemporarilyUnavailable("study_streak_settings")
+        ? Promise.resolve({ data: null, error: null })
+        : supabase
+            .from("study_streak_settings")
+            .select("*")
+            .eq("user_id", state.userId)
+            .maybeSingle()
+            .then((r: any) => recordStreakTableResult("study_streak_settings", r)),
       supabase
         .from("profiles")
         .select("*")
         .eq("id", state.userId)
         .maybeSingle(),
-      supabase
-        .from("study_daily_logs")
-        .select("*")
-        .eq("user_id", state.userId)
-        .order("study_date", { ascending: false })
-        .limit(730),
+      isTableTemporarilyUnavailable("study_daily_logs")
+        ? Promise.resolve({ data: null, error: null })
+        : supabase
+            .from("study_daily_logs")
+            .select("*")
+            .eq("user_id", state.userId)
+            .order("study_date", { ascending: false })
+            .limit(730)
+            .then((r: any) => recordStreakTableResult("study_daily_logs", r)),
     ]);
 
     const settingsRow =
@@ -719,22 +745,6 @@ async function persistStreakStateToSupabase(
   const todayHoursLogged = Math.round((todaySecs / 3600) * 100) / 100;
 
   const ops: Promise<any>[] = [
-    supabase.from("study_streak_settings").upsert(
-      {
-        user_id: userId,
-        daily_goal_minutes: state.dailyGoalMinutes,
-        timezone: state.timezone,
-        sound_enabled: state.soundEnabled,
-        animations_enabled: state.animationsEnabled,
-        current_streak: payload.currentStreak,
-        longest_streak: payload.longestStreak,
-        longest_streak_date: payload.longestStreakDate,
-        total_study_seconds: payload.statistics.totalStudySeconds,
-        total_study_days: payload.statistics.totalStudyDays,
-        updated_at: nowIso,
-      },
-      { onConflict: "user_id" }
-    ),
     (async () => {
       const { error } = await supabase
         .from("profiles")
@@ -750,53 +760,94 @@ async function persistStreakStateToSupabase(
         })
         .eq("id", userId);
       if (error) {
-        await supabase
+        const { error: fallbackErr } = await supabase
           .from("profiles")
           .update({
             study_hours: todayHoursLogged,
-            streak: payload.currentStreak,
+            streak_days: payload.currentStreak,
             daily_goal_minutes: state.dailyGoalMinutes,
             updated_at: nowIso,
           })
           .eq("id", userId);
+        if (fallbackErr) {
+          await supabase
+            .from("profiles")
+            .update({
+              study_hours: todayHoursLogged,
+              updated_at: nowIso,
+            })
+            .eq("id", userId);
+        }
       }
     })(),
   ];
 
-  if (dateLog) {
+  if (!isTableTemporarilyUnavailable("study_streak_settings")) {
     ops.push(
-      supabase.from("study_daily_logs").upsert(
-        {
-          user_id: userId,
-          study_date: targetDate,
-          qualifying_target_minutes: dateLog.qualifyingTargetMinutes,
-          completed_seconds: dateLog.completedSeconds,
-          completed_minutes: dateLog.completedMinutes,
-          qualified: dateLog.qualified,
-          qualified_at: dateLog.qualifiedAt,
-          celebrated_at: dateLog.celebratedAt,
-          activity_breakdown: dateLog.activityBreakdown,
-          updated_at: nowIso,
-        },
-        { onConflict: "user_id,study_date" }
-      )
+      Promise.resolve(
+        supabase.from("study_streak_settings").upsert(
+          {
+            user_id: userId,
+            daily_goal_minutes: state.dailyGoalMinutes,
+            timezone: state.timezone,
+            sound_enabled: state.soundEnabled,
+            animations_enabled: state.animationsEnabled,
+            current_streak: payload.currentStreak,
+            longest_streak: payload.longestStreak,
+            longest_streak_date: payload.longestStreakDate,
+            total_study_seconds: payload.statistics.totalStudySeconds,
+            total_study_days: payload.statistics.totalStudyDays,
+            updated_at: nowIso,
+          },
+          { onConflict: "user_id" }
+        )
+      ).then((r: any) => recordStreakTableResult("study_streak_settings", r))
     );
   }
 
-  if (options?.heartbeat && options.heartbeat.durationSeconds > 0 && options.heartbeat.durationSeconds <= 120) {
+  if (dateLog && !isTableTemporarilyUnavailable("study_daily_logs")) {
+    ops.push(
+      Promise.resolve(
+        supabase.from("study_daily_logs").upsert(
+          {
+            user_id: userId,
+            study_date: targetDate,
+            qualifying_target_minutes: dateLog.qualifyingTargetMinutes,
+            completed_seconds: dateLog.completedSeconds,
+            completed_minutes: dateLog.completedMinutes,
+            qualified: dateLog.qualified,
+            qualified_at: dateLog.qualifiedAt,
+            celebrated_at: dateLog.celebratedAt,
+            activity_breakdown: dateLog.activityBreakdown,
+            updated_at: nowIso,
+          },
+          { onConflict: "user_id,study_date" }
+        )
+      ).then((r: any) => recordStreakTableResult("study_daily_logs", r))
+    );
+  }
+
+  if (
+    options?.heartbeat &&
+    options.heartbeat.durationSeconds > 0 &&
+    options.heartbeat.durationSeconds <= 120 &&
+    !isTableTemporarilyUnavailable("study_activity_heartbeats")
+  ) {
     const allowedActivities = ["tutor", "workspace", "notes", "flashcards", "quiz", "pdf", "study-session"];
     const act = allowedActivities.includes(options.heartbeat.activityType)
       ? options.heartbeat.activityType
       : "workspace";
     ops.push(
-      supabase.from("study_activity_heartbeats").insert({
-        user_id: userId,
-        session_id: options.heartbeat.sessionId || "web-session",
-        activity_type: act,
-        subject: options.heartbeat.subject || "General Study",
-        duration_seconds: options.heartbeat.durationSeconds,
-        study_date: targetDate,
-      })
+      Promise.resolve(
+        supabase.from("study_activity_heartbeats").insert({
+          user_id: userId,
+          session_id: options.heartbeat.sessionId || "web-session",
+          activity_type: act,
+          subject: options.heartbeat.subject || "General Study",
+          duration_seconds: options.heartbeat.durationSeconds,
+          study_date: targetDate,
+        })
+      ).then((r: any) => recordStreakTableResult("study_activity_heartbeats", r))
     );
   }
 

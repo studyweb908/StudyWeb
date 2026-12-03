@@ -26,12 +26,10 @@ export const supabase = supabaseUrl && supabaseAnonKey
       },
       global: {
         fetch: (input: RequestInfo | URL, init?: RequestInit) => {
-          // Prevent browser cookies from bloating request headers when Authorization bearer token is present
-          const headers = new Headers(init?.headers);
-          const hasAuth = headers.has('Authorization');
+          // Omit cookies on cross-origin Supabase requests; sessions live in localStorage ('studyweb-auth')
           return fetch(input, {
             ...init,
-            credentials: hasAuth ? 'omit' : (init?.credentials || 'same-origin')
+            credentials: 'omit'
           });
         }
       }

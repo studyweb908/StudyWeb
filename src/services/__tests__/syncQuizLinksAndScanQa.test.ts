@@ -336,6 +336,56 @@ async function main() {
     assert.ok(!/Comprehensive study analysis/i.test(matSummary), `Generic template intro leaked in material summary: ${matSummary}`);
   });
 
+  // 10. Static + Live API: Browser code never queries missing streak tables directly and /api/streaks/* persists
+  await runTest('10. Static + Live API: No direct browser streak table queries and /api/streaks/* works cleanly', async () => {
+    const trackerCode = fs.readFileSync(path.resolve('src/services/StudyTrackerService.ts'), 'utf8');
+    const settingsHubCode = fs.readFileSync(path.resolve('src/components/Dashboard/ProfileSettingsHub.tsx'), 'utf8');
+    const supabaseClientCode = fs.readFileSync(path.resolve('src/lib/supabase.ts'), 'utf8');
+
+    for (const table of ['study_daily_logs', 'study_streak_settings', 'study_activity_heartbeats', 'user_streaks']) {
+      const pattern = new RegExp(`\\.from\\(\\s*['"]${table}['"]\\s*\\)`);
+      assert.ok(!pattern.test(trackerCode), `StudyTrackerService.ts must not query ${table} directly from browser`);
+      assert.ok(!pattern.test(settingsHubCode), `ProfileSettingsHub.tsx must not query ${table} directly from browser`);
+    }
+    assert.ok(/credentials:\s*'omit'/.test(supabaseClientCode), 'src/lib/supabase.ts must omit cookies on cross-origin Supabase requests');
+
+    const testUserId = `cors-test-${Date.now()}`;
+    const statusRes = await getJson(`/api/streaks/status?timezone=UTC&userId=${testUserId}`, {
+      'x-studyweb-user-id': testUserId
+    });
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.data?.success, true);
+    assert.ok(statusRes.data?.streak?.todayDate);
+
+    const hbRes = await postJson(
+      '/api/streaks/heartbeat',
+      {
+        userId: testUserId,
+        durationSeconds: 30,
+        activityType: 'workspace',
+        subject: 'Physics',
+        timezone: 'UTC'
+      },
+      { 'x-studyweb-user-id': testUserId }
+    );
+    assert.equal(hbRes.status, 200);
+    assert.equal(hbRes.data?.success, true);
+    assert.ok((hbRes.data?.streak?.todayCompletedSeconds || 0) >= 30);
+
+    const settingsRes = await postJson(
+      '/api/streaks/settings',
+      {
+        userId: testUserId,
+        dailyGoalMinutes: 45,
+        timezone: 'UTC'
+      },
+      { 'x-studyweb-user-id': testUserId }
+    );
+    assert.equal(settingsRes.status, 200);
+    assert.equal(settingsRes.data?.success, true);
+    assert.equal(settingsRes.data?.streak?.dailyGoalMinutes, 45);
+  });
+
   const passedCount = results.filter((r) => r.passed).length;
   const failedCount = results.filter((r) => !r.passed).length;
 
