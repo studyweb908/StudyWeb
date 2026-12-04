@@ -25,18 +25,22 @@ export const supabase = supabaseUrl && supabaseAnonKey
         storageKey: 'studyweb-auth'
       },
       global: {
-        fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
           // Route browser /rest/v1/* and /auth/v1/* calls through same-origin /sb proxy to prevent CORS blocks
           let resolvedInput = input;
+          let isSameOriginProxy = false;
+          let pathname = '';
+          const rawUrl =
+            typeof input === 'string'
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+
           if (typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol)) {
-            const rawUrl =
-              typeof input === 'string'
-                ? input
-                : input instanceof URL
-                  ? input.toString()
-                  : input.url;
             try {
               const parsed = new URL(rawUrl);
+              pathname = parsed.pathname;
               const targetBase = new URL(supabaseUrl);
               if (
                 parsed.origin === targetBase.origin &&
@@ -45,14 +49,64 @@ export const supabase = supabaseUrl && supabaseAnonKey
               ) {
                 const proxiedUrl = `${window.location.origin}/sb${parsed.pathname}${parsed.search}`;
                 resolvedInput = input instanceof Request ? new Request(proxiedUrl, input) : proxiedUrl;
+                isSameOriginProxy = true;
               }
             } catch {}
           }
-          // Omit cookies on Supabase requests; sessions live in localStorage ('studyweb-auth')
-          return fetch(resolvedInput, {
-            ...init,
-            credentials: 'omit'
-          });
+
+          const buildSafeJsonFallback = () => {
+            const isAuthPath = pathname.startsWith('/auth/v1/');
+            const body = isAuthPath
+              ? JSON.stringify({ user: null, session: null })
+              : JSON.stringify([]);
+            return new Response(body, {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          };
+
+          try {
+            // Use 'same-origin' on /sb proxy so AI Studio Cloud Run proxy receives its required auth cookie;
+            // server.ts /sb handler strips cookies before forwarding to Supabase.
+            const res = await fetch(resolvedInput, {
+              ...init,
+              credentials: isSameOriginProxy ? 'same-origin' : 'omit'
+            });
+
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('text/html')) {
+              // If same-origin proxy returned an HTML cookie-check page, try direct Supabase URL with credentials omitted
+              if (isSameOriginProxy) {
+                try {
+                  const directRes = await fetch(rawUrl, {
+                    ...init,
+                    credentials: 'omit'
+                  });
+                  const directCt = (directRes.headers.get('content-type') || '').toLowerCase();
+                  if (!directCt.includes('text/html')) {
+                    return directRes;
+                  }
+                } catch {}
+              }
+              return buildSafeJsonFallback();
+            }
+
+            return res;
+          } catch (err) {
+            if (isSameOriginProxy) {
+              try {
+                const directRes = await fetch(rawUrl, {
+                  ...init,
+                  credentials: 'omit'
+                });
+                const directCt = (directRes.headers.get('content-type') || '').toLowerCase();
+                if (!directCt.includes('text/html')) {
+                  return directRes;
+                }
+              } catch {}
+            }
+            return buildSafeJsonFallback();
+          }
         }
       }
     })

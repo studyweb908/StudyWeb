@@ -358,8 +358,8 @@ export class FileUploadService {
   public static sanitizeBrowserCookies(): void {
     if (typeof document === 'undefined' || !document.cookie) return;
     try {
-      // Proactively purge cookies if total cookie length exceeds 512 bytes so Nginx header limits are never reached
-      if (document.cookie.length < 512) return;
+      // Only remove oversized legacy sb-* Supabase cookies; NEVER delete AI Studio (__SECURE-aistudio*) or platform auth cookies
+      if (document.cookie.length < 3500) return;
 
       const rawCookies = document.cookie.split(';');
       if (rawCookies.length === 0) return;
@@ -371,8 +371,13 @@ export class FileUploadService {
         const parts = cookie.split('=');
         const name = parts[0]?.trim();
         if (!name) continue;
-        // Clear any oversized cookie or non-essential cookie
-        if (name === 'studyweb-auth' && cookie.length < 1000) continue;
+        // Preserve AI Studio proxy cookies and small app cookies
+        if (
+          /aistudio|^__SECURE|^__Host/i.test(name) ||
+          (!name.startsWith('sb-') && cookie.length < 2500)
+        ) {
+          continue;
+        }
 
         for (const path of paths) {
           const pathAttr = path ? `; path=${path}` : '';

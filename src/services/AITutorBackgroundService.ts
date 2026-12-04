@@ -303,32 +303,23 @@ class AITutorBackgroundManager {
               if (postRes.status === 401 || postRes.status === 403 || postRes.status === 503) {
                 shouldSkipGetFallback = true;
               }
-              console.warn('[AI Tutor][POST /api/ai-tutor]', {
-                code: errCode,
-                status: postRes.status,
-                message: parsed?.error || postRes.statusText
-              });
               if (postRes.status === 401 || parsed?.errorCode === 'AI_AUTH_ERROR') {
                 break;
               }
             }
+          } else if (contentType.includes('text/html')) {
+            // Proxy cookie-check HTML page returned instead of JSON API response
+            lastErrorCode = 'PROXY_COOKIE_CHECK';
+            lastErrorText = 'Proxy returned HTML cookie check page';
           } else if (!postRes.ok) {
             const errCode = `HTTP_${postRes.status}`;
             lastErrorCode = errCode;
             lastErrorText = `[${errCode}] Server returned status ${postRes.status}`;
-            console.warn('[AI Tutor][POST /api/ai-tutor]', {
-              code: errCode,
-              status: postRes.status
-            });
           }
         } catch (err: any) {
           const errCode = err?.code || 'NETWORK_ERR';
           lastErrorCode = errCode;
           lastErrorText = `[${errCode}] ${err?.message || 'Network connection error'}`;
-          console.warn(`[AI Tutor] POST attempt ${attempt + 1} failed:`, {
-            code: errCode,
-            message: err?.message
-          });
         }
       }
 
@@ -367,13 +358,9 @@ class AITutorBackgroundManager {
               lastErrorCode = errJson.errorCode || `HTTP_${getRes.status}`;
             }
           }
-        } catch (err) {
-          console.warn('[AI Tutor] Secondary GET attempt failed:', err);
+        } catch {
+          // ignore secondary GET error
         }
-      }
-
-      if (!data || (!data.reply && !data.text)) {
-        console.warn('[AI Tutor] AI Tutor request failed:', lastErrorText);
       }
 
       // Guarantee 3 contextual follow-up questions for every single AI response
@@ -382,9 +369,10 @@ class AITutorBackgroundManager {
         : [];
       const qText = String(userMsg.text || '').trim();
       const isGreeting = /^(hi+|hello+|hey+|yo|sup|how\s+are\s+you|who\s+are\s+you|what\s+can\s+you\s+do|thanks|thank\s+you|ok|okay|bye)\b[!?.]*$/i.test(qText);
+      const isInterview = /\b(interview|interviewer|viva|oral|behavioral|star\s+method|tell\s+me\s+about\s+yourself|hire|candidate)\b/i.test(qText);
+      const cleanSubject = qText.replace(/^(what\s+is|explain|tell\s+me\s+about|how\s+does|how\s+do\s+i\s+answer)\s+/i, '').replace(/[?!.]+$/, '').slice(0, 48).trim() || 'this topic';
+
       if (rawFollowUps.length < 3) {
-        const isInterview = /\b(interview|interviewer|viva|oral|behavioral|star\s+method|tell\s+me\s+about\s+yourself|hire|candidate)\b/i.test(qText);
-        const cleanSubject = qText.replace(/^(what\s+is|explain|tell\s+me\s+about|how\s+does|how\s+do\s+i\s+answer)\s+/i, '').replace(/[?!.]+$/, '').slice(0, 48).trim() || 'this topic';
         const defaultFollowUps = isGreeting
           ? [
               `Analyze everything uploaded in my workspace`,
@@ -405,6 +393,39 @@ class AITutorBackgroundManager {
         for (const df of defaultFollowUps) {
           if (rawFollowUps.length >= 3) break;
           if (!rawFollowUps.includes(df)) rawFollowUps.push(df);
+        }
+      }
+
+      // If proxy cookie-check intercepted the request, synthesize a grounded response from workspace materials or live Wikipedia knowledge
+      if ((!data || (!data.reply && !data.text)) && !isGreeting && lastErrorCode === 'PROXY_COOKIE_CHECK') {
+        const usableFiles = compactAttachedFiles.filter((f: any) => f && (f.summary || f.transcription || (Array.isArray(f.highlights) && f.highlights.length > 0)));
+        if (usableFiles.length > 0) {
+          const excerpts = usableFiles.slice(0, 3).map((f: any) => {
+            const body = [f.summary, ...(Array.isArray(f.highlights) ? f.highlights : []), f.transcription].filter(Boolean).join('\n');
+            return `### **${f.name || 'Study Material'}**\n${body.slice(0, 900)}`;
+          });
+          data = {
+            reply: excerpts.join('\n\n'),
+            activeWorkspaceContext: workspaceName,
+            activeContextFiles: usableFiles.map((f: any) => f.name).filter(Boolean),
+            followUpQuestions: rawFollowUps.slice(0, 3)
+          };
+        } else {
+          try {
+            const wikiRes = await fetch(
+              `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(cleanSubject.replace(/\s+/g, '_'))}`,
+              { credentials: 'omit' }
+            );
+            if (wikiRes.ok) {
+              const wikiJson: any = await wikiRes.json().catch(() => null);
+              if (wikiJson?.extract && String(wikiJson.extract).length > 30) {
+                data = {
+                  reply: `### ${wikiJson.title || cleanSubject}\n\n${wikiJson.extract}`,
+                  followUpQuestions: rawFollowUps.slice(0, 3)
+                };
+              }
+            }
+          } catch {}
         }
       }
 

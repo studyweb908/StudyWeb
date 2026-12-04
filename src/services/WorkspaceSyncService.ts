@@ -22,6 +22,10 @@ function isTransientNetworkOrAuthError(err: any): boolean {
     msg.includes('timeout') ||
     msg.includes('jwt expired') ||
     msg.includes('invalidjwttoken') ||
+    msg.includes('<!doctype') ||
+    msg.includes('cookie check') ||
+    msg.includes('unexpected token') ||
+    msg.includes('is not valid json') ||
     code === 'pgrst301' ||
     code === 'pgrst303' ||
     code === '20'
