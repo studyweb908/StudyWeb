@@ -349,6 +349,26 @@ async function main() {
       assert.ok(!pattern.test(settingsHubCode), `ProfileSettingsHub.tsx must not query ${table} directly from browser`);
     }
     assert.ok(/credentials:\s*'omit'/.test(supabaseClientCode), 'src/lib/supabase.ts must omit cookies on cross-origin Supabase requests');
+    assert.ok(supabaseClientCode.includes('/sb${parsed.pathname}'), 'src/lib/supabase.ts must route browser REST/Auth traffic through same-origin /sb proxy');
+
+    const vercelConfig = fs.readFileSync(path.resolve('vercel.json'), 'utf8');
+    assert.ok(vercelConfig.includes('"/sb/:path*"'), 'vercel.json must rewrite /sb/:path* to Supabase');
+
+    const quizHistorySrc = fs.readFileSync(path.resolve('src/utils/quizHistoryStorage.ts'), 'utf8');
+    assert.ok(!quizHistorySrc.includes('quiz_history_v1: safePayload'), 'quizHistoryStorage.ts must not bloat JWT user_metadata with quiz_history_v1');
+
+    const anonKey =
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6dXRybHpleXlzdGJhaXVla2VyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODMzOTg1MDMsImV4cCI6MjA5ODk3NDUwM30.usJ97CqSdQOAhYC8nXGvKg42xiKrjsmlJiGSTIYSLF4';
+    const proxyRes = await fetch(`${BASE_URL}/sb/rest/v1/profiles?limit=1`, {
+      method: 'GET',
+      headers: {
+        Origin: 'https://studywebai.vercel.app',
+        apikey: anonKey,
+        Authorization: `Bearer ${anonKey}`
+      }
+    });
+    assert.equal(proxyRes.status, 200);
+    assert.equal(proxyRes.headers.get('access-control-allow-origin'), 'https://studywebai.vercel.app');
 
     const testUserId = `cors-test-${Date.now()}`;
     const statusRes = await getJson(`/api/streaks/status?timezone=UTC&userId=${testUserId}`, {

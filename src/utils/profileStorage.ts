@@ -417,13 +417,34 @@ export async function fetchAndReconcileSupabaseProfile(forceRefresh = false): Pr
       const user = session.user;
       const meta = user.user_metadata || {};
 
-      // Auto-heal bloated JWT user_metadata if a large data-URI avatar was previously stored in auth.users
-      if (
-        (typeof meta.avatar_url === 'string' && meta.avatar_url.length > 450) ||
-        (typeof meta.picture === 'string' && meta.picture.length > 450)
-      ) {
+      // Auto-heal bloated JWT user_metadata (data-URI avatars, large quiz arrays, stale drafts)
+      // before oversized Authorization headers hit Cloudflare's header size limit (HTTP 520 without CORS headers).
+      const bloatCleanup: Record<string, any> = {};
+      if (typeof meta.avatar_url === 'string' && meta.avatar_url.length > 450) {
+        bloatCleanup.avatar_url = null;
+      }
+      if (typeof meta.picture === 'string' && meta.picture.length > 450) {
+        bloatCleanup.picture = null;
+      }
+      if (Array.isArray(meta.recent_activities_v1) && meta.recent_activities_v1.length > 10) {
+        bloatCleanup.recent_activities_v1 = meta.recent_activities_v1.slice(0, 10);
+      }
+      if (meta.onboarding_completed && meta.onboarding_draft) {
+        bloatCleanup.onboarding_draft = null;
+      }
+      if (Array.isArray(meta.quiz_history_v1) && meta.quiz_history_v1.length > 0 && session.access_token) {
+        fetch('/api/quizzes/history', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({ sessions: meta.quiz_history_v1 }),
+        }).catch(() => {});
+      }
+      if (Object.keys(bloatCleanup).length > 0) {
         supabase.auth
-          .updateUser({ data: { avatar_url: null, picture: null } })
+          .updateUser({ data: bloatCleanup })
           .then(() => supabase.auth.refreshSession())
           .catch(() => {});
       }

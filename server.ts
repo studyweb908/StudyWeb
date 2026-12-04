@@ -61,7 +61,7 @@ const serverProfileStore = new Map<string, Record<string, any>>();
 
 // Helper to validate that a Bearer JWT is not expired before forwarding to PostgREST
 export function sanitizeSupabaseAuthHeader(authHeader?: string): string | undefined {
-  if (!authHeader || typeof authHeader !== "string" || authHeader.length >= 4000) {
+  if (!authHeader || typeof authHeader !== "string" || authHeader.length >= 48000) {
     return undefined;
   }
   if (process.env.SUPABASE_SERVICE_ROLE_KEY) {
@@ -500,6 +500,103 @@ export async function createExpressApp(): Promise<express.Express> {
     next();
   });
 
+  // Same-origin Supabase REST/Auth proxy for local/self-hosted environments (Vercel uses /sb rewrite in vercel.json)
+  app.use("/sb", async (req, res) => {
+    const reqOrigin = req.headers.origin;
+    if (reqOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+      res.setHeader("Vary", "Origin");
+    } else {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+    }
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      String(req.headers["access-control-request-headers"] || "apikey, authorization, content-type, prefer, range, accept-profile, content-profile, x-client-info, x-supabase-api-version")
+    );
+    res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
+    if (req.method === "OPTIONS") {
+      return res.status(204).end();
+    }
+
+    const strippedPath = req.originalUrl.replace(/^\/sb(?=\/|\?|$)/, "") || "/";
+    if (!strippedPath.startsWith("/rest/v1/") && !strippedPath.startsWith("/auth/v1/")) {
+      return res.status(404).json({ error: "Unsupported proxy path" });
+    }
+
+    const baseSupabaseUrl = (
+      process.env.VITE_SUPABASE_URL ||
+      process.env.SUPABASE_URL ||
+      DEFAULT_SUPABASE_URL
+    ).replace(/\/+$/, "");
+
+    try {
+      const forwardHeaders: Record<string, string> = {};
+      for (const key of [
+        "apikey",
+        "authorization",
+        "content-type",
+        "accept",
+        "prefer",
+        "range",
+        "accept-profile",
+        "content-profile",
+        "x-client-info",
+        "x-supabase-api-version",
+        "if-none-match",
+        "if-modified-since",
+      ]) {
+        const val = req.headers[key];
+        if (typeof val === "string" && val.length > 0) {
+          forwardHeaders[key] = val;
+        }
+      }
+
+      let rawBody: Buffer | undefined;
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        if ((req as any)._body && req.body !== undefined) {
+          rawBody = Buffer.isBuffer(req.body)
+            ? req.body
+            : Buffer.from(typeof req.body === "string" ? req.body : JSON.stringify(req.body), "utf8");
+        } else {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          if (chunks.length > 0) {
+            rawBody = Buffer.concat(chunks);
+          }
+        }
+      }
+
+      const upstream = await fetch(`${baseSupabaseUrl}${strippedPath}`, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: rawBody,
+      });
+
+      res.status(upstream.status);
+      for (const h of [
+        "content-type",
+        "content-range",
+        "location",
+        "www-authenticate",
+        "cache-control",
+        "x-supabase-api-version",
+      ]) {
+        const v = upstream.headers.get(h);
+        if (v) res.setHeader(h, v);
+      }
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      return res.send(buf);
+    } catch (err: any) {
+      return res.status(502).json({
+        error: "Supabase proxy error",
+        message: err?.message || "Failed to reach Supabase upstream",
+      });
+    }
+  });
+
   // Preserve pre-parsed request bodies injected by serverless platforms (e.g. Vercel)
   app.use((req: any, _res, next) => {
     if (req.body !== undefined && !req._body) {
@@ -585,15 +682,17 @@ export async function createExpressApp(): Promise<express.Express> {
 
   async function verifyQuizHistoryUser(
     req: express.Request
-  ): Promise<{ userId: string | null; supabase: any | null; userMeta: Record<string, any> }> {
+  ): Promise<{ userId: string | null; userEmail?: string; supabase: any | null; userMeta: Record<string, any> }> {
     const authHeader = req.headers.authorization;
     const supabase = getSupabaseServerClient(authHeader);
     if (supabase && authHeader && authHeader.startsWith("Bearer ")) {
       try {
-        const { data, error } = await supabase.auth.getUser();
+        const jwt = authHeader.replace(/^Bearer\s+/i, "").trim();
+        const { data, error } = await supabase.auth.getUser(jwt || undefined);
         if (!error && data?.user?.id) {
           return {
             userId: String(data.user.id),
+            userEmail: data.user.email || "",
             supabase,
             userMeta: data.user.user_metadata || {},
           };
@@ -680,7 +779,7 @@ export async function createExpressApp(): Promise<express.Express> {
   app.post("/api/quizzes/history", async (req, res) => {
     res.setHeader("Content-Type", "application/json");
     try {
-      const { userId, supabase } = await verifyQuizHistoryUser(req);
+      const { userId, userEmail, supabase, userMeta } = await verifyQuizHistoryUser(req);
       if (!userId) {
         return res.status(401).json({
           success: false,
@@ -705,15 +804,53 @@ export async function createExpressApp(): Promise<express.Express> {
       serverQuizHistoryStore.set(userId, sanitized);
 
       if (supabase) {
+        // Store quiz history inside public.profiles.onboarding_data (not auth user_metadata)
+        // so the Supabase JWT never bloats past Cloudflare's HTTP header limit.
+        let savedToProfile = false;
         try {
-          const compact = sanitized.slice(0, 15);
-          await supabase.auth.updateUser({
-            data: {
-              quiz_history_v1: compact,
-              quiz_history_updated_at: new Date().toISOString(),
-            },
-          });
+          const { data: profRow } = await supabase
+            .from("profiles")
+            .select("onboarding_data")
+            .eq("id", userId)
+            .maybeSingle();
+          const prevOnboarding =
+            profRow?.onboarding_data && typeof profRow.onboarding_data === "object"
+              ? profRow.onboarding_data
+              : {};
+          const mergedOnboarding = {
+            ...prevOnboarding,
+            quiz_history_v1: sanitized,
+            quiz_history_updated_at: new Date().toISOString(),
+          };
+          const { data: updatedRow, error: updErr } = await supabase
+            .from("profiles")
+            .update({ onboarding_data: mergedOnboarding, updated_at: new Date().toISOString() })
+            .eq("id", userId)
+            .select("id")
+            .maybeSingle();
+          if (!updErr && updatedRow?.id) {
+            savedToProfile = true;
+          } else {
+            const { error: upsertErr } = await supabase.from("profiles").upsert({
+              id: userId,
+              email: userEmail || "",
+              onboarding_data: mergedOnboarding,
+              updated_at: new Date().toISOString(),
+            });
+            if (!upsertErr) savedToProfile = true;
+          }
         } catch {}
+
+        if (savedToProfile && Array.isArray(userMeta?.quiz_history_v1)) {
+          try {
+            await supabase.auth.updateUser({
+              data: {
+                quiz_history_v1: null,
+                quiz_history_updated_at: new Date().toISOString(),
+              },
+            });
+          } catch {}
+        }
       }
 
       return res.json({ success: true, userId, sessions: sanitized });

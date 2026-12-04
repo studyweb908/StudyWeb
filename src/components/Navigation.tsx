@@ -974,7 +974,7 @@ export default function Navigation() {
                                     data: {
                                       full_name: resolvedName,
                                       name: resolvedName,
-                                      avatar_url: profilePic || null,
+                                      avatar_url: profilePic && profilePic.length <= 450 ? profilePic : null,
                                       account_deleted: false,
                                       deleted_at: null,
                                       onboarding_completed: false,

@@ -10,11 +10,15 @@
   },
   "rewrites": [
     {
+      "source": "/sb/:path*",
+      "destination": "https://fzutrlzeyystbaiueker.supabase.co/:path*"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index?__vercel_path=$1"
     },
     {
-      "source": "/((?!assets/|api/|.*\\.[\\w]+$).*)",
+      "source": "/((?!assets/|api/|sb/|.*\\.[\\w]+$).*)",
       "destination": "/index.html"
     }
   ],

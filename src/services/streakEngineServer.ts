@@ -101,7 +101,7 @@ const DEFAULT_SUPABASE_KEY =
   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6dXRybHpleXlzdGJhaXVla2VyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODMzOTg1MDMsImV4cCI6MjA5ODk3NDUwM30.usJ97CqSdQOAhYC8nXGvKg42xiKrjsmlJiGSTIYSLF4";
 
 function sanitizeBearerHeader(authHeader?: string): string | undefined {
-  if (!authHeader || typeof authHeader !== "string" || authHeader.length >= 4000) return undefined;
+  if (!authHeader || typeof authHeader !== "string" || authHeader.length >= 48000) return undefined;
   if (process.env.SUPABASE_SERVICE_ROLE_KEY) return undefined;
   const trimmed = authHeader.trim();
   const token = trimmed.replace(/^Bearer\s+/i, "").trim();

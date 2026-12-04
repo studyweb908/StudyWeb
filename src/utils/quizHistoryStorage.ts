@@ -588,30 +588,18 @@ export function syncQuizHistoryToCloud(sessions: SavedQuizSession[], immediate =
     if (!supabase) return;
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session?.user?.id) return;
+      if (!session?.user?.id || !session.access_token) return;
       const uid = session.user.id;
       const compact = compactSessionsForCloud(sessions, uid);
-      const serialized = JSON.stringify(compact);
-      const safePayload = serialized.length > 48_000 ? compact.slice(0, 8) : compact;
 
-      await Promise.allSettled([
-        session.access_token
-          ? fetch('/api/quizzes/history', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${session.access_token}`
-              },
-              body: JSON.stringify({ sessions: safePayload })
-            })
-          : Promise.resolve(),
-        supabase.auth.updateUser({
-          data: {
-            quiz_history_v1: safePayload,
-            quiz_history_updated_at: new Date().toISOString()
-          }
-        })
-      ]);
+      await fetch('/api/quizzes/history', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`
+        },
+        body: JSON.stringify({ sessions: compact })
+      });
     } catch (err) {
       console.debug('[QuizHistoryStorage] Cloud sync notice:', err);
     }

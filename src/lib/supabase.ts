@@ -26,8 +26,30 @@ export const supabase = supabaseUrl && supabaseAnonKey
       },
       global: {
         fetch: (input: RequestInfo | URL, init?: RequestInit) => {
-          // Omit cookies on cross-origin Supabase requests; sessions live in localStorage ('studyweb-auth')
-          return fetch(input, {
+          // Route browser /rest/v1/* and /auth/v1/* calls through same-origin /sb proxy to prevent CORS blocks
+          let resolvedInput = input;
+          if (typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol)) {
+            const rawUrl =
+              typeof input === 'string'
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            try {
+              const parsed = new URL(rawUrl);
+              const targetBase = new URL(supabaseUrl);
+              if (
+                parsed.origin === targetBase.origin &&
+                targetBase.origin === DEFAULT_SUPABASE_URL &&
+                (parsed.pathname.startsWith('/rest/v1/') || parsed.pathname.startsWith('/auth/v1/'))
+              ) {
+                const proxiedUrl = `${window.location.origin}/sb${parsed.pathname}${parsed.search}`;
+                resolvedInput = input instanceof Request ? new Request(proxiedUrl, input) : proxiedUrl;
+              }
+            } catch {}
+          }
+          // Omit cookies on Supabase requests; sessions live in localStorage ('studyweb-auth')
+          return fetch(resolvedInput, {
             ...init,
             credentials: 'omit'
           });

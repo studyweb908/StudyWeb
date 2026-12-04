@@ -398,6 +398,7 @@ class StudyTrackerManager {
   private lastServerHeartbeatAt: number = 0;
   private broadcastChannel: BroadcastChannel | null = null;
   private lastCrossTabTickAt: number = 0;
+  private profilesSupportsExtendedCols: boolean = true;
 
   private memoryStats: StudyStats = {
     totalSeconds: 0,
@@ -2102,46 +2103,43 @@ class StudyTrackerManager {
       );
       const effectiveTotalSecs = Math.max(totalStudySecs, statsSummary.totalStudyMinutes * 60, this.memoryStats.todaySeconds);
       const nowIso = new Date().toISOString();
+      let syncedProfile = false;
 
-      const { error: profErr } = await supabase
-        .from('profiles')
-        .update({
-          study_hours: todayHoursLogged,
-          total_study_seconds: effectiveTotalSecs,
-          streak: streakVal,
-          longest_streak: Math.max(this.memoryStats.longestStreak, streakVal),
-          daily_goal_minutes: this.dailyGoalMinutes,
-          updated_at: nowIso,
-        })
-        .eq('id', uid);
-
-      if (profErr) {
-        const { error: fallbackProfErr } = await supabase
+      if (this.profilesSupportsExtendedCols) {
+        const { error: profErr } = await supabase
           .from('profiles')
           .update({
             study_hours: todayHoursLogged,
-            streak_days: streakVal,
+            total_study_seconds: effectiveTotalSecs,
+            streak: streakVal,
+            longest_streak: Math.max(this.memoryStats.longestStreak, streakVal),
             daily_goal_minutes: this.dailyGoalMinutes,
             updated_at: nowIso,
           })
           .eq('id', uid);
-        if (fallbackProfErr) {
-          await supabase
-            .from('profiles')
-            .update({
-              study_hours: todayHoursLogged,
-              updated_at: nowIso,
-            })
-            .eq('id', uid);
+        if (!profErr) {
+          syncedProfile = true;
+        } else {
+          this.profilesSupportsExtendedCols = false;
         }
+      }
+
+      if (!syncedProfile) {
+        await supabase
+          .from('profiles')
+          .update({
+            daily_goal_minutes: this.dailyGoalMinutes,
+            updated_at: nowIso,
+          })
+          .eq('id', uid);
       }
 
       const now = Date.now();
       if (isMilestone || now - this.lastAuthMetaSyncAt >= 60_000) {
         this.lastAuthMetaSyncAt = now;
-        // Keep compact dailyHistory for last 30 days in user_metadata as redundant backup across logins
+        // Keep compact dailyHistory (last 14 days) & bounded keys in user_metadata so JWT stays small
         const compactHistory: Record<string, { completedSeconds: number; targetMinutes: number; qualified: boolean }> = {};
-        const sortedHistoryKeys = Object.keys(this.memoryStats.dailyHistory || {}).sort().slice(-30);
+        const sortedHistoryKeys = Object.keys(this.memoryStats.dailyHistory || {}).sort().slice(-14);
         for (const k of sortedHistoryKeys) {
           const entry = this.memoryStats.dailyHistory![k];
           if (entry && (entry.completedSeconds > 0 || entry.qualified)) {
@@ -2151,6 +2149,12 @@ class StudyTrackerManager {
               qualified: entry.qualified,
             };
           }
+        }
+        const compactTargets: Record<string, number> = {};
+        for (const [k, v] of Object.entries(this.memoryStats.historicalTargets || {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .slice(-30)) {
+          compactTargets[k] = v;
         }
         await supabase.auth.updateUser({
           data: {
@@ -2163,9 +2167,9 @@ class StudyTrackerManager {
               dailyGoalMinutes: this.dailyGoalMinutes,
               completedRoutineDates: (
                 this.memoryStats.completedRoutineDates || []
-              ).slice(-365),
-              celebratedDates: (this.memoryStats.celebratedDates || []).slice(-60),
-              historicalTargets: this.memoryStats.historicalTargets || {},
+              ).slice(-90),
+              celebratedDates: (this.memoryStats.celebratedDates || []).slice(-30),
+              historicalTargets: compactTargets,
               dailyHistory: compactHistory,
               soundEnabled: this.memoryStats.soundEnabled,
               animationsEnabled: this.memoryStats.animationsEnabled,

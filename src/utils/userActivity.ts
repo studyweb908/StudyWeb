@@ -88,10 +88,10 @@ export function syncUserActivitiesToCloud(activities: StoredActivityRecord[], im
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session?.user) return;
-      const compact = activities.slice(0, 30).map((a) => ({
+      const compact = activities.slice(0, 10).map((a) => ({
         id: String(a.id || `act-${a.timestamp}`),
-        title: String(a.title || '').slice(0, 120),
-        detail: String(a.detail || '').slice(0, 160),
+        title: String(a.title || '').slice(0, 80),
+        detail: String(a.detail || '').slice(0, 100),
         timestamp: Number(a.timestamp) || Date.now(),
         iconType: a.iconType || 'workspace'
       }));
