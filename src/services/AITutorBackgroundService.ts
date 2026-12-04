@@ -303,7 +303,7 @@ class AITutorBackgroundManager {
               if (postRes.status === 401 || postRes.status === 403 || postRes.status === 503) {
                 shouldSkipGetFallback = true;
               }
-              console.error('[AI Tutor Error][POST /api/ai-tutor]', {
+              console.warn('[AI Tutor][POST /api/ai-tutor]', {
                 code: errCode,
                 status: postRes.status,
                 message: parsed?.error || postRes.statusText
@@ -316,7 +316,7 @@ class AITutorBackgroundManager {
             const errCode = `HTTP_${postRes.status}`;
             lastErrorCode = errCode;
             lastErrorText = `[${errCode}] Server returned status ${postRes.status}`;
-            console.error('[AI Tutor Error][POST /api/ai-tutor]', {
+            console.warn('[AI Tutor][POST /api/ai-tutor]', {
               code: errCode,
               status: postRes.status
             });
@@ -325,10 +325,9 @@ class AITutorBackgroundManager {
           const errCode = err?.code || 'NETWORK_ERR';
           lastErrorCode = errCode;
           lastErrorText = `[${errCode}] ${err?.message || 'Network connection error'}`;
-          console.error(`[AI Tutor Error] POST attempt ${attempt + 1} failed:`, {
+          console.warn(`[AI Tutor] POST attempt ${attempt + 1} failed:`, {
             code: errCode,
-            message: err?.message,
-            error: err
+            message: err?.message
           });
         }
       }
@@ -369,7 +368,7 @@ class AITutorBackgroundManager {
             }
           }
         } catch (err) {
-          console.error('[AI Tutor Error] Secondary GET attempt failed:', err);
+          console.warn('[AI Tutor] Secondary GET attempt failed:', err);
         }
       }
 

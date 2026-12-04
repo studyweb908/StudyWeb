@@ -25,10 +25,20 @@ export function cleanRawKey(raw: unknown): string {
     .trim();
 }
 
+const rejectedRuntimeGeminiKeys = new Set<string>();
+
+export function markGeminiApiKeyRejected(raw: unknown): void {
+  const cleaned = cleanRawKey(raw);
+  if (cleaned) {
+    rejectedRuntimeGeminiKeys.add(cleaned);
+  }
+}
+
 export function isValidGeminiApiKeyCandidate(raw: unknown): raw is string {
   const trimmed = cleanRawKey(raw);
   if (trimmed.length < 20) return false;
   if (/\s/.test(trimmed)) return false;
+  if (rejectedRuntimeGeminiKeys.has(trimmed)) return false;
   if (
     trimmed === "MY_GEMINI_API_KEY" ||
     trimmed === "YOUR_GEMINI_API_KEY" ||

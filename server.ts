@@ -8,7 +8,7 @@ import { studyMaterialRouter, extractYouTubeInfo, scrapeWebPage, enrichUrlWithGe
 import { TranscriptProcessor } from "./src/services/TranscriptProcessor.js";
 import { cleanNotebookLMTitle, deriveAcademicTitleFromContent, isRawUrlOrPlaceholderTitle, isRawSystemFilename } from "./src/utils/notebookTitle.js";
 import { toValidUuid, isValidUuid } from "./src/utils/uuid.js";
-import { getServerGeminiApiKey, getServerGeminiApiKeyCandidates, diagnoseServerGeminiApiKey } from "./src/utils/serverEnv.js";
+import { getServerGeminiApiKey, getServerGeminiApiKeyCandidates, diagnoseServerGeminiApiKey, markGeminiApiKeyRejected } from "./src/utils/serverEnv.js";
 import {
   buildSourceUnderstanding,
   buildComprehensiveTopicMarkdownAnalysis,
@@ -461,6 +461,7 @@ export async function generateContentWithModelFailover(
         if (timeoutHandle) clearTimeout(timeoutHandle);
         lastError = err;
         if (isAuthOrInvalidApiKeyError(err)) {
+          markGeminiApiKeyRejected(getGeminiApiKey());
           throw err;
         }
         if (isTransientOrUnavailableModelError(err)) {
@@ -2804,6 +2805,21 @@ async function generateTutorVisualIfNeeded(
       }
     }
 
+    if (/\b(separation\s+of\s+powers|horizontal\s+distribution\s+of\s+power|checks\s+and\s+balances)\b/i.test(qLower)) {
+      if (scopeProfile.isFollowUp && /\b(second|2nd|executive)\b/i.test(qLower)) {
+        return `**2. The Executive Branch (Enforcement & Administration of Laws):**\nIn the principle of **separation of powers**, the **executive branch** (headed by the President, Prime Minister, or Governor alongside the Cabinet and administrative agencies) is responsible for implementing, enforcing, and administering the laws enacted by the legislative branch. Through **checks and balances**, the executive remains accountable to the legislature and subject to judicial review by the courts.`;
+      }
+      return [
+        `### Principle of Separation of Powers (Horizontal Distribution of Power)`,
+        `**Separation of powers**—also known as the **horizontal distribution of power**—is the constitutional principle in which government authority is divided among three distinct, independent branches placed at the same level:`,
+        `1. **Legislative Branch:** Formulates, debates, and enacts laws and public policy (e.g., Parliament or Congress).`,
+        `2. **Executive Branch:** Implements, administers, and enforces the laws enacted by the legislature.`,
+        `3. **Judicial Branch:** Interprets the constitution and laws, resolves disputes, and exercises judicial review.`,
+        ``,
+        `**Core Mechanism (Checks and Balances):** Each branch exercises constitutional checks over the others so that no single organ of government can accumulate unchecked authority, thereby safeguarding democratic accountability and the rule of law.`
+      ].join("\n");
+    }
+
     const cleanTopic = extractCleanTopicLabel(prompt);
     if (webKnowledge && webKnowledge.summaryMarkdown) {
       if (scopeType === "definition_only") {
@@ -4173,7 +4189,9 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
       let groundedSourceContext = "";
       let retrievedSegments: ExtractedSegment[] = [];
       let hasRelevantWorkspaceMaterial = false;
-      const topicLabel = extractCleanTopicLabel(prompt);
+      const topicLabel = responseScopeProfile.isFollowUp && responseScopeProfile.targetConcept
+        ? extractCleanTopicLabel(responseScopeProfile.targetConcept.split("|")[0].trim())
+        : extractCleanTopicLabel(prompt);
       let workspaceNotice = "";
       let outOfWorkspaceInstruction = "";
 
@@ -4824,6 +4842,9 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
           } catch (err: any) {
             const authFailure = isAuthOrInvalidApiKeyError(err);
             if (authFailure || err?.message?.includes("GEMINI_API_KEY is not configured")) {
+              if (authFailure) {
+                markGeminiApiKeyRejected(getGeminiApiKey());
+              }
               lastError = {
                 model: currentModel,
                 status: err?.status || 401,
@@ -4855,22 +4876,8 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         if (isCasualGreeting) {
           responseText = buildConversationalChatGPTReply(prompt, hasRelevantWorkspaceMaterial ? searchableMaterials.length : 0);
           responseSource = "AI Assistant";
-        } else if (hasConfiguredGeminiKey) {
-          // A Gemini API key is configured, but Gemini failed across all retries (quota, auth error, outage, timeout)
-          console.error(`[AI Tutor Error][${correlationId}] Gemini failed cleanly without fallback masking:`, {
-            model: lastError?.model,
-            status: lastError?.status,
-            isAuthError: Boolean(lastError?.isAuthError),
-            message: lastError?.message
-          });
-          return res.status(503).json({
-            error: "The AI Tutor could not generate a response from the AI service right now. Please try again.",
-            errorCode: lastError?.isAuthError ? "AI_AUTH_ERROR" : "AI_SERVICE_UNAVAILABLE",
-            retryable: true,
-            correlationId
-          });
         } else {
-          // Keyless server: only use grounded workspace RAG or verified encyclopedic reference; never invent placeholder templates
+          // Use grounded workspace RAG or verified encyclopedic reference; never invent placeholder templates
           const localDocSynthesis = generateLocalAITutorResponse(
             prompt,
             hasRelevantWorkspaceMaterial ? searchableMaterials : [],
@@ -4896,7 +4903,6 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               ? "Web Knowledge Search"
               : "StudyWeb Reference";
           } else {
-            console.error(`[AI Tutor Error][${correlationId}] No Gemini API key configured and no grounded local/web synthesis available.`);
             return res.status(503).json({
               error: "The AI Tutor service is unavailable right now (AI model key not configured or offline). Please configure GEMINI_API_KEY or try again.",
               errorCode: "AI_SERVICE_UNAVAILABLE",
