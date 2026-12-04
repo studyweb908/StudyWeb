@@ -812,38 +812,53 @@ export default function AITutorWorkspace() {
             quizzesCount: (ws.quizzes || []).length
           }));
 
-      const response = await fetch("/api/ai-tutor", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          prompt: textToSend || `Please analyze my attached documents: ${attachedFiles.map(f => f.name).join(', ')}`,
-          history,
-          persona: 'plain_english',
-          deepResearch,
-          citationMode,
-          workspaceId: targetWsId,
-          workspaceName: isGeneralMode ? 'General Study' : (activeWorkspace?.name || 'Workspace'),
-          tutorMode: isGeneralMode ? 'general' : 'workspace',
-          userId: activeUserId || undefined,
-          attachedFiles: combinedFiles,
-          allWorkspaces: compactAllWorkspaces,
-          model: selectedModel
-        })
+      const payloadBody = JSON.stringify({
+        prompt: textToSend || `Please analyze my attached documents: ${attachedFiles.map(f => f.name).join(', ')}`,
+        history,
+        persona: 'plain_english',
+        deepResearch,
+        citationMode,
+        workspaceId: targetWsId,
+        workspaceName: isGeneralMode ? 'General Study' : (activeWorkspace?.name || 'Workspace'),
+        tutorMode: isGeneralMode ? 'general' : 'workspace',
+        userId: activeUserId || undefined,
+        attachedFiles: combinedFiles,
+        allWorkspaces: compactAllWorkspaces,
+        model: selectedModel
       });
 
+      const reqHeaders: Record<string, string> = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        ...(activeUserId ? { "x-studyweb-user-id": activeUserId } : {})
+      };
+
+      let response: Response | null = null;
       let data: any = null;
-      const contentType = response.headers.get("content-type") || "";
-      if (contentType.includes("application/json")) {
-        data = await response.json().catch(() => null);
-      } else {
-        await response.text().catch(() => "");
+      for (const endpoint of ["/api/ai-tutor", "/api/ai-tutor-proxy"]) {
+        try {
+          response = await fetch(endpoint, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: reqHeaders,
+            body: payloadBody
+          });
+          const contentType = response.headers.get("content-type") || "";
+          if (contentType.includes("application/json")) {
+            data = await response.json().catch(() => null);
+            if (response.ok && data && (data.reply || data.text)) {
+              break;
+            }
+          } else {
+            await response.text().catch(() => "");
+          }
+        } catch {
+          // try next server-side proxy route
+        }
       }
 
-      if (!response.ok || !data) {
-        const errCode = data?.errorCode || `HTTP_${response.status}`;
+      if (!response || !response.ok || !data) {
+        const errCode = data?.errorCode || `HTTP_${response?.status || 503}`;
         const errDetail = data?.error || data?.message || "Service unavailable. Please try again.";
         const errorWithCode: any = new Error(`[${errCode}] ${errDetail}`);
         errorWithCode.code = errCode;
@@ -877,8 +892,8 @@ export default function AITutorWorkspace() {
       const cleanError = error?.message && !error.message.includes("<!doctype") && !error.message.includes("<html")
         ? error.message
         : `[${errCode}] Server connection issue`;
-      console.error("[AI Tutor Error]", { code: errCode, message: cleanError, error });
-      (window as any).showToast?.(cleanError, 'error', 5500, 'AI Tutor Error');
+      console.warn("[AI Tutor Notice]", { code: errCode, message: cleanError });
+      (window as any).showToast?.(cleanError, 'error', 5500, 'AI Tutor Notice');
 
       const aiMsg: Message = {
         id: (Date.now() + 1).toString(),

@@ -37,6 +37,7 @@ export const supabase = supabaseUrl && supabaseAnonKey
                 ? input.toString()
                 : input.url;
 
+          let serverApiProxyUrl = '';
           if (typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol)) {
             try {
               const parsed = new URL(rawUrl);
@@ -45,9 +46,12 @@ export const supabase = supabaseUrl && supabaseAnonKey
               if (
                 parsed.origin === targetBase.origin &&
                 targetBase.origin === DEFAULT_SUPABASE_URL &&
-                (parsed.pathname.startsWith('/rest/v1/') || parsed.pathname.startsWith('/auth/v1/'))
+                (parsed.pathname.startsWith('/rest/v1/') ||
+                  parsed.pathname.startsWith('/auth/v1/') ||
+                  parsed.pathname.startsWith('/functions/v1/'))
               ) {
                 const proxiedUrl = `${window.location.origin}/sb${parsed.pathname}${parsed.search}`;
+                serverApiProxyUrl = `${window.location.origin}/api/supabase-proxy${parsed.pathname}${parsed.search}`;
                 resolvedInput = input instanceof Request ? new Request(proxiedUrl, input) : proxiedUrl;
                 isSameOriginProxy = true;
               }
@@ -65,34 +69,21 @@ export const supabase = supabaseUrl && supabaseAnonKey
             });
           };
 
-          try {
-            // Use 'same-origin' on /sb proxy so AI Studio Cloud Run proxy receives its required auth cookie;
-            // server.ts /sb handler strips cookies before forwarding to Supabase.
-            const res = await fetch(resolvedInput, {
-              ...init,
-              credentials: isSameOriginProxy ? 'same-origin' : 'omit'
-            });
-
-            const ct = (res.headers.get('content-type') || '').toLowerCase();
-            if (ct.includes('text/html')) {
-              // If same-origin proxy returned an HTML cookie-check page, try direct Supabase URL with credentials omitted
-              if (isSameOriginProxy) {
-                try {
-                  const directRes = await fetch(rawUrl, {
-                    ...init,
-                    credentials: 'omit'
-                  });
-                  const directCt = (directRes.headers.get('content-type') || '').toLowerCase();
-                  if (!directCt.includes('text/html')) {
-                    return directRes;
-                  }
-                } catch {}
-              }
-              return buildSafeJsonFallback();
+          const tryFallbacks = async (): Promise<Response> => {
+            if (isSameOriginProxy && serverApiProxyUrl) {
+              try {
+                const apiProxyInput =
+                  input instanceof Request ? new Request(serverApiProxyUrl, input) : serverApiProxyUrl;
+                const apiRes = await fetch(apiProxyInput, {
+                  ...init,
+                  credentials: 'same-origin'
+                });
+                const apiCt = (apiRes.headers.get('content-type') || '').toLowerCase();
+                if (!apiCt.includes('text/html')) {
+                  return apiRes;
+                }
+              } catch {}
             }
-
-            return res;
-          } catch (err) {
             if (isSameOriginProxy) {
               try {
                 const directRes = await fetch(rawUrl, {
@@ -106,6 +97,24 @@ export const supabase = supabaseUrl && supabaseAnonKey
               } catch {}
             }
             return buildSafeJsonFallback();
+          };
+
+          try {
+            // Use 'same-origin' on /sb proxy so AI Studio Cloud Run proxy receives its required auth cookie;
+            // server.ts /sb handler strips cookies before forwarding to Supabase.
+            const res = await fetch(resolvedInput, {
+              ...init,
+              credentials: isSameOriginProxy ? 'same-origin' : 'omit'
+            });
+
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('text/html')) {
+              return await tryFallbacks();
+            }
+
+            return res;
+          } catch {
+            return await tryFallbacks();
           }
         }
       }

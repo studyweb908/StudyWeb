@@ -24,6 +24,40 @@
   ],
   "headers": [
     {
+      "source": "/api/(.*)",
+      "headers": [
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        },
+        {
+          "key": "Access-Control-Allow-Methods",
+          "value": "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS"
+        },
+        {
+          "key": "Access-Control-Allow-Headers",
+          "value": "authorization, x-client-info, apikey, content-type, x-studyweb-user-id, prefer, range, accept-profile, content-profile, x-supabase-api-version"
+        }
+      ]
+    },
+    {
+      "source": "/sb/(.*)",
+      "headers": [
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        },
+        {
+          "key": "Access-Control-Allow-Methods",
+          "value": "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS"
+        },
+        {
+          "key": "Access-Control-Allow-Headers",
+          "value": "authorization, x-client-info, apikey, content-type, x-studyweb-user-id, prefer, range, accept-profile, content-profile, x-supabase-api-version"
+        }
+      ]
+    },
+    {
       "source": "/favicon.ico",
       "headers": [
         {

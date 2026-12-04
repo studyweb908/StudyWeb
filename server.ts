@@ -487,11 +487,34 @@ export async function createExpressApp(): Promise<express.Express> {
   cachedExpressAppPromise = (async () => {
   const app = express();
 
-  // Standard baseline security headers
+  // Standard baseline security & CORS headers for /api/* and /sb/*
   app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
+
+    if (req.path.startsWith("/api/") || req.path.startsWith("/sb")) {
+      const reqOrigin = req.headers.origin;
+      if (reqOrigin) {
+        res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+        res.setHeader("Vary", "Origin");
+      } else {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+      }
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        String(
+          req.headers["access-control-request-headers"] ||
+            "authorization, x-client-info, apikey, content-type, x-studyweb-user-id, prefer, range, accept-profile, content-profile, x-supabase-api-version"
+        )
+      );
+      res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
+      res.setHeader("Access-Control-Expose-Headers", "content-range, x-supabase-api-version");
+      if (req.method === "OPTIONS") {
+        return res.status(204).end();
+      }
+    }
+
     if (req.path.startsWith("/api/")) {
       const clientIp = (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.ip || "local";
       if (!checkRateLimit(clientIp, 600, 60_000)) {
@@ -501,8 +524,8 @@ export async function createExpressApp(): Promise<express.Express> {
     next();
   });
 
-  // Same-origin Supabase REST/Auth proxy for local/self-hosted environments (Vercel uses /sb rewrite in vercel.json)
-  app.use("/sb", async (req, res) => {
+  // Same-origin & server-side Supabase REST/Auth/Edge-Functions proxy (/sb and /api/supabase-proxy)
+  app.use(["/sb", "/api/supabase-proxy", "/api/sb"], async (req, res) => {
     const reqOrigin = req.headers.origin;
     if (reqOrigin) {
       res.setHeader("Access-Control-Allow-Origin", reqOrigin);
@@ -512,15 +535,20 @@ export async function createExpressApp(): Promise<express.Express> {
     }
     res.setHeader(
       "Access-Control-Allow-Headers",
-      String(req.headers["access-control-request-headers"] || "apikey, authorization, content-type, prefer, range, accept-profile, content-profile, x-client-info, x-supabase-api-version")
+      String(req.headers["access-control-request-headers"] || "apikey, authorization, content-type, prefer, range, accept-profile, content-profile, x-client-info, x-supabase-api-version, x-studyweb-user-id")
     );
     res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
     if (req.method === "OPTIONS") {
       return res.status(204).end();
     }
 
-    const strippedPath = req.originalUrl.replace(/^\/sb(?=\/|\?|$)/, "") || "/";
-    if (!strippedPath.startsWith("/rest/v1/") && !strippedPath.startsWith("/auth/v1/")) {
+    const strippedPath =
+      req.originalUrl.replace(/^\/(?:api\/supabase-proxy|api\/sb|sb)(?=\/|\?|$)/, "") || "/";
+    if (
+      !strippedPath.startsWith("/rest/v1/") &&
+      !strippedPath.startsWith("/auth/v1/") &&
+      !strippedPath.startsWith("/functions/v1/")
+    ) {
       return res.status(404).json({ error: "Unsupported proxy path" });
     }
 
@@ -3382,8 +3410,8 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
     }
   });
 
-  // API Route: AI Tutor Query via Google Gemini API (Multi-turn + Role Specialization + Model Routing)
-  app.all("/api/ai-tutor", async (req, res) => {
+  // API Route: AI Tutor Query via Server-Side Proxy (/api/ai-tutor & /api/ai-tutor-proxy)
+  app.all(["/api/ai-tutor", "/api/ai-tutor-proxy"], async (req, res) => {
     const correlationId = `tutor-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const routeStartTime = Date.now();
     res.setHeader("Content-Type", "application/json");

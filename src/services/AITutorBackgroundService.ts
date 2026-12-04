@@ -230,19 +230,19 @@ class AITutorBackgroundManager {
         FileUploadService.sanitizeBrowserCookies();
       } catch {}
 
-      // Ensure accessToken is fresh (not expired) before sending to backend
+      // Read stored accessToken synchronously from localStorage without making cross-origin browser auth refresh calls
       let freshAccessToken: string | undefined = accessToken || undefined;
       try {
-        const { supabase } = await import('../lib/supabase');
-        if (supabase) {
-          const { data: { session } } = await supabase.auth.getSession();
-          if (session?.access_token) {
-            const isExpiringSoon = session.expires_at ? (session.expires_at * 1000 <= Date.now() + 30_000) : false;
-            if (isExpiringSoon) {
-              const { data: refreshed } = await supabase.auth.refreshSession();
-              freshAccessToken = refreshed.session?.access_token || undefined;
-            } else {
-              freshAccessToken = session.access_token;
+        if (!freshAccessToken && typeof window !== 'undefined') {
+          const rawAuth = localStorage.getItem('studyweb-auth');
+          if (rawAuth) {
+            const parsedAuth = JSON.parse(rawAuth);
+            const candidateToken =
+              parsedAuth?.access_token ||
+              parsedAuth?.currentSession?.access_token ||
+              parsedAuth?.session?.access_token;
+            if (typeof candidateToken === 'string' && candidateToken.trim()) {
+              freshAccessToken = candidateToken.trim();
             }
           }
         }
@@ -258,19 +258,26 @@ class AITutorBackgroundManager {
         }
       } catch {}
 
-      // Multi-attempt POST to /api/ai-tutor
-      for (let attempt = 0; attempt < 2 && !data; attempt++) {
+      const proxyEndpoints = ['/api/ai-tutor', '/api/ai-tutor-proxy'];
+
+      // Multi-attempt POST to server-side AI Tutor proxy routes
+      for (let attempt = 0; attempt < proxyEndpoints.length && !data; attempt++) {
         if (attempt > 0) {
-          await new Promise(resolve => setTimeout(resolve, 600));
+          await new Promise(resolve => setTimeout(resolve, 400));
         }
         try {
-          const postRes = await fetch('/api/ai-tutor', {
+          const endpoint = proxyEndpoints[attempt];
+          const reqHeaders: Record<string, string> = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+          };
+          if (userId) reqHeaders['x-studyweb-user-id'] = String(userId);
+          if (freshAccessToken) reqHeaders['Authorization'] = `Bearer ${freshAccessToken}`;
+
+          const postRes = await fetch(endpoint, {
             method: 'POST',
             credentials: 'same-origin',
-            headers: {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json'
-            },
+            headers: reqHeaders,
             body: JSON.stringify({
               prompt: userMsg.text,
               history,
@@ -323,7 +330,7 @@ class AITutorBackgroundManager {
         }
       }
 
-      // Secondary GET attempt ONLY for network/route errors, not explicit server AI failures
+      // Secondary GET attempt via server-side proxy ONLY for network/route errors
       if (!data && !shouldSkipGetFallback) {
         try {
           const params = new URLSearchParams({
@@ -339,10 +346,13 @@ class AITutorBackgroundManager {
             params.set('fileName', firstVideo.url);
           }
 
-          const getRes = await fetch(`/api/ai-tutor?${params.toString()}`, {
+          const getRes = await fetch(`/api/ai-tutor-proxy?${params.toString()}`, {
             method: 'GET',
             credentials: 'same-origin',
-            headers: { 'Accept': 'application/json' }
+            headers: {
+              'Accept': 'application/json',
+              ...(userId ? { 'x-studyweb-user-id': String(userId) } : {})
+            }
           });
 
           const contentType = getRes.headers.get('content-type') || '';
@@ -396,7 +406,7 @@ class AITutorBackgroundManager {
         }
       }
 
-      // If proxy cookie-check intercepted the request, synthesize a grounded response from workspace materials or live Wikipedia knowledge
+      // If proxy cookie-check intercepted the request, synthesize a grounded response from active workspace materials
       if ((!data || (!data.reply && !data.text)) && !isGreeting && lastErrorCode === 'PROXY_COOKIE_CHECK') {
         const usableFiles = compactAttachedFiles.filter((f: any) => f && (f.summary || f.transcription || (Array.isArray(f.highlights) && f.highlights.length > 0)));
         if (usableFiles.length > 0) {
@@ -410,22 +420,6 @@ class AITutorBackgroundManager {
             activeContextFiles: usableFiles.map((f: any) => f.name).filter(Boolean),
             followUpQuestions: rawFollowUps.slice(0, 3)
           };
-        } else {
-          try {
-            const wikiRes = await fetch(
-              `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(cleanSubject.replace(/\s+/g, '_'))}`,
-              { credentials: 'omit' }
-            );
-            if (wikiRes.ok) {
-              const wikiJson: any = await wikiRes.json().catch(() => null);
-              if (wikiJson?.extract && String(wikiJson.extract).length > 30) {
-                data = {
-                  reply: `### ${wikiJson.title || cleanSubject}\n\n${wikiJson.extract}`,
-                  followUpQuestions: rawFollowUps.slice(0, 3)
-                };
-              }
-            }
-          } catch {}
         }
       }
 

@@ -3,6 +3,25 @@ import { createExpressApp } from '../server.js';
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   try {
+    const origin = (req.headers?.origin as string) || '*';
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    if (origin !== '*') {
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      (req.headers?.['access-control-request-headers'] as string) ||
+        'authorization, x-client-info, apikey, content-type, x-studyweb-user-id, prefer, range, accept-profile, content-profile, x-supabase-api-version'
+    );
+    res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Expose-Headers', 'content-range, x-supabase-api-version');
+
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
     if (req.url) {
       const parsed = new URL(req.url, 'http://localhost');
       const vercelPath = parsed.searchParams.get('__vercel_path');
