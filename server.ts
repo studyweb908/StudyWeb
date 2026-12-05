@@ -3194,7 +3194,36 @@ async function generateTutorVisualIfNeeded(
     webCitations: Array<{ sourceName: string; page?: number; quote: string; url?: string }>;
   }
 
+  const webKnowledgeCache = new Map<string, { expiresAt: number; result: RealWebKnowledgeResult }>();
+
+  function hasInstantBuiltInTopicKnowledge(rawPrompt: string): boolean {
+    const trimmed = String(rawPrompt || "").trim();
+    const qLower = trimmed.toLowerCase();
+    return (
+      /^(?:explain\s+a\s+(?:complex|difficult)\s+concept\s+step\s+by\s+step|explain\s+a\s+concept\s+using\s+general\s+knowledge)$/i.test(trimmed) ||
+      /^summarize\s+key\s+ideas(?:\s+with\s+real-world\s+examples|\s+and\s+formulas\s+from\s+a\s+subject)?$/i.test(trimmed) ||
+      /^(?:create\s+a\s+study\s+plan|help\s+me\s+create\s+a\s+study\s+plan|study\s+plan\s+for\s+my\s+upcoming\s+exam)/i.test(trimmed) ||
+      /^break\s+down\s+a\s+difficult\s+math\s+or\s+science\s+problem$/i.test(trimmed) ||
+      /^what\s+are\s+the\s+most\s+important\s+exam\s+takeaways\s+from\s+this\??$/i.test(trimmed) ||
+      /^(?:create\s+\d+\s+practice\s+quiz\s+questions\s+on\s+a\s+topic|create\s+a\s+quick\s+practice\s+quiz\s+on\s+any\s+topic|create\s+a\s+quick\s+practice\s+quiz\s+on\s+a\s+topic|quiz\s+me\s+with\s+\d+\s+practice\s+questions\s+on\s+a\s+topic)$/i.test(trimmed) ||
+      /what\s+types\s+of\s+files\s+or\s+links\s+can\s+i\s+upload|how\s+do\s+i\s+attach\s+or\s+select\s+a\s+file/i.test(qLower) ||
+      /how\s+do\s+i\s+(?:deliver|summarize)\s+.*(?:60[\s-]*second|under\s+60\s+seconds).*interview/i.test(qLower) ||
+      /what\s+common\s+mistakes\s+do\s+candidates\s+make|what\s+real-world\s+scenario\s+or\s+edge-case\s+interview\s+question/i.test(qLower) ||
+      /\bquadratic\s+equations?\b|\bquadratic\s+formula\b/i.test(qLower) ||
+      /\breverse\b.*\blinked\s+list\b|\blinked\s+list\b.*\breverse\b/i.test(qLower) ||
+      /\bmachine\s+learning\b/i.test(qLower) ||
+      (/\bmitosis\b/i.test(qLower) && /\bmeiosis\b/i.test(qLower)) ||
+      /\bphotosynthesis\b/i.test(qLower) ||
+      /\bnewton'?s\s+second\s+law\b/i.test(qLower) ||
+      /\b(separation\s+of\s+powers|horizontal\s+distribution\s+of\s+power|checks\s+and\s+balances)\b/i.test(qLower)
+    );
+  }
+
   async function fetchRealWebKnowledge(topicLabel: string, rawPrompt: string): Promise<RealWebKnowledgeResult> {
+    if (hasInstantBuiltInTopicKnowledge(rawPrompt)) {
+      return { contextText: "", summaryMarkdown: "", webCitations: [] };
+    }
+
     const cleanTarget = extractCleanTopicLabel(topicLabel || rawPrompt || "");
     const queryTerm = (cleanTarget || topicLabel || rawPrompt || "").trim().replace(/[?!.]+$/g, "");
     if (!queryTerm) {
@@ -3208,6 +3237,12 @@ async function generateTutorVisualIfNeeded(
       )
     ) {
       return { contextText: "", summaryMarkdown: "", webCitations: [] };
+    }
+
+    const cacheKey = `${queryTerm.toLowerCase()}::${/\b(difference|compare|vs\.?|versus|define|meaning)\b/i.test(rawPrompt) ? rawPrompt.toLowerCase().trim() : ""}`;
+    const cached = webKnowledgeCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.result;
     }
 
     const wikiHeaders = {
@@ -3249,6 +3284,7 @@ async function generateTutorVisualIfNeeded(
         .filter((w) => w.length >= 3 && !pedagogicalStopWords.has(w));
     };
 
+    // Single-round-trip Wikipedia generator query (search + extract in ONE HTTP call)
     const fetchWikiArticleExtract = async (searchQuery: string): Promise<{
       title: string;
       extract: string;
@@ -3261,31 +3297,10 @@ async function generateTutorVisualIfNeeded(
         ? coreTokens.slice(0, 4).join(" ")
         : cleanQ;
 
-      const searchData: any = await fetch(
-        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(effectiveSearch)}&utf8=1&format=json&srlimit=4`,
-        { headers: wikiHeaders, signal: AbortSignal.timeout(3800) }
-      )
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null);
-
-      let hits: any[] = Array.isArray(searchData?.query?.search) ? searchData.query.search : [];
-      if (hits.length === 0 && coreTokens.length > 0 && effectiveSearch.toLowerCase() !== coreTokens.join(" ").toLowerCase()) {
-        const retryData: any = await fetch(
-          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(coreTokens.slice(0, 3).join(" "))}&utf8=1&format=json&srlimit=4`,
-          { headers: wikiHeaders, signal: AbortSignal.timeout(3500) }
-        )
-          .then((r) => (r.ok ? r.json() : null))
-          .catch(() => null);
-        if (Array.isArray(retryData?.query?.search)) {
-          hits = retryData.query.search;
-        }
-      }
-
       const isCandidateRelevant = (candidateTitle: string, candidateBody: string): boolean => {
         if (coreTokens.length === 0) return true;
         const combinedLower = `${candidateTitle} ${candidateBody}`.toLowerCase();
         const titleLower = candidateTitle.toLowerCase();
-        // Direct title match with any core subject token
         if (coreTokens.some((tok) => titleLower.includes(tok) || (tok.length >= 5 && titleLower.includes(tok.slice(0, tok.length - 2))))) {
           return true;
         }
@@ -3300,49 +3315,43 @@ async function generateTutorVisualIfNeeded(
         return matched.length >= Math.max(1, Math.ceil(coreTokens.length * 0.5));
       };
 
-      for (const hit of hits.slice(0, 3)) {
-        const candidateTitle = String(hit?.title || "").trim();
-        if (!candidateTitle) continue;
-        try {
+      const runSingleCallWikiGenerator = async (q: string) => {
+        const data: any = await fetch(
+          `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrlimit=3&prop=extracts|info&exintro=1&explaintext=1&inprop=url&redirects=1&format=json`,
+          { headers: wikiHeaders, signal: AbortSignal.timeout(1500) }
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null);
+        const pagesObj = data?.query?.pages;
+        if (!pagesObj || typeof pagesObj !== "object") return [];
+        return Object.values(pagesObj).sort((a: any, b: any) => (a?.index || 99) - (b?.index || 99));
+      };
+
+      let pages: any[] = await runSingleCallWikiGenerator(effectiveSearch);
+      if (pages.length === 0 && coreTokens.length > 0 && effectiveSearch.toLowerCase() !== coreTokens.join(" ").toLowerCase()) {
+        pages = await runSingleCallWikiGenerator(coreTokens.slice(0, 3).join(" "));
+      }
+
+      for (const page of pages) {
+        const candidateTitle = String(page?.title || "").trim();
+        const bestExtract = String(page?.extract || "").trim();
+        if (!candidateTitle || bestExtract.length <= 40) continue;
+        const isDisambiguation =
+          /\bmay refer to\s*:/i.test(bestExtract) ||
+          candidateTitle.toLowerCase().includes("(disambiguation)");
+        if (!isDisambiguation && isCandidateRelevant(candidateTitle, bestExtract)) {
           const slug = encodeURIComponent(candidateTitle.replace(/\s+/g, "_"));
-          const [summaryRes, fullIntroRes] = await Promise.all([
-            fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, {
-              headers: wikiHeaders,
-              signal: AbortSignal.timeout(3500)
-            }).catch(() => null),
-            fetch(
-              `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&redirects=1&titles=${encodeURIComponent(candidateTitle)}&format=json`,
-              { headers: wikiHeaders, signal: AbortSignal.timeout(3500) }
-            ).catch(() => null)
-          ]);
-
-          const wikiSummary: any = summaryRes && summaryRes.ok ? await summaryRes.json().catch(() => null) : null;
-          const fullIntroJson: any = fullIntroRes && fullIntroRes.ok ? await fullIntroRes.json().catch(() => null) : null;
-          const pagesObj = fullIntroJson?.query?.pages || {};
-          const firstPage: any = Object.values(pagesObj)[0] || null;
-          const introExtract = String(firstPage?.extract || "").trim();
-          const shortExtract = String(wikiSummary?.extract || "").trim();
-          const bestExtract = introExtract.length > shortExtract.length ? introExtract : shortExtract;
-          const isDisambiguation =
-            wikiSummary?.type === "disambiguation" ||
-            /\bmay refer to\s*:/i.test(bestExtract) ||
-            candidateTitle.toLowerCase().includes("(disambiguation)");
-
-          if (!isDisambiguation && bestExtract.length > 40 && isCandidateRelevant(candidateTitle, bestExtract)) {
-            const pageUrl = wikiSummary?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${slug}`;
-            const paragraphs = bestExtract
-              .split(/\n+/)
-              .map((p) => p.trim())
-              .filter((p) => p.length > 20)
-              .slice(0, 4);
-            return {
-              title: wikiSummary?.title || candidateTitle,
-              extract: paragraphs.join("\n\n"),
-              url: pageUrl
-            };
-          }
-        } catch {
-          // try next hit
+          const pageUrl = page?.fullurl || `https://en.wikipedia.org/wiki/${slug}`;
+          const paragraphs = bestExtract
+            .split(/\n+/)
+            .map((p: string) => p.trim())
+            .filter((p: string) => p.length > 20)
+            .slice(0, 4);
+          return {
+            title: candidateTitle,
+            extract: paragraphs.join("\n\n"),
+            url: pageUrl
+          };
         }
       }
       return null;
@@ -3382,11 +3391,13 @@ async function generateTutorVisualIfNeeded(
               url: artB.url
             });
           }
-          return {
+          const compResult = {
             contextText: contextChunks.join("\n\n"),
             summaryMarkdown: sections.join("\n\n"),
             webCitations
           };
+          webKnowledgeCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, result: compResult });
+          return compResult;
         }
       }
     }
@@ -3398,25 +3409,28 @@ async function generateTutorVisualIfNeeded(
 
     const coreSearchTerm = extractCoreSubjectTokens(queryTerm).join(" ") || queryTerm;
 
-    const [dictData, primaryArticle, ddgData] = await Promise.all([
+    const [dictData, primaryArticle] = await Promise.all([
       isExplicitDefinitionQuery
         ? fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(coreSearchTerm.toLowerCase())}`, {
             headers: wikiHeaders,
-            signal: AbortSignal.timeout(3500)
+            signal: AbortSignal.timeout(1400)
           })
             .then((r) => (r.ok ? r.json() : null))
             .catch(() => null)
         : Promise.resolve(null),
-      fetchWikiArticleExtract(queryTerm),
-      fetch(
-        `https://api.duckduckgo.com/?q=${encodeURIComponent(coreSearchTerm)}&format=json&no_html=1&skip_disambig=1`,
-        { headers: wikiHeaders, signal: AbortSignal.timeout(3800) }
-      )
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null)
+      fetchWikiArticleExtract(queryTerm)
     ]);
 
-    // 1. Dictionary / Word Meaning ONLY when the user explicitly asked for a word definition or meaning
+    // Only query DuckDuckGo as fallback when Wikipedia returned no article
+    const ddgData: any = !primaryArticle
+      ? await fetch(
+          `https://api.duckduckgo.com/?q=${encodeURIComponent(coreSearchTerm)}&format=json&no_html=1&skip_disambig=1`,
+          { headers: wikiHeaders, signal: AbortSignal.timeout(1400) }
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : null;
+
     if (isExplicitDefinitionQuery && Array.isArray(dictData) && dictData[0]) {
       const entry = dictData[0];
       const phonetic = entry.phonetic || entry.phonetics?.find((p: any) => p?.text)?.text || "";
@@ -3461,7 +3475,6 @@ async function generateTutorVisualIfNeeded(
       });
     }
 
-    // 3. DuckDuckGo Instant Answer & Related Context
     const ddgAbstract = String(ddgData?.AbstractText || "").trim();
     const ddgHeading = String(ddgData?.Heading || queryTerm).trim();
     const ddgUrl = String(ddgData?.AbstractURL || "").trim();
@@ -3480,27 +3493,13 @@ async function generateTutorVisualIfNeeded(
       });
     }
 
-    // 4. Add concise related concepts from DuckDuckGo RelatedTopics if helpful
-    const ddgTopics: string[] = [];
-    if (Array.isArray(ddgData?.RelatedTopics) && sections.length > 0) {
-      for (const rt of ddgData.RelatedTopics.slice(0, 6)) {
-        const text = String(rt?.Text || "").trim();
-        if (text && text.length > 25 && !text.toLowerCase().includes("category:") && ddgTopics.length < 4) {
-          ddgTopics.push(`- ${text}`);
-        }
-      }
-    }
-
-    if (ddgTopics.length > 0 && sections.length > 0) {
-      sections.push(`### Related Concepts & Details\n\n${ddgTopics.join("\n")}`);
-      contextChunks.push(`Related Points:\n${ddgTopics.join("\n")}`);
-    }
-
-    return {
+    const finalResult: RealWebKnowledgeResult = {
       contextText: contextChunks.join("\n\n"),
       summaryMarkdown: sections.join("\n\n"),
       webCitations
     };
+    webKnowledgeCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, result: finalResult });
+    return finalResult;
   }
 
   function buildGeneralAcademicTopicKnowledge(
@@ -4723,9 +4722,9 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
       const validAuthHeader = sanitizeSupabaseAuthHeader(effectiveAuthHeader);
       const supabase = getSupabaseServerClient(validAuthHeader);
 
-      if (supabase && isRealWorkspaceId) {
+      if (supabase && isRealWorkspaceId && effectiveFiles.length === 0 && clientAllWorkspaces.length === 0) {
         try {
-          const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Supabase query timeout (1500ms)")), 1500));
+          const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Supabase query timeout (900ms)")), 900));
           const fetchPromise = (async () => {
             let resolvedUserId = userId || extractUserIdFromAuthHeader(effectiveAuthHeader);
             if (!resolvedUserId && validAuthHeader) {
@@ -5219,11 +5218,11 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
           (!isExplicitGeneralMode && (isExplicitMaterialQuery || initialRagCheck.hasHighRelevance)))
       );
 
-      if (shouldUseWorkspaceFiles && effectiveFiles && effectiveFiles.length > 0) {
-        // Enrich top video/URL files ONLY when the query actually relates to workspace materials or direct URL attachments
+      if (shouldUseWorkspaceFiles && (hasDirectTurnAttachment || promptUrls.length > 0) && effectiveFiles && effectiveFiles.length > 0) {
+        // Enrich top video/URL files ONLY when a new URL/attachment is added on this turn
         const targetFiles = promptUrls.length > 0
           ? effectiveFiles.filter((f: any) => promptUrls.includes(f.url || f.name))
-          : effectiveFiles.slice(0, 3);
+          : effectiveFiles.filter((f: any) => Boolean(f.isDirectAttachment)).slice(0, 2);
 
         let anyFileNeedsLiveEnrichment = false;
         const enrichmentPromise = Promise.all(
@@ -5301,24 +5300,6 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
                     scraped.text ? `Webpage Content:\n${scraped.text.slice(0, 16000)}` : ''
                   ].filter(Boolean).join('\n\n');
                 }
-                const apiKey = getGeminiApiKey();
-                if (apiKey && (!f.transcription || f.transcription.length < 800)) {
-                  const aiClient = new GoogleGenAI({
-                    apiKey,
-                    apiVersion: 'v1beta',
-                    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-                  });
-                  const grounded = await enrichUrlWithGeminiWebGrounding(aiClient, candidateUrl, f.name, f.transcription);
-                  if (grounded.groundedTitle && isRawUrlOrPlaceholderName(f.name)) {
-                    f.name = cleanNotebookLMTitle(grounded.groundedTitle, candidateUrl, 'url');
-                  }
-                  if (grounded.groundedContent) {
-                    f.transcription = [
-                      f.transcription,
-                      `=== LIVE WEB & URL CONTEXT GROUNDING (${candidateUrl}) ===\n${grounded.groundedContent}`
-                    ].filter(Boolean).join('\n\n');
-                  }
-                }
               } catch (webErr: any) {
                 console.warn('[AI Tutor] Webpage live enrichment notice:', webErr?.message);
               }
@@ -5326,7 +5307,7 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
           })
         );
 
-        const enrichmentTimeoutMs = anyFileNeedsLiveEnrichment || hasDirectTurnAttachment || promptUrls.length > 0 ? 8500 : 1200;
+        const enrichmentTimeoutMs = anyFileNeedsLiveEnrichment ? 2200 : 400;
         await Promise.race([
           enrichmentPromise,
           new Promise(resolve => setTimeout(resolve, enrichmentTimeoutMs))
@@ -5864,17 +5845,12 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         return partsToUse.length === 1 && partsToUse[0].text ? partsToUse[0].text : partsToUse;
       };
 
-      // Multi-pass auto-retry across active Gemini models so transient 503/429 spikes still return a real Gemini answer
-      const maxPasses = 2;
-      const allRetryModels = Array.from(new Set([...candidateModels, ...baseCandidateModels]));
+      // Fast single-pass invocation across top active Gemini models without slow Google Search tool overhead unless deepResearch is requested
+      const maxPasses = 1;
       let geminiGroundingCitations: Array<{ sourceName: string; page?: number; quote: string; url?: string }> = [];
 
-      for (let pass = 0; pass < maxPasses && !responseText; pass++) {
-        if (pass > 0) {
-          await new Promise(resolve => setTimeout(resolve, pass * 500));
-        }
-
-        const modelsForPass = pass === 0 ? candidateModels : allRetryModels;
+      for (let pass = 0; pass < maxPasses && !responseText && !isCasualGreeting && hasConfiguredGeminiKey; pass++) {
+        const modelsForPass = candidateModels.slice(0, 2);
         for (const currentModel of modelsForPass) {
           const modelStartTime = Date.now();
           try {
@@ -5898,22 +5874,21 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
             let response: any = null;
             let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
             try {
-              const activeParts = pass <= 1 ? currentTurnParts : [{ text: prompt }];
-              const contentsPayload = pass <= 1 ? buildContentsPayload(activeParts, 6) : prompt;
+              const activeParts = currentTurnParts;
+              const contentsPayload = buildContentsPayload(activeParts, 6);
               const hasMediaOrVideoPart = activeParts.some((p: any) => Boolean(p?.fileData || p?.inlineData));
               const isHydrogen = currentModel === "gemini-4-hydrogen";
-              const timeoutMs = hasMediaOrVideoPart ? 26000 : isHydrogen ? 22000 : 15000;
+              const timeoutMs = hasMediaOrVideoPart ? 12000 : 5500;
               const supportsMinimalThinking = currentModel.startsWith("gemini-3");
               const shouldUseWebGrounding =
+                deepResearch &&
                 !hasRelevantWorkspaceMaterial &&
                 !hasMediaOrVideoPart &&
                 !isCasualGreeting &&
                 !isGoogleSearchOnCooldown();
 
               const buildTutorModelConfig = (useSearch: boolean, includeThinking = true): Record<string, any> => ({
-                systemInstruction: pass <= 1
-                  ? systemInstruction
-                  : [resolvedTutorContext.systemInstruction, coreSystemInstruction, fileOverviewContext, groundedSourceContext].filter(Boolean).join('\n\n'),
+                systemInstruction,
                 ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
                 ...(isHydrogen ? {} : { temperature: 0.3 }),
                 ...(includeThinking && isHydrogen
@@ -5940,27 +5915,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                 return resVal;
               };
 
-              try {
-                response = await invokeTutorCall(shouldUseWebGrounding, true);
-              } catch (firstErr: any) {
-                if (timeoutHandle) {
-                  clearTimeout(timeoutHandle);
-                  timeoutHandle = null;
-                }
-                const errMsgStr = String(firstErr?.message || "");
-                const isKeyErr = isAuthOrInvalidApiKeyError(firstErr);
-                const isThinkingErr = !isKeyErr && (isHydrogen || supportsMinimalThinking) && /thinking|400|invalid_argument/i.test(errMsgStr);
-                const isToolErr = !isKeyErr && shouldUseWebGrounding && (isQuotaOrRateLimitError(firstErr) || /tool|search|grounding|400|invalid_argument/i.test(errMsgStr));
-                if (isToolErr || isThinkingErr) {
-                  if (shouldUseWebGrounding && isQuotaOrRateLimitError(firstErr)) {
-                    recordGoogleSearchCooldown();
-                  }
-                  console.warn(`[AI Tutor][${correlationId}] Retrying ${currentModel} without optional tool/thinking config (${summarizeModelError(firstErr)}).`);
-                  response = await invokeTutorCall(isToolErr ? false : shouldUseWebGrounding, !isThinkingErr);
-                } else {
-                  throw firstErr;
-                }
-              }
+              response = await invokeTutorCall(shouldUseWebGrounding, true);
             } catch (retryErr: any) {
               if (timeoutHandle) clearTimeout(timeoutHandle);
               if (isQuotaOrRateLimitError(retryErr)) {
@@ -5984,7 +5939,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                     url: c.web.uri
                   }));
               }
-              console.log(`[AI Tutor][${correlationId}] Completed with ${currentModel} (pass ${pass + 1}) in ${Date.now() - modelStartTime}ms`);
+              console.log(`[AI Tutor][${correlationId}] Completed with ${currentModel} in ${Date.now() - modelStartTime}ms`);
               break;
             } else {
               throw new Error("Empty response from model");
@@ -6007,7 +5962,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               recordModelQuotaCooldown(currentModel, err);
             }
             const cleanNote = summarizeModelError(err);
-            console.log(`[AI Tutor][${correlationId}] Pass ${pass + 1}: routing from ${currentModel} to next model (${cleanNote})`);
+            console.log(`[AI Tutor][${correlationId}] Routing from ${currentModel} to next model (${cleanNote})`);
             lastError = {
               model: currentModel,
               status: err?.status || err?.statusCode || 500,
@@ -6015,9 +5970,6 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               message: cleanNote
             };
           }
-        }
-        if (lastError && (lastError.isAuthError || lastError.status === 401 || String(lastError.message).includes("GEMINI_API_KEY"))) {
-          break;
         }
       }
 

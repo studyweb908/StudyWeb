@@ -819,8 +819,8 @@ export default function WorkspaceChat({
       return;
     }
 
-    // Fast, natural ChatGPT-style word-by-word cadence
-    const wordsPerTick = Math.max(1, Math.min(4, Math.ceil(tokens.length / 90)));
+    // Ultra-snappy streaming cadence so the full answer appears in ~150ms
+    const wordsPerTick = Math.max(8, Math.ceil(tokens.length / 12));
     let currentCount = Math.min(tokens.length, wordsPerTick);
     setStreamingMsgId(msg.id);
     setStreamedWordCount(currentCount);
@@ -843,7 +843,7 @@ export default function WorkspaceChat({
         setStreamedWordCount(currentCount);
         scrollChatToBottom('smooth', false);
       }
-    }, 22);
+    }, 12);
   }, [scrollChatToBottom]);
 
   useEffect(() => {
@@ -1947,7 +1947,9 @@ export default function WorkspaceChat({
         f.type === 'pdf' ||
         candidateMime?.startsWith('image/') ||
         candidateMime === 'application/pdf';
-      const needsBinaryInspection = isNewAttachment || (isActiveWorkspaceFile && (isPdfOrImage || !f.transcription));
+      const existingExtractedText = String(f.transcription || f.contentText || '').trim();
+      const hasExtractedText = existingExtractedText.length > 60 || (typeof f.summary === 'string' && f.summary.trim().length > 100);
+      const needsBinaryInspection = isNewAttachment || (isActiveWorkspaceFile && isPdfOrImage && !hasExtractedText);
       let safeBase64: string | undefined = undefined;
       if (
         needsBinaryInspection &&

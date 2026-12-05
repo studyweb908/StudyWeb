@@ -26,7 +26,7 @@ export function cleanRawKey(raw: unknown): string {
 }
 
 const rejectedRuntimeGeminiKeys = new Map<string, number>();
-const REJECTED_KEY_TTL_MS = 15_000;
+const REJECTED_KEY_TTL_MS = 60_000;
 
 export function markGeminiApiKeyRejected(raw: unknown): void {
   const cleaned = cleanRawKey(raw);
@@ -45,11 +45,11 @@ function isKeyTemporarilyRejected(cleaned: string): boolean {
   return true;
 }
 
-export function isValidGeminiApiKeyCandidate(raw: unknown, ignoreRejectionCache = false): raw is string {
+export function isValidGeminiApiKeyCandidate(raw: unknown): raw is string {
   const trimmed = cleanRawKey(raw);
   if (trimmed.length < 20) return false;
   if (/\s/.test(trimmed)) return false;
-  if (!ignoreRejectionCache && isKeyTemporarilyRejected(trimmed)) return false;
+  if (isKeyTemporarilyRejected(trimmed)) return false;
   if (
     trimmed === "MY_GEMINI_API_KEY" ||
     trimmed === "YOUR_GEMINI_API_KEY" ||
@@ -199,18 +199,6 @@ export function getServerGeminiApiKeyCandidates(): GeminiKeyCandidate[] {
     }
   } catch {
     // ignore fs read errors
-  }
-
-  if (result.length === 0) {
-    for (const entry of rawEntries) {
-      if (isValidGeminiApiKeyCandidate(entry.value, true)) {
-        const cleaned = cleanRawKey(entry.value);
-        if (!seen.has(cleaned)) {
-          seen.add(cleaned);
-          result.push({ key: cleaned, sourceVar: entry.sourceVar });
-        }
-      }
-    }
   }
 
   return result;
