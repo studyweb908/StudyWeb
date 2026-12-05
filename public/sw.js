@@ -1,5 +1,5 @@
 // StudyWeb Offline Service Worker + Generated Quiz Cache Strategy
-const CACHE_NAME = 'studyweb-cache-v10';
+const CACHE_NAME = 'studyweb-cache-v11';
 const QUIZ_DATA_CACHE_NAME = 'studyweb-quiz-data-cache-v1';
 
 const OFFLINE_ASSETS = [
@@ -174,6 +174,8 @@ self.addEventListener('fetch', (event) => {
 
   if (
     requestUrl.pathname.startsWith('/api/') ||
+    requestUrl.pathname.startsWith('/sb/') ||
+    requestUrl.pathname === '/sb' ||
     requestUrl.pathname.startsWith('/auth/') ||
     requestUrl.pathname.startsWith('/src/') ||
     requestUrl.pathname.startsWith('/node_modules/') ||

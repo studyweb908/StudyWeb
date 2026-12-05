@@ -16,6 +16,36 @@ const DEFAULT_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3Mi
 const supabaseUrl = getEnvVar('VITE_SUPABASE_URL') || getEnvVar('SUPABASE_URL') || DEFAULT_SUPABASE_URL;
 const supabaseAnonKey = getEnvVar('VITE_SUPABASE_ANON_KEY') || getEnvVar('SUPABASE_ANON_KEY') || DEFAULT_SUPABASE_ANON_KEY;
 
+function sanitizeClientHeaders(rawHeaders: HeadersInit | undefined, isAuthEndpoint: boolean): Headers {
+  const headers = new Headers(rawHeaders || {});
+  const auth = headers.get('authorization');
+  if (auth) {
+    const token = auth.replace(/^Bearer\s+/i, '').trim();
+    let shouldReplaceWithAnon = false;
+    if (!token || token === 'undefined' || token === 'null' || auth.length >= 12000) {
+      shouldReplaceWithAnon = true;
+    } else if (!isAuthEndpoint) {
+      const parts = token.split('.');
+      if (parts.length === 3) {
+        try {
+          const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+          const jsonStr = typeof atob === 'function' ? atob(b64) : Buffer.from(parts[1], 'base64url').toString('utf8');
+          const payload = JSON.parse(jsonStr);
+          if (payload && typeof payload.exp === 'number' && payload.exp * 1000 <= Date.now() + 5_000) {
+            shouldReplaceWithAnon = true;
+          }
+        } catch {
+          shouldReplaceWithAnon = true;
+        }
+      }
+    }
+    if (shouldReplaceWithAnon && supabaseAnonKey) {
+      headers.set('authorization', `Bearer ${supabaseAnonKey}`);
+    }
+  }
+  return headers;
+}
+
 export const supabase = supabaseUrl && supabaseAnonKey 
   ? createClient(supabaseUrl, supabaseAnonKey, {
       auth: {
@@ -27,7 +57,7 @@ export const supabase = supabaseUrl && supabaseAnonKey
       global: {
         fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
           // Route browser /rest/v1/*, /auth/v1/*, /storage/v1/*, and /functions/v1/* calls through same-origin /sb proxy to prevent CORS blocks
-          let resolvedInput = input;
+          let resolvedInput: RequestInfo | URL = input;
           let isSameOriginProxy = false;
           let pathname = '';
           const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
@@ -53,14 +83,22 @@ export const supabase = supabaseUrl && supabaseAnonKey
               ) {
                 const proxiedUrl = `${window.location.origin}/sb${parsed.pathname}${parsed.search}`;
                 serverApiProxyUrl = `${window.location.origin}/api/supabase-proxy${parsed.pathname}${parsed.search}`;
-                resolvedInput = input instanceof Request ? new Request(proxiedUrl, input) : proxiedUrl;
+                resolvedInput = proxiedUrl;
                 isSameOriginProxy = true;
               }
             } catch {}
           }
 
+          const isAuthPath = pathname.startsWith('/auth/v1/');
+          const baseHeaders = init?.headers || (input instanceof Request ? input.headers : undefined);
+          const safeHeaders = sanitizeClientHeaders(baseHeaders, isAuthPath);
+          const safeInit: RequestInit = {
+            ...init,
+            method,
+            headers: safeHeaders
+          };
+
           const buildFallbackResponse = (lastErr?: any) => {
-            const isAuthPath = pathname.startsWith('/auth/v1/');
             if (method !== 'GET' && method !== 'HEAD') {
               return new Response(
                 JSON.stringify({
@@ -86,10 +124,8 @@ export const supabase = supabaseUrl && supabaseAnonKey
             let lastErr = initialErr;
             if (isSameOriginProxy && serverApiProxyUrl) {
               try {
-                const apiProxyInput =
-                  input instanceof Request ? new Request(serverApiProxyUrl, input) : serverApiProxyUrl;
-                const apiRes = await fetch(apiProxyInput, {
-                  ...init,
+                const apiRes = await fetch(serverApiProxyUrl, {
+                  ...safeInit,
                   credentials: 'same-origin'
                 });
                 const apiCt = (apiRes.headers.get('content-type') || '').toLowerCase();
@@ -103,7 +139,7 @@ export const supabase = supabaseUrl && supabaseAnonKey
             if (isSameOriginProxy) {
               try {
                 const directRes = await fetch(rawUrl, {
-                  ...init,
+                  ...safeInit,
                   credentials: 'omit'
                 });
                 const directCt = (directRes.headers.get('content-type') || '').toLowerCase();
@@ -121,7 +157,7 @@ export const supabase = supabaseUrl && supabaseAnonKey
             // Use 'same-origin' on /sb proxy so AI Studio Cloud Run proxy receives its required auth cookie;
             // server.ts /sb handler strips cookies before forwarding to Supabase.
             const res = await fetch(resolvedInput, {
-              ...init,
+              ...safeInit,
               credentials: isSameOriginProxy ? 'same-origin' : 'omit'
             });
 

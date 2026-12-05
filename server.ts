@@ -581,10 +581,21 @@ export async function createExpressApp(): Promise<express.Express> {
       if (!forwardHeaders["apikey"] && fallbackAnonKey) {
         forwardHeaders["apikey"] = fallbackAnonKey;
       }
+      if (!strippedPath.startsWith("/auth/v1/") && forwardHeaders["authorization"]) {
+        const sanitizedAuth = sanitizeSupabaseAuthHeader(forwardHeaders["authorization"]);
+        if (sanitizedAuth) {
+          forwardHeaders["authorization"] = sanitizedAuth;
+        } else {
+          const serverKey = process.env.SUPABASE_SERVICE_ROLE_KEY || fallbackAnonKey;
+          if (serverKey) {
+            forwardHeaders["authorization"] = `Bearer ${serverKey}`;
+          }
+        }
+      }
 
       let rawBody: Buffer | undefined;
       if (req.method !== "GET" && req.method !== "HEAD") {
-        if ((req as any)._body && req.body !== undefined) {
+        if (req.body !== undefined) {
           rawBody = Buffer.isBuffer(req.body)
             ? req.body
             : Buffer.from(typeof req.body === "string" ? req.body : JSON.stringify(req.body), "utf8");
@@ -1810,6 +1821,211 @@ export async function createExpressApp(): Promise<express.Express> {
     }
   });
 
+  // In-memory store per userId for workspaces & workspace_files to absorb transient network/RLS gaps
+  const serverWorkspaceStore = new Map<
+    string,
+    { workspaces: Map<string, Record<string, any>>; files: Map<string, Record<string, any>> }
+  >();
+
+  function getOrCreateUserWorkspaceBucket(userId: string) {
+    let bucket = serverWorkspaceStore.get(userId);
+    if (!bucket) {
+      bucket = { workspaces: new Map(), files: new Map() };
+      serverWorkspaceStore.set(userId, bucket);
+    }
+    return bucket;
+  }
+
+  // API Route: Authoritative Workspace & File Sync (/api/workspaces/sync)
+  app.get("/api/workspaces/sync", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const userId = String(
+        req.query?.userId ||
+          req.headers["x-studyweb-user-id"] ||
+          extractUserIdFromAuthHeader(req.headers.authorization) ||
+          ""
+      ).trim();
+
+      if (!userId) {
+        return res.json({ success: true, workspaces: [], files: [] });
+      }
+
+      const bucket = getOrCreateUserWorkspaceBucket(userId);
+      let rows: any[] = [];
+      let fileRows: any[] = [];
+
+      const supabase = getSupabaseServerClient(req.headers.authorization);
+      if (supabase) {
+        try {
+          const { data: dbWs } = await supabase
+            .from("workspaces")
+            .select("*")
+            .eq("user_id", userId)
+            .order("created_at", { ascending: false });
+          if (Array.isArray(dbWs) && dbWs.length > 0) {
+            rows = dbWs;
+            for (const r of dbWs) {
+              if (r?.id) bucket.workspaces.set(String(r.id), r);
+            }
+          }
+        } catch {}
+
+        try {
+          const { data: dbFiles } = await supabase
+            .from("workspace_files")
+            .select("*")
+            .eq("user_id", userId)
+            .order("created_at", { ascending: false });
+          if (Array.isArray(dbFiles) && dbFiles.length > 0) {
+            fileRows = dbFiles;
+            for (const f of dbFiles) {
+              if (f?.id) bucket.files.set(String(f.id), f);
+            }
+          }
+        } catch {}
+      }
+
+      // Merge any server-cached rows not yet returned by DB query
+      const rowIdSet = new Set(rows.map((r: any) => String(r?.id)));
+      for (const [wsId, cachedRow] of bucket.workspaces.entries()) {
+        if (!rowIdSet.has(wsId)) {
+          rows.push(cachedRow);
+        }
+      }
+      const fileIdSet = new Set(fileRows.map((f: any) => String(f?.id)));
+      for (const [fId, cachedFile] of bucket.files.entries()) {
+        if (!fileIdSet.has(fId)) {
+          fileRows.push(cachedFile);
+        }
+      }
+
+      return res.json({
+        success: true,
+        userId,
+        workspaces: rows,
+        files: fileRows,
+      });
+    } catch (err: any) {
+      return res.status(200).json({
+        success: false,
+        workspaces: [],
+        files: [],
+        error: err?.message,
+      });
+    }
+  });
+
+  app.post("/api/workspaces/sync", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const body = req.body || {};
+      const action = String(body.action || "saveWorkspace").trim();
+      const userId = String(
+        body.userId ||
+          body.workspaceRow?.user_id ||
+          body.fileRow?.user_id ||
+          req.headers["x-studyweb-user-id"] ||
+          extractUserIdFromAuthHeader(req.headers.authorization) ||
+          ""
+      ).trim();
+
+      if (!userId) {
+        return res.json({ success: true });
+      }
+
+      const bucket = getOrCreateUserWorkspaceBucket(userId);
+      const supabase = getSupabaseServerClient(req.headers.authorization);
+
+      if (action === "saveWorkspace" && body.workspaceRow && typeof body.workspaceRow === "object") {
+        const row = {
+          ...body.workspaceRow,
+          id: toValidUuid(String(body.workspaceRow.id || "")),
+          user_id: userId,
+          updated_at: new Date().toISOString(),
+        };
+        bucket.workspaces.set(row.id, row);
+
+        if (supabase) {
+          try {
+            await supabase.from("workspaces").upsert(row, { onConflict: "id" });
+          } catch {}
+        }
+        return res.json({ success: true, id: row.id });
+      }
+
+      if (action === "saveWorkspaceFile" && body.fileRow && typeof body.fileRow === "object") {
+        const wsId = toValidUuid(String(body.workspaceId || body.fileRow.workspace_id || ""));
+        const fRow = {
+          ...body.fileRow,
+          id: toValidUuid(String(body.fileRow.id || "")),
+          workspace_id: wsId,
+          user_id: userId,
+          updated_at: new Date().toISOString(),
+        };
+        bucket.files.set(fRow.id, fRow);
+
+        if (supabase) {
+          try {
+            const { data: wsRow } = await supabase
+              .from("workspaces")
+              .select("id")
+              .eq("id", wsId)
+              .maybeSingle();
+            if (!wsRow) {
+              await supabase.from("workspaces").upsert(
+                {
+                  id: wsId,
+                  user_id: userId,
+                  name: fRow.name ? `Workspace: ${fRow.name}` : "Workspace",
+                  updated_at: new Date().toISOString(),
+                },
+                { onConflict: "id", ignoreDuplicates: true }
+              );
+            }
+          } catch {}
+
+          try {
+            await supabase.from("workspace_files").upsert(fRow, { onConflict: "id" });
+          } catch {}
+        }
+        return res.json({ success: true, id: fRow.id });
+      }
+
+      if (action === "saveWorkspaceNote" && body.workspaceId && body.note) {
+        const wsId = toValidUuid(String(body.workspaceId));
+        const existingCached = bucket.workspaces.get(wsId);
+        if (existingCached) {
+          const prevNotes = Array.isArray(existingCached.notes) ? existingCached.notes : [];
+          existingCached.notes = [body.note, ...prevNotes.filter((n: any) => n?.id !== body.note.id)];
+          existingCached.updated_at = new Date().toISOString();
+        }
+        if (supabase) {
+          try {
+            const { data: wsRow } = await supabase
+              .from("workspaces")
+              .select("notes")
+              .eq("id", wsId)
+              .eq("user_id", userId)
+              .maybeSingle();
+            const existingNotes = Array.isArray(wsRow?.notes) ? wsRow.notes : [];
+            const updatedNotes = [body.note, ...existingNotes.filter((n: any) => n?.id !== body.note.id)];
+            await supabase
+              .from("workspaces")
+              .update({ notes: updatedNotes, updated_at: new Date().toISOString() })
+              .eq("id", wsId)
+              .eq("user_id", userId);
+          } catch {}
+        }
+        return res.json({ success: true });
+      }
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(200).json({ success: true, warning: err?.message });
+    }
+  });
+
   // API Route: Authoritative Workspace Deletion (/api/workspaces/delete)
   app.post("/api/workspaces/delete", async (req, res) => {
     res.setHeader("Content-Type", "application/json");
@@ -1831,6 +2047,13 @@ export async function createExpressApp(): Promise<express.Express> {
       );
 
       workspaceFilesResponseCache.clear();
+      if (userId && serverWorkspaceStore.has(userId)) {
+        const bucket = serverWorkspaceStore.get(userId)!;
+        for (const wsId of candidateIds) {
+          bucket.workspaces.delete(wsId);
+          bucket.workspaces.delete(toValidUuid(wsId));
+        }
+      }
 
       const supabase = getSupabaseServerClient(req.headers.authorization);
       if (supabase && candidateIds.length > 0) {

@@ -84,16 +84,37 @@ export class WorkspaceSyncService {
     }
   }
 
+  private static async getAuthHeaders(explicitUserId?: string): Promise<{ userId: string | null; headers: Record<string, string> }> {
+    let userId: string | null = explicitUserId || null;
+    let accessToken = '';
+    if (supabase) {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.user?.id && !userId) userId = session.user.id;
+        if (session?.access_token && session.access_token.length < 12000) {
+          accessToken = session.access_token;
+        }
+      } catch {}
+    }
+    if (!userId) {
+      userId = await this.getUserId();
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(userId ? { 'x-studyweb-user-id': userId } : {}),
+      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+    };
+    return { userId, headers };
+  }
+
   /**
    * Saves or updates a workspace in the Supabase 'workspaces' table.
    * Enforces user isolation by attaching user_id.
    * Also synchronizes any files associated with this workspace to 'workspace_files'.
    */
   public static async saveWorkspace(workspace: Workspace, explicitUserId?: string): Promise<boolean> {
-    if (!supabase) return false;
-
     const validId = toValidUuid(workspace.id);
-    const userId = explicitUserId || await this.getUserId();
+    const { userId, headers } = await this.getAuthHeaders(explicitUserId);
 
     if (!userId) {
       return true;
@@ -103,12 +124,20 @@ export class WorkspaceSyncService {
 
     const sanitizedFilesForJsonb = (workspace.files || []).map((f: WorkspaceFile) => {
       const copy: any = { ...f };
+      // Never embed large RAG float arrays inside parent workspaces.files JSONB
+      delete copy.chunks;
       // Keep compact image data URLs in JSONB up to 180KB; full 450KB image URLs are stored in workspace_files
-      if (typeof copy.fileBase64 === 'string' && copy.fileBase64.length > 180_000) {
+      if (typeof copy.fileBase64 === 'string' && (copy.fileBase64.length > 180_000 || (typeof copy.url === 'string' && copy.url.startsWith('data:')))) {
         delete copy.fileBase64;
       }
       if (typeof copy.url === 'string' && copy.url.startsWith('data:') && copy.url.length > 180_000) {
         delete copy.url;
+      }
+      if (typeof copy.transcription === 'string' && copy.transcription.length > 24_000) {
+        copy.transcription = copy.transcription.slice(0, 24_000);
+      }
+      if (typeof copy.contentText === 'string' && copy.contentText.length > 24_000) {
+        copy.contentText = copy.contentText.slice(0, 24_000);
       }
       return copy;
     });
@@ -141,38 +170,68 @@ export class WorkspaceSyncService {
       updated_at: new Date().toISOString()
     };
 
-    try {
-      const { error } = await supabase
-        .from('workspaces')
-        .upsert(row, { onConflict: 'id' });
+    let syncedViaSupabase = false;
+    let lastErr: any = null;
 
-      if (error) {
-        reportSupabaseError('saveWorkspace', error, true);
-        return false;
+    if (supabase) {
+      try {
+        const { error } = await supabase
+          .from('workspaces')
+          .upsert(row, { onConflict: 'id' });
+
+        if (!error) {
+          syncedViaSupabase = true;
+          if (workspace.files && workspace.files.length > 0) {
+            await Promise.allSettled(
+              workspace.files.map((file) => this.saveWorkspaceFile(validId, file, userId))
+            );
+          }
+          return true;
+        }
+        lastErr = error;
+      } catch (err: any) {
+        lastErr = err;
       }
-
-      if (workspace.files && workspace.files.length > 0) {
-        await Promise.allSettled(
-          workspace.files.map((file) => this.saveWorkspaceFile(validId, file, userId))
-        );
-      }
-
-      return true;
-    } catch (err: any) {
-      reportSupabaseError('saveWorkspace', err, true);
-      return false;
     }
+
+    // Authoritative backend sync fallback (/api/workspaces/sync) so proxy/JWT/network issues never drop workspace saves
+    if (!syncedViaSupabase && typeof window !== 'undefined') {
+      try {
+        const res = await fetch('/api/workspaces/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'saveWorkspace',
+            userId,
+            workspaceRow: row
+          })
+        });
+        if (res.ok) {
+          if (workspace.files && workspace.files.length > 0) {
+            await Promise.allSettled(
+              workspace.files.map((file) => this.saveWorkspaceFile(validId, file, userId))
+            );
+          }
+          return true;
+        }
+      } catch (apiErr) {
+        lastErr = lastErr || apiErr;
+      }
+    }
+
+    if (lastErr && !isTransientNetworkOrAuthError(lastErr)) {
+      reportSupabaseError('saveWorkspace', lastErr, true);
+    }
+    return false;
   }
 
   /**
    * Saves or updates an uploaded file in the Supabase 'workspace_files' table.
    */
   public static async saveWorkspaceFile(workspaceId: string, file: WorkspaceFile, explicitUserId?: string): Promise<boolean> {
-    if (!supabase) return false;
-
     const validFileId = toValidUuid(file.id);
     const validWsId = toValidUuid(workspaceId);
-    const userId = explicitUserId || await this.getUserId();
+    const { userId, headers } = await this.getAuthHeaders(explicitUserId);
 
     if (userId) {
       this.clearCache(userId);
@@ -213,65 +272,87 @@ export class WorkspaceSyncService {
       fileRow.user_id = userId;
     }
 
-    try {
-      const { data: wsRow } = await supabase
-        .from('workspaces')
-        .select('id')
-        .eq('id', validWsId)
-        .maybeSingle();
+    let lastErr: any = null;
 
-      if (!wsRow) {
-        await supabase
+    if (supabase) {
+      try {
+        const { data: wsRow } = await supabase
           .from('workspaces')
-          .upsert({
-            id: validWsId,
-            user_id: userId || null,
-            name: file.name ? `Workspace: ${file.name}` : 'Workspace',
-            updated_at: new Date().toISOString()
-          }, { onConflict: 'id', ignoreDuplicates: true });
+          .select('id')
+          .eq('id', validWsId)
+          .maybeSingle();
+
+        if (!wsRow) {
+          await supabase
+            .from('workspaces')
+            .upsert({
+              id: validWsId,
+              user_id: userId || null,
+              name: file.name ? `Workspace: ${file.name}` : 'Workspace',
+              updated_at: new Date().toISOString()
+            }, { onConflict: 'id', ignoreDuplicates: true });
+        }
+      } catch {}
+
+      try {
+        const { error } = await supabase
+          .from('workspace_files')
+          .upsert(fileRow, { onConflict: 'id' });
+
+        if (!error) {
+          if (userId) {
+            Promise.resolve(
+              supabase
+                .from('workspace_materials')
+                .upsert(
+                  {
+                    id: validFileId,
+                    user_id: userId,
+                    workspace_id: validWsId,
+                    file_name: cleanName || 'Study Material',
+                    original_file_name: file.name || cleanName || 'Study Material',
+                    file_type: file.type || 'doc',
+                    file_size: file.size || '1 KB',
+                    storage_path: file.storagePath || safeUrl || null,
+                    extracted_text: file.contentText || file.transcription || file.summary || null,
+                    updated_at: new Date().toISOString()
+                  },
+                  { onConflict: 'id' }
+                )
+            ).catch(() => {});
+          }
+          return true;
+        }
+        lastErr = error;
+      } catch (err: any) {
+        lastErr = err;
       }
-    } catch (wsEnsureErr) {
-      reportSupabaseError('saveWorkspaceFile:ensureWorkspace', wsEnsureErr, false);
     }
 
-    try {
-      const { error } = await supabase
-        .from('workspace_files')
-        .upsert(fileRow, { onConflict: 'id' });
-
-      if (error) {
-        reportSupabaseError('saveWorkspaceFile', error, true);
-        return false;
+    if (typeof window !== 'undefined') {
+      try {
+        const res = await fetch('/api/workspaces/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'saveWorkspaceFile',
+            userId,
+            workspaceId: validWsId,
+            fileRow
+          })
+        });
+        if (res.ok) {
+          return true;
+        }
+      } catch (apiErr) {
+        lastErr = lastErr || apiErr;
       }
-
-      // Best-effort dual-write to workspace_materials if the table exists in the database
-      if (userId) {
-        Promise.resolve(
-          supabase
-            .from('workspace_materials')
-            .upsert(
-              {
-                id: validFileId,
-                user_id: userId,
-                workspace_id: validWsId,
-                file_name: cleanName || 'Study Material',
-                original_file_name: file.name || cleanName || 'Study Material',
-                file_type: file.type || 'doc',
-                file_size: file.size || '1 KB',
-                storage_path: file.storagePath || safeUrl || null,
-                extracted_text: file.contentText || file.transcription || file.summary || null,
-                updated_at: new Date().toISOString()
-              },
-              { onConflict: 'id' }
-            )
-        ).catch(() => {});
-      }
-
-      return true;
-    } catch (err: any) {
-      reportSupabaseError('saveWorkspaceFile', err, true);
-      return false;
     }
+
+    if (lastErr && !isTransientNetworkOrAuthError(lastErr)) {
+      reportSupabaseError('saveWorkspaceFile', lastErr, true);
+    }
+    return false;
   }
 
   /**
@@ -661,14 +742,44 @@ export class WorkspaceSyncService {
 
       const fetchPromise = (async (): Promise<Workspace[]> => {
         try {
-          const { data: rows, error } = await supabase
-            .from('workspaces')
-            .select('*')
-            .eq('user_id', userId)
-            .order('created_at', { ascending: false });
+          let rows: any[] | null = null;
+          let error: any = null;
+          let serverSyncedFiles: any[] = [];
+
+          if (supabase) {
+            const res = await supabase
+              .from('workspaces')
+              .select('*')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: false });
+            rows = res.data;
+            error = res.error;
+          }
+
+          if ((error || !rows) && typeof window !== 'undefined') {
+            try {
+              const { headers } = await this.getAuthHeaders(userId);
+              const syncRes = await fetch(`/api/workspaces/sync?userId=${encodeURIComponent(userId)}`, {
+                method: 'GET',
+                headers
+              });
+              if (syncRes.ok) {
+                const syncData = await syncRes.json();
+                if (Array.isArray(syncData?.workspaces)) {
+                  rows = syncData.workspaces;
+                  error = null;
+                }
+                if (Array.isArray(syncData?.files)) {
+                  serverSyncedFiles = syncData.files;
+                }
+              }
+            } catch {}
+          }
 
           if (error) {
-            reportSupabaseError('fetchWorkspaces', error, false);
+            if (!isTransientNetworkOrAuthError(error)) {
+              reportSupabaseError('fetchWorkspaces', error, false);
+            }
             const localFallback = loadStoredWorkspaces(userId);
             workspacesCacheByUser.set(userId, { data: localFallback, timestamp: Date.now() });
             return localFallback;
@@ -682,55 +793,57 @@ export class WorkspaceSyncService {
           const wsIds = rows.map((r: any) => r.id);
           const fileMap: Record<string, WorkspaceFile[]> = {};
 
-          try {
-            const filesRes = await supabase
-              .from('workspace_files')
-              .select('*')
-              .eq('user_id', userId)
-              .in('workspace_id', wsIds);
-
-            if (filesRes.error) {
-              reportSupabaseError('fetchWorkspaces:workspace_files', filesRes.error, false);
+          const addRawFileRowToMap = (f: any) => {
+            if (!f || !f.workspace_id) return;
+            if (!fileMap[f.workspace_id]) {
+              fileMap[f.workspace_id] = [];
             }
-
-            if (filesRes.data) {
-              filesRes.data.forEach((f: any) => {
-                if (!fileMap[f.workspace_id]) {
-                  fileMap[f.workspace_id] = [];
-                }
-                let hydratedBase64: string | undefined = undefined;
-                let hydratedMime: string | undefined = undefined;
-                if (typeof f.url === 'string' && f.url.startsWith('data:')) {
-                  const m = f.url.match(/^data:([^;]+);base64,(.+)$/);
-                  if (m) {
-                    hydratedMime = m[1];
-                    hydratedBase64 = m[2];
-                  }
-                }
-                fileMap[f.workspace_id].push({
-                  id: f.id,
-                  name: f.name || 'Untitled Document',
-                  type: f.type || 'doc',
-                  size: f.size || '1 KB',
-                  uploadDate: f.upload_date || f.created_at || new Date().toISOString(),
-                  status: (f.status as any) || 'indexed',
-                  url: f.url || undefined,
-                  fileBase64: hydratedBase64,
-                  fileMimeType: hydratedMime,
-                  storagePath: f.storage_path || undefined,
-                  summary: f.summary || '',
-                  highlights: Array.isArray(f.highlights) ? f.highlights : [],
-                  tags: Array.isArray(f.tags) && f.tags.length > 0 ? f.tags : ['Document'],
-                  transcription: f.transcription || f.content_text || undefined,
-                  formulas: Array.isArray(f.formulas) ? f.formulas : [],
-                  extractedDiagrams: f.extracted_diagrams || undefined,
-                  contentText: f.content_text || f.transcription || undefined,
-                  pages: typeof f.pages === 'number' ? f.pages : undefined
-                });
-              });
+            if (fileMap[f.workspace_id].some((ef) => ef.id === f.id)) return;
+            let hydratedBase64: string | undefined = undefined;
+            let hydratedMime: string | undefined = undefined;
+            if (typeof f.url === 'string' && f.url.startsWith('data:')) {
+              const m = f.url.match(/^data:([^;]+);base64,(.+)$/);
+              if (m) {
+                hydratedMime = m[1];
+                hydratedBase64 = m[2];
+              }
             }
-          } catch (childErr) {
-            reportSupabaseError('fetchWorkspaces:childTables', childErr, false);
+            fileMap[f.workspace_id].push({
+              id: f.id,
+              name: f.name || 'Untitled Document',
+              type: f.type || 'doc',
+              size: f.size || '1 KB',
+              uploadDate: f.upload_date || f.created_at || new Date().toISOString(),
+              status: (f.status as any) || 'indexed',
+              url: f.url || undefined,
+              fileBase64: hydratedBase64,
+              fileMimeType: hydratedMime,
+              storagePath: f.storage_path || undefined,
+              summary: f.summary || '',
+              highlights: Array.isArray(f.highlights) ? f.highlights : [],
+              tags: Array.isArray(f.tags) && f.tags.length > 0 ? f.tags : ['Document'],
+              transcription: f.transcription || f.content_text || undefined,
+              formulas: Array.isArray(f.formulas) ? f.formulas : [],
+              extractedDiagrams: f.extracted_diagrams || undefined,
+              contentText: f.content_text || f.transcription || undefined,
+              pages: typeof f.pages === 'number' ? f.pages : undefined
+            });
+          };
+
+          serverSyncedFiles.forEach(addRawFileRowToMap);
+
+          if (supabase) {
+            try {
+              const filesRes = await supabase
+                .from('workspace_files')
+                .select('*')
+                .eq('user_id', userId)
+                .in('workspace_id', wsIds);
+
+              if (filesRes.data) {
+                filesRes.data.forEach(addRawFileRowToMap);
+              }
+            } catch {}
           }
 
           const mappedWorkspaces = rows.map((row: any): Workspace => {
@@ -933,37 +1046,56 @@ export class WorkspaceSyncService {
    * Saves a workspace note into the parent workspace's `notes` JSONB array in Supabase.
    */
   public static async saveWorkspaceNote(workspaceId: string, note: any, explicitUserId?: string): Promise<boolean> {
-    if (!supabase || !note) return false;
+    if (!note) return false;
     try {
       const validWsId = toValidUuid(workspaceId);
-      const userId = explicitUserId || await this.getUserId();
+      const { userId, headers } = await this.getAuthHeaders(explicitUserId);
       if (!userId) return false;
       this.clearCache(userId);
 
-      const { data: wsRow } = await supabase
-        .from('workspaces')
-        .select('notes')
-        .eq('id', validWsId)
-        .eq('user_id', userId)
-        .maybeSingle();
+      if (supabase) {
+        try {
+          const { data: wsRow } = await supabase
+            .from('workspaces')
+            .select('notes')
+            .eq('id', validWsId)
+            .eq('user_id', userId)
+            .maybeSingle();
 
-      const existingNotes = Array.isArray(wsRow?.notes) ? wsRow.notes : [];
-      const filtered = existingNotes.filter((n: any) => n?.id !== note.id);
-      const updatedNotes = [note, ...filtered];
+          const existingNotes = Array.isArray(wsRow?.notes) ? wsRow.notes : [];
+          const filtered = existingNotes.filter((n: any) => n?.id !== note.id);
+          const updatedNotes = [note, ...filtered];
 
-      const { error } = await supabase
-        .from('workspaces')
-        .update({ notes: updatedNotes, updated_at: new Date().toISOString() })
-        .eq('id', validWsId)
-        .eq('user_id', userId);
+          const { error } = await supabase
+            .from('workspaces')
+            .update({ notes: updatedNotes, updated_at: new Date().toISOString() })
+            .eq('id', validWsId)
+            .eq('user_id', userId);
 
-      if (error) {
-        reportSupabaseError('saveWorkspaceNote', error, true);
-        return false;
+          if (!error) {
+            return true;
+          }
+        } catch {}
       }
-      return true;
+
+      if (typeof window !== 'undefined') {
+        const res = await fetch('/api/workspaces/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'saveWorkspaceNote',
+            userId,
+            workspaceId: validWsId,
+            note
+          })
+        });
+        if (res.ok) return true;
+      }
+      return false;
     } catch (err) {
-      reportSupabaseError('saveWorkspaceNote', err, true);
+      if (!isTransientNetworkOrAuthError(err)) {
+        reportSupabaseError('saveWorkspaceNote', err, true);
+      }
       return false;
     }
   }
