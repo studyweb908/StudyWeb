@@ -5,7 +5,7 @@ import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import { toValidUuid, isValidUuid, generateUuid } from '../utils/uuid.js';
 import { TranscriptProcessor, TranscriptResult, TranscriptValidationStatus, TranscriptValidationResult } from './TranscriptProcessor.js';
 import { cleanNotebookLMTitle, isRawUrlOrPlaceholderTitle, deriveAcademicTitleFromContent, isRawSystemFilename } from '../utils/notebookTitle.js';
-import { getServerGeminiApiKey } from '../utils/serverEnv.js';
+import { getServerGeminiApiKey, markGeminiApiKeyRejected } from '../utils/serverEnv.js';
 import {
   cleanSourceAnnouncements,
   cleanEducationalTopicOrTitle,
@@ -71,13 +71,27 @@ export function getGeminiClient(): GoogleGenAI | null {
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
-    apiVersion: 'v1beta',
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build'
       }
     }
   });
+}
+
+function isPipelineAuthError(err: any): boolean {
+  const status = err?.status || err?.statusCode || err?.error?.code;
+  const msg = String(err?.message || err || '');
+  return (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('API key not valid') ||
+    msg.includes('UNAUTHENTICATED') ||
+    msg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+    msg.includes('API_KEY_INVALID')
+  );
 }
 
 /**
@@ -453,7 +467,10 @@ export async function enrichUrlWithGeminiWebGrounding(
   initialTitle?: string,
   initialScrapedText?: string
 ): Promise<{ groundedTitle?: string; groundedContent: string }> {
-  const groundedModels = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+  if (!getGeminiApiKey()) {
+    return { groundedContent: '' };
+  }
+  const groundedModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
   const prompt = `Carefully inspect and analyze this exact URL from across the internet using URL Context and Google Search:
 URL: ${sourceUrl}
 ${initialTitle ? `Known Title / Label: ${initialTitle}` : ''}
@@ -468,6 +485,7 @@ Instructions:
 3. Start your response with "TITLE: <Exact Clean Title>" on the first line, followed by the full detailed breakdown.`;
 
   for (const model of groundedModels) {
+    if (!getGeminiApiKey()) break;
     try {
       const response = await ai.models.generateContent({
         model,
@@ -492,9 +510,12 @@ Instructions:
         };
       }
     } catch (err: any) {
+      if (isPipelineAuthError(err)) {
+        markGeminiApiKeyRejected(getGeminiApiKey());
+        break;
+      }
       const errMsg = String(err?.message || err || '');
       const isQuota = err?.status === 429 || errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED');
-      console.warn(`[URL Grounding] Model ${model} with urlContext+googleSearch notice:`, errMsg);
       if (isQuota) {
         // Google Search grounding quota is exhausted for this key — skip remaining grounded tool retries
         break;
@@ -524,6 +545,10 @@ Instructions:
           };
         }
       } catch (searchErr: any) {
+        if (isPipelineAuthError(searchErr)) {
+          markGeminiApiKeyRejected(getGeminiApiKey());
+          break;
+        }
         const searchMsg = String(searchErr?.message || searchErr || '');
         if (searchErr?.status === 429 || searchMsg.includes('429') || searchMsg.includes('RESOURCE_EXHAUSTED')) {
           break;
@@ -804,14 +829,14 @@ Instructions:
 
   // Active verified Gemini models (fastest & most reliable first)
   const modelCandidates = [
-    'gemini-3-flash-preview',
-    'gemini-3.1-flash-lite',
-    'gemini-4-hydrogen'
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite'
   ];
 
   let lastModelError: any = null;
 
   for (const model of modelCandidates) {
+    if (!getGeminiApiKey()) break;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const effectiveContents =
@@ -819,7 +844,7 @@ Instructions:
             ? contents[1].text
             : contents;
 
-        const supportsMinimalThinking = model === 'gemini-3.1-flash-lite' || model === 'gemini-3-flash-preview';
+        const supportsMinimalThinking = model === 'gemini-3.1-flash-lite';
         const supportsLowThinking = model === 'gemini-4-hydrogen';
 
         const response = await ai.models.generateContent({
@@ -892,18 +917,8 @@ Instructions:
         lastModelError = err;
         const status = err?.status || err?.statusCode || err?.error?.code || 'AI_MODEL_ERR';
         const msg = String(err?.message || '');
-        console.warn(`[Study Material Pipeline] Model ${model} (attempt ${attempt}) fallback notice [${status}]:`, msg.slice(0, 180));
-        const isAuthErr =
-          status === 401 ||
-          status === 403 ||
-          msg.includes('401') ||
-          msg.includes('403') ||
-          msg.includes('API key not valid') ||
-          msg.includes('UNAUTHENTICATED') ||
-          msg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
-          msg.includes('API_KEY_INVALID');
-        if (isAuthErr) {
-          // Do not retry other models when the key/token itself is rejected
+        if (isPipelineAuthError(err)) {
+          markGeminiApiKeyRejected(getGeminiApiKey());
           break;
         }
         const isQuota = status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
@@ -917,22 +932,10 @@ Instructions:
         break;
       }
     }
-    const lastMsg = String(lastModelError?.message || '');
-    const lastStatus = lastModelError?.status || lastModelError?.statusCode || lastModelError?.error?.code;
-    if (
-      lastStatus === 401 ||
-      lastStatus === 403 ||
-      lastMsg.includes('API key not valid') ||
-      lastMsg.includes('UNAUTHENTICATED') ||
-      lastMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
-      lastMsg.includes('API_KEY_INVALID')
-    ) {
+    if (isPipelineAuthError(lastModelError)) {
       break;
     }
   }
-
-  const finalErrMsg = lastModelError?.message || 'Gemini models unavailable; using local OCR and structured fallback analysis.';
-  console.warn('[Study Material Pipeline] Switching to local structured analysis fallback:', String(finalErrMsg).slice(0, 180));
 
   let fallbackText = enrichedSourceText;
   if (!fallbackText && fileBase64 && isImageFile) {
@@ -1328,7 +1331,9 @@ studyMaterialRouter.post('/process', async (req: Request, res: Response) => {
         youtubeAuthor
       });
     } catch (aiErr: any) {
-      console.warn('[Study Material Pipeline] Falling back to local OCR & structured analysis:', aiErr?.message || aiErr);
+      if (isPipelineAuthError(aiErr)) {
+        markGeminiApiKeyRejected(getGeminiApiKey());
+      }
       if (!sourceText && isImageUpload) {
         sourceText = await extractImageTextWithLocalOcr(fileBase64, fileMimeType, materialName);
       }

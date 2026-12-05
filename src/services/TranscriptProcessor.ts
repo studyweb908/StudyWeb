@@ -1423,7 +1423,7 @@ export class TranscriptProcessor {
     knownTitle = ''
   ): Promise<TranscriptSegment[]> {
     try {
-      const { getServerGeminiApiKey } = await import('../utils/serverEnv.js');
+      const { getServerGeminiApiKey, markGeminiApiKeyRejected } = await import('../utils/serverEnv.js');
       const apiKey = getServerGeminiApiKey();
       if (!apiKey) return [];
 
@@ -1433,7 +1433,7 @@ export class TranscriptProcessor {
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
       });
 
-      const streamModels = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite'];
+      const streamModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
       let text = '';
 
       for (const model of streamModels) {
@@ -1462,8 +1462,21 @@ Include all specific examples, names, numbers, stories, facts, definitions, form
           clearTimeout(timeout);
           text = response?.text?.trim() || '';
           if (text && text.length > 80) break;
-        } catch {
+        } catch (err: any) {
           clearTimeout(timeout);
+          const msg = String(err?.message || err || '');
+          const status = err?.status || err?.statusCode || err?.error?.code;
+          if (
+            status === 401 ||
+            status === 403 ||
+            msg.includes('API key not valid') ||
+            msg.includes('UNAUTHENTICATED') ||
+            msg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+            msg.includes('API_KEY_INVALID')
+          ) {
+            markGeminiApiKeyRejected(apiKey);
+            break;
+          }
         }
       }
 
@@ -1790,7 +1803,7 @@ Include all specific examples, names, numbers, stories, facts, definitions, form
 
     // Proceed to initiate AI summary with verified real transcript content
     try {
-      const { getServerGeminiApiKey } = await import('../utils/serverEnv.js');
+      const { getServerGeminiApiKey, markGeminiApiKeyRejected } = await import('../utils/serverEnv.js');
       const apiKey = getServerGeminiApiKey() || '';
 
       if (!apiKey) {
@@ -1810,9 +1823,8 @@ Include all specific examples, names, numbers, stories, facts, definitions, form
       });
 
       const candidateModels = [
-        'gemini-3-flash-preview',
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen'
+        'gemini-4-hydrogen',
+        'gemini-3.1-flash-lite'
       ];
 
       let text = '';
@@ -1848,8 +1860,20 @@ Instructions:
           });
           text = response?.text?.trim() || '';
           if (text) break;
-        } catch {
-          // Try next available model
+        } catch (err: any) {
+          const msg = String(err?.message || err || '');
+          const status = err?.status || err?.statusCode || err?.error?.code;
+          if (
+            status === 401 ||
+            status === 403 ||
+            msg.includes('API key not valid') ||
+            msg.includes('UNAUTHENTICATED') ||
+            msg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+            msg.includes('API_KEY_INVALID')
+          ) {
+            markGeminiApiKeyRejected(apiKey);
+            break;
+          }
         }
       }
 

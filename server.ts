@@ -322,32 +322,17 @@ export function recordModelQuotaCooldown(model: string, err?: any): void {
 }
 
 export function getAvailableCandidateModels(preferredModels: string[]): string[] {
-  // Ensure universally supported fast Gemini models are prioritized, with GA Gemini 2.5 fallback
   const normalized = Array.from(
     new Set(
       [
         ...preferredModels,
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite"
+        "gemini-4-hydrogen",
+        "gemini-3.1-flash-lite"
       ].filter(Boolean)
     )
   );
-  const reordered = [...normalized].sort((a, b) => {
-    const rank = (m: string) => {
-      if (m === "gemini-3.5-transcribe") return 0;
-      if (m === "gemini-3-flash-preview") return 1;
-      if (m === "gemini-3.1-flash-lite") return 2;
-      if (m === "gemini-4-hydrogen") return 3;
-      if (m === "gemini-2.5-flash") return 4;
-      if (m === "gemini-2.5-flash-lite") return 5;
-      return 6;
-    };
-    return rank(a) - rank(b);
-  });
-  const available = reordered.filter((m) => !isModelOnCooldown(m));
-  return available.length > 0 ? available : reordered;
+  const available = normalized.filter((m) => !isModelOnCooldown(m));
+  return available.length > 0 ? available : normalized;
 }
 
 export function summarizeModelError(err: any): string {
@@ -3196,9 +3181,33 @@ async function generateTutorVisualIfNeeded(
 
   const webKnowledgeCache = new Map<string, { expiresAt: number; result: RealWebKnowledgeResult }>();
 
+  function evaluateSimpleMathExpression(rawPrompt: string): string | null {
+    const cleaned = String(rawPrompt || "")
+      .trim()
+      .replace(/^(?:what\s+is|calculate|evaluate|compute|solve|find)\s+/i, "")
+      .replace(/[?=]+$/g, "")
+      .trim();
+    if (!/^[\d\s.+*/()^-]+$/.test(cleaned) || !/[+*/^-]/.test(cleaned) || !/\d/.test(cleaned)) {
+      return null;
+    }
+    try {
+      const jsExpr = cleaned.replace(/\^/g, "**");
+      if (!/^[\d\s.+*/()-]+$/.test(jsExpr)) return null;
+      const val = Function(`"use strict"; return (${jsExpr});`)();
+      if (typeof val === "number" && Number.isFinite(val)) {
+        const formatted = Number.isInteger(val) ? String(val) : Number(val.toFixed(6)).toString();
+        return `### Calculation Result\n$$${cleaned.replace(/\*/g, " \\times ")} = ${formatted}$$\n\n- **Expression:** \`${cleaned}\`\n- **Exact Value:** **${formatted}**`;
+      }
+    } catch {
+      // not a pure arithmetic expression
+    }
+    return null;
+  }
+
   function hasInstantBuiltInTopicKnowledge(rawPrompt: string): boolean {
     const trimmed = String(rawPrompt || "").trim();
     const qLower = trimmed.toLowerCase();
+    if (evaluateSimpleMathExpression(trimmed)) return true;
     return (
       /^(?:explain\s+a\s+(?:complex|difficult)\s+concept\s+step\s+by\s+step|explain\s+a\s+concept\s+using\s+general\s+knowledge)$/i.test(trimmed) ||
       /^summarize\s+key\s+ideas(?:\s+with\s+real-world\s+examples|\s+and\s+formulas\s+from\s+a\s+subject)?$/i.test(trimmed) ||
@@ -3210,6 +3219,10 @@ async function generateTutorVisualIfNeeded(
       /how\s+do\s+i\s+(?:deliver|summarize)\s+.*(?:60[\s-]*second|under\s+60\s+seconds).*interview/i.test(qLower) ||
       /what\s+common\s+mistakes\s+do\s+candidates\s+make|what\s+real-world\s+scenario\s+or\s+edge-case\s+interview\s+question/i.test(qLower) ||
       /\bquadratic\s+equations?\b|\bquadratic\s+formula\b/i.test(qLower) ||
+      /\bpythagorean\s+theorem\b|\bpythagoras\b/i.test(qLower) ||
+      /\bohm'?s\s+law\b/i.test(qLower) ||
+      /\bkinetic\s+energy\b/i.test(qLower) ||
+      /\bbinary\s+search\b/i.test(qLower) ||
       /\breverse\b.*\blinked\s+list\b|\blinked\s+list\b.*\breverse\b/i.test(qLower) ||
       /\bmachine\s+learning\b/i.test(qLower) ||
       (/\bmitosis\b/i.test(qLower) && /\bmeiosis\b/i.test(qLower)) ||
@@ -3733,6 +3746,65 @@ async function generateTutorVisualIfNeeded(
         return `**Newton's Second Law of Motion:**\n$$\\vec{F}_{\\text{net}} = m\\vec{a}$$\n\n**Variables:**\n- $\\vec{F}_{\\text{net}}$: Net external force acting on the object (in Newtons, $\\text{N}$ or $\\text{kg}\\cdot\\text{m/s}^2$).\n- $m$: Mass of the object (in kilograms, $\\text{kg}$).\n- $\\vec{a}$: Acceleration produced (in $\\text{m/s}^2$).`;
       }
       return `**Newton's Second Law of Motion** states that the rate of change of momentum of an object is directly proportional to the net external force applied, and the acceleration occurs in the direction of the net force:\n$$\\vec{F}_{\\text{net}} = m\\vec{a}$$\nwhere $F_{\\text{net}}$ is the net force in Newtons ($\\text{N}$), $m$ is mass in kilograms ($\\text{kg}$), and $a$ is acceleration in $\\text{m/s}^2$.`;
+    }
+
+    const directMathAnswer = evaluateSimpleMathExpression(rawTrimmed);
+    if (directMathAnswer) {
+      return directMathAnswer;
+    }
+
+    if (/\bohm'?s\s+law\b/i.test(qLower)) {
+      return [
+        `### Ohm's Law ($V = IR$)`,
+        `**Ohm's Law** states that the electric current ($I$) flowing through a conductor between two points is directly proportional to the voltage ($V$) across the two points and inversely proportional to the resistance ($R$):`,
+        `$$V = I \\cdot R \\quad \\Longleftrightarrow \\quad I = \\frac{V}{R} \\quad \\Longleftrightarrow \\quad R = \\frac{V}{I}$$`,
+        `- **$V$ (Voltage / Potential Difference):** Measured in **Volts ($\\text{V}$)**.`,
+        `- **$I$ (Electric Current):** Measured in **Amperes ($\\text{A}$)**.`,
+        `- **$R$ (Electrical Resistance):** Measured in **Ohms ($\\Omega$)**.`
+      ].join("\n");
+    }
+
+    if (/\bkinetic\s+energy\b/i.test(qLower)) {
+      return [
+        `### Kinetic Energy ($KE = \\frac{1}{2}mv^2$)`,
+        `**Kinetic energy** is the energy an object possesses due to its motion:`,
+        `$$KE = \\frac{1}{2}mv^2$$`,
+        `- **$KE$:** Kinetic energy in **Joules ($\\text{J}$)**.`,
+        `- **$m$:** Mass of the object in **kilograms ($\\text{kg}$)**.`,
+        `- **$v$:** Velocity (speed) of the object in **meters per second ($\\text{m/s}$)**.`,
+        `*Note:* Because velocity is squared, doubling an object's speed **quadruples** ($2^2 = 4\\times$) its kinetic energy.`
+      ].join("\n");
+    }
+
+    if (/\bpythagorean\s+theorem\b|\bpythagoras\b/i.test(qLower)) {
+      return [
+        `### Pythagorean Theorem ($a^2 + b^2 = c^2$)`,
+        `In any **right-angled triangle**, the square of the length of the hypotenuse ($c$, the side opposite the $90^\\circ$ angle) equals the sum of the squares of the other two sides ($a$ and $b$):`,
+        `$$a^2 + b^2 = c^2 \\quad \\Longrightarrow \\quad c = \\sqrt{a^2 + b^2}$$`,
+        `- **Example:** For a right triangle with legs $a = 3$ and $b = 4$, the hypotenuse is $c = \\sqrt{3^2 + 4^2} = \\sqrt{9 + 16} = \\sqrt{25} = 5$.`
+      ].join("\n");
+    }
+
+    if (/\bbinary\s+search\b/i.test(qLower)) {
+      return [
+        `### Binary Search ($O(\\log n)$ Time Complexity)`,
+        `**Binary search** finds the position of a target value within a **sorted array** by repeatedly dividing the search interval in half:`,
+        "```python",
+        "def binary_search(arr: list[int], target: int) -> int:",
+        "    left, right = 0, len(arr) - 1",
+        "    while left <= right:",
+        "        mid = left + (right - left) // 2",
+        "        if arr[mid] == target:",
+        "            return mid",
+        "        elif arr[mid] < target:",
+        "            left = mid + 1",
+        "        else:",
+        "            right = mid - 1",
+        "    return -1",
+        "```",
+        `- **Time Complexity:** $O(\\log n)$ worst and average case; $O(1)$ best case.`,
+        `- **Space Complexity:** $O(1)$ iterative ($O(\\log n)$ call-stack space if recursive).`
+      ].join("\n");
     }
 
     // 2. Mathematics: Quadratic Equations & Algebra
@@ -5724,16 +5796,33 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         sanitizeUntrustedDocumentText(groundedSourceContext).cleanText
       ].filter(Boolean).join('\n\n');
 
-      // Verified active Gemini models — gemini-3-flash-preview first for fast, accurate academic generation
-      const baseCandidateModels: string[] = [
-        "gemini-4-hydrogen",
-        "gemini-3.1-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-3.1-pro-preview",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite"
-      ];
+      // Task-based Gemini 4 / 3.1 Chatbot Model Router:
+      // - gemini-4-carbon for deep reasoning tasks
+      // - gemini-4-neon for particularly complex interactive tasks
+      // - gemini-4-hydrogen for general tasks
+      // - gemini-3.1-flash-lite for tasks that should happen fast
+      const isDeepReasoningTask =
+        deepResearch ||
+        modelMode === "deep" ||
+        /\b(prove|proof|rigorous\s+derivation|root\s+cause|security\s+audit|architectural\s+design|theorem\s+proof|formal\s+verification)\b/i.test(prompt);
+      const isComplexInteractiveTask =
+        !isDeepReasoningTask &&
+        (modelMode === "complex" ||
+          modelMode === "interactive" ||
+          /\b(code|python|javascript|typescript|java|c\+\+|sql|algorithm|implement|solve|calculate|derive|integral|derivative|differential|matrix|compare|contrast|difference\s+between|walk\s+me\s+through|step[\s-]*by[\s-]*step)\b/i.test(prompt));
+      const isFastTask =
+        !isDeepReasoningTask &&
+        !isComplexInteractiveTask &&
+        (modelMode === "fast" || isNarrowTargetedScope || prompt.split(/\s+/).length <= 8);
+
+      const baseCandidateModels: string[] = isDeepReasoningTask
+        ? ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-4-neon"]
+        : isComplexInteractiveTask
+        ? ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-4-carbon"]
+        : isFastTask
+        ? ["gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-4-neon"]
+        : ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-4-neon", "gemini-4-carbon"];
+
       const candidateModels: string[] = getAvailableCandidateModels(baseCandidateModels);
       const hasConfiguredGeminiKey = Boolean(getGeminiApiKey());
 
@@ -5803,35 +5892,52 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         }
       }
 
-      const buildContentsPayload = (partsToUse: any[], maxHistoryTurns: number = 6) => {
-        if (Array.isArray(history) && history.length > 0 && maxHistoryTurns > 0) {
-          const multiTurnContents: any[] = [];
-          for (const turn of history.slice(-maxHistoryTurns)) {
-            const turnRole = (turn.role === 'model' || turn.role === 'ai' || turn.role === 'assistant') ? 'model' : 'user';
-            const turnText = String(turn.content || turn.text || '').trim();
-            if (turnText) {
-              if (turnRole === 'model' && (
-                turnText.includes('Understanding "') && turnText.includes('involves breaking down the main concepts') ||
-                turnText.includes('Focus on the central principle, cause-and-effect mechanisms')
-              )) {
-                continue;
-              }
-              if (multiTurnContents.length === 0 && turnRole === 'model') {
-                continue;
-              }
-              const lastRole = multiTurnContents.length > 0 ? multiTurnContents[multiTurnContents.length - 1].role : null;
-              if (lastRole === turnRole) {
-                multiTurnContents[multiTurnContents.length - 1].parts[0].text += `\n\n${turnText}`;
-              } else {
-                multiTurnContents.push({
-                  role: turnRole,
-                  parts: [{ text: turnText }]
-                });
-              }
-            }
+      // Build sanitized multi-turn conversation history for ai.chats.create
+      const buildChatHistoryTurns = (maxHistoryTurns: number = 6) => {
+        const multiTurnHistory: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+        if (!Array.isArray(history) || history.length === 0 || maxHistoryTurns <= 0) {
+          return multiTurnHistory;
+        }
+        for (const turn of history.slice(-maxHistoryTurns)) {
+          const turnRole: 'user' | 'model' =
+            turn.role === 'model' || turn.role === 'ai' || turn.role === 'assistant' ? 'model' : 'user';
+          const turnText = String(turn.content || turn.text || '').trim();
+          if (!turnText) continue;
+          if (
+            turnRole === 'model' &&
+            ((turnText.includes('Understanding "') && turnText.includes('involves breaking down the main concepts')) ||
+              turnText.includes('Focus on the central principle, cause-and-effect mechanisms'))
+          ) {
+            continue;
           }
+          if (multiTurnHistory.length === 0 && turnRole === 'model') {
+            continue;
+          }
+          const lastRole = multiTurnHistory.length > 0 ? multiTurnHistory[multiTurnHistory.length - 1].role : null;
+          if (lastRole === turnRole) {
+            multiTurnHistory[multiTurnHistory.length - 1].parts[0].text += `\n\n${turnText}`;
+          } else {
+            multiTurnHistory.push({
+              role: turnRole,
+              parts: [{ text: turnText }]
+            });
+          }
+        }
+        // Ensure history ends on a 'model' turn so chat.sendMessage sends the new 'user' turn cleanly
+        if (multiTurnHistory.length > 0 && multiTurnHistory[multiTurnHistory.length - 1].role === 'user') {
+          const lastUserText = multiTurnHistory[multiTurnHistory.length - 1].parts[0].text;
+          if (lastUserText === prompt.trim()) {
+            multiTurnHistory.pop();
+          }
+        }
+        return multiTurnHistory;
+      };
 
-          const lastRole = multiTurnContents.length > 0 ? multiTurnContents[multiTurnContents.length - 1].role : null;
+      const buildContentsPayload = (partsToUse: any[], maxHistoryTurns: number = 6) => {
+        const priorTurns = buildChatHistoryTurns(maxHistoryTurns);
+        if (priorTurns.length > 0) {
+          const multiTurnContents: any[] = priorTurns.map(t => ({ role: t.role, parts: [...t.parts] }));
+          const lastRole = multiTurnContents[multiTurnContents.length - 1].role;
           if (lastRole === 'user') {
             multiTurnContents[multiTurnContents.length - 1].parts = partsToUse;
           } else {
@@ -5845,12 +5951,12 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         return partsToUse.length === 1 && partsToUse[0].text ? partsToUse[0].text : partsToUse;
       };
 
-      // Fast single-pass invocation across top active Gemini models without slow Google Search tool overhead unless deepResearch is requested
+      // Multi-turn Gemini Chatbot invocation via ai.chats.create / ai.models.generateContent
       const maxPasses = 1;
       let geminiGroundingCitations: Array<{ sourceName: string; page?: number; quote: string; url?: string }> = [];
 
       for (let pass = 0; pass < maxPasses && !responseText && !isCasualGreeting && hasConfiguredGeminiKey; pass++) {
-        const modelsForPass = candidateModels.slice(0, 2);
+        const modelsForPass = candidateModels.slice(0, 3);
         for (const currentModel of modelsForPass) {
           const modelStartTime = Date.now();
           try {
@@ -5863,7 +5969,6 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
 
             const ai = new GoogleGenAI({
               apiKey,
-              apiVersion: "v1beta",
               httpOptions: {
                 headers: {
                   "User-Agent": "aistudio-build",
@@ -5875,11 +5980,10 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
             let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
             try {
               const activeParts = currentTurnParts;
-              const contentsPayload = buildContentsPayload(activeParts, 6);
               const hasMediaOrVideoPart = activeParts.some((p: any) => Boolean(p?.fileData || p?.inlineData));
-              const isHydrogen = currentModel === "gemini-4-hydrogen";
-              const timeoutMs = hasMediaOrVideoPart ? 12000 : 5500;
-              const supportsMinimalThinking = currentModel.startsWith("gemini-3");
+              const isGemini4Series = currentModel.startsWith("gemini-4-");
+              const isFlashLite = currentModel === "gemini-3.1-flash-lite";
+              const timeoutMs = hasMediaOrVideoPart ? 12000 : isDeepReasoningTask ? 9000 : 5500;
               const shouldUseWebGrounding =
                 deepResearch &&
                 !hasRelevantWorkspaceMaterial &&
@@ -5887,23 +5991,44 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                 !isCasualGreeting &&
                 !isGoogleSearchOnCooldown();
 
-              const buildTutorModelConfig = (useSearch: boolean, includeThinking = true): Record<string, any> => ({
+              const buildTutorModelConfig = (useSearch: boolean): Record<string, any> => ({
                 systemInstruction,
                 ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
-                ...(isHydrogen ? {} : { temperature: 0.3 }),
-                ...(includeThinking && isHydrogen
-                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                  : includeThinking && supportsMinimalThinking
-                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                ...(isGemini4Series
+                  ? {
+                      thinkingConfig: {
+                        thinkingLevel: isDeepReasoningTask ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW
+                      }
+                    }
+                  : isFlashLite
+                  ? {
+                      thinkingConfig: {
+                        thinkingLevel: ThinkingLevel.MINIMAL
+                      }
+                    }
                   : {})
               });
 
-              const invokeTutorCall = async (useSearch: boolean, includeThinking = true) => {
-                const genPromise = ai.models.generateContent({
-                  model: currentModel,
-                  contents: contentsPayload,
-                  config: buildTutorModelConfig(useSearch, includeThinking)
-                });
+              const invokeTutorCall = async (useSearch: boolean) => {
+                const config = buildTutorModelConfig(useSearch);
+                let genPromise: Promise<any>;
+                if (!hasMediaOrVideoPart) {
+                  // Multi-turn chatbot interface via ai.chats.create + chat.sendMessage
+                  const chat = ai.chats.create({
+                    model: currentModel,
+                    history: buildChatHistoryTurns(6),
+                    config
+                  });
+                  genPromise = chat.sendMessage({
+                    message: prompt
+                  });
+                } else {
+                  genPromise = ai.models.generateContent({
+                    model: currentModel,
+                    contents: buildContentsPayload(activeParts, 6),
+                    config
+                  });
+                }
                 const modelTimeout = new Promise<never>((_, reject) => {
                   timeoutHandle = setTimeout(() => reject(new Error(`Model ${currentModel} timed out after ${timeoutMs}ms`)), timeoutMs);
                 });
@@ -5915,7 +6040,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                 return resVal;
               };
 
-              response = await invokeTutorCall(shouldUseWebGrounding, true);
+              response = await invokeTutorCall(shouldUseWebGrounding);
             } catch (retryErr: any) {
               if (timeoutHandle) clearTimeout(timeoutHandle);
               if (isQuotaOrRateLimitError(retryErr)) {
@@ -7637,7 +7762,7 @@ Return ONLY a valid JSON object matching this schema:
   "formulas": ["Equation 1 (in LaTeX or clear math notation)", "Equation 2"]
 }`;
 
-            const candidateModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3-flash-preview"];
+            const candidateModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
             for (const m of candidateModels) {
               try {
                 const isHydrogen = m === "gemini-4-hydrogen";
@@ -7684,11 +7809,17 @@ Return ONLY a valid JSON object matching this schema:
                   break;
                 }
               } catch (modelErr: any) {
-                console.warn(`[Process Material OCR] Model ${m} attempt warning:`, modelErr?.message || modelErr);
+                if (isAuthOrInvalidApiKeyError(modelErr)) {
+                  markGeminiApiKeyRejected(getGeminiApiKey());
+                  break;
+                }
+                console.log(`[Process Material OCR] Model ${m} fallback notice: ${modelErr?.status || 'ERR'}`);
               }
             }
-          } catch (ocrErr) {
-            console.warn("[Process Material] Gemini OCR exception:", ocrErr);
+          } catch (ocrErr: any) {
+            if (isAuthOrInvalidApiKeyError(ocrErr)) {
+              markGeminiApiKeyRejected(getGeminiApiKey());
+            }
           }
         }
 
@@ -7705,13 +7836,13 @@ Return ONLY a valid JSON object matching this schema:
               transcription = extractedContent;
             }
           } catch (localOcrErr) {
-            console.warn("[Process Material] Local OCR fallback note:", localOcrErr);
+            console.log("[Process Material] Local OCR fallback note");
           }
         }
       }
 
       // 3. Fallback Gemini textual synthesis if OCR was not done or if web content needs structuring
-      if (ai && extractedContent && (!summary || highlights.length === 0)) {
+      if (ai && getGeminiApiKey() && extractedContent && (!summary || highlights.length === 0)) {
         try {
           const synthesisPrompt = `Analyze the following academic study material resource titled "${resolvedTitle}" (${resourceType}):
 Source URL: ${sourceUrl || 'N/A'}
@@ -7746,8 +7877,10 @@ Return a JSON object:
             if (Array.isArray(p.highlights) && highlights.length === 0) highlights = p.highlights;
             if (Array.isArray(p.formulas) && formulas.length === 0) formulas = p.formulas;
           }
-        } catch (synthErr) {
-          console.warn("[Process Material] Text synthesis note:", synthErr);
+        } catch (synthErr: any) {
+          if (isAuthOrInvalidApiKeyError(synthErr)) {
+            markGeminiApiKeyRejected(getGeminiApiKey());
+          }
         }
       }
 
@@ -8063,7 +8196,7 @@ Return a valid JSON object matching the requested schema.`
       }
 
       let response: any = null;
-      const candidateModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3-flash-preview"];
+      const candidateModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
       for (const m of candidateModels) {
         try {
           const isHydrogen = m === "gemini-4-hydrogen";
@@ -8079,10 +8212,11 @@ Return a valid JSON object matching the requested schema.`
           });
           if (response && response.text) break;
         } catch (modelErr: any) {
-          console.error(`[Analyze Resource Error] Model ${m} failed:`, {
-            code: modelErr?.status || 'GEMINI_ANALYZE_ERR',
-            message: modelErr?.message || String(modelErr)
-          });
+          if (isAuthOrInvalidApiKeyError(modelErr)) {
+            markGeminiApiKeyRejected(getGeminiApiKey());
+            break;
+          }
+          console.log(`[Analyze Resource] Model ${m} fallback notice: ${modelErr?.status || 'ERR'}`);
         }
       }
 
@@ -8136,13 +8270,13 @@ Return a valid JSON object matching the requested schema.`
 
         res.json(fileObj);
       } else {
-        throw new Error("No response text received from Gemini API.");
+        const fallbackResult = generateLocalResourceAnalysis(req.body.name || req.body.url, req.body.type, req.body.size, req.body.url);
+        return res.json(fallbackResult);
       }
     } catch (error: any) {
-      console.error("[Analyze Resource Error] /api/analyze-resource failed:", {
-        code: error?.status || 'ANALYZE_RESOURCE_ERR',
-        message: error?.message || String(error)
-      });
+      if (isAuthOrInvalidApiKeyError(error)) {
+        markGeminiApiKeyRejected(getGeminiApiKey());
+      }
       const fallbackResult = generateLocalResourceAnalysis(req.body.name || req.body.url, req.body.type, req.body.size, req.body.url);
       res.json(fallbackResult);
     }
