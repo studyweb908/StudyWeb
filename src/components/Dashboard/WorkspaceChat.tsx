@@ -1832,7 +1832,7 @@ export default function WorkspaceChat({
     };
 
     stopSpeech();
-    setMessages(prev => [...prev, userMsg]);
+    setMessages(prev => [...prev.filter(m => !m.isError), userMsg]);
     setInputValue('');
     setAttachedDrafts([]); // Clear attachment queue
 

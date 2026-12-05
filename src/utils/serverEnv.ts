@@ -25,20 +25,31 @@ export function cleanRawKey(raw: unknown): string {
     .trim();
 }
 
-const rejectedRuntimeGeminiKeys = new Set<string>();
+const rejectedRuntimeGeminiKeys = new Map<string, number>();
+const REJECTED_KEY_TTL_MS = 15_000;
 
 export function markGeminiApiKeyRejected(raw: unknown): void {
   const cleaned = cleanRawKey(raw);
   if (cleaned) {
-    rejectedRuntimeGeminiKeys.add(cleaned);
+    rejectedRuntimeGeminiKeys.set(cleaned, Date.now() + REJECTED_KEY_TTL_MS);
   }
 }
 
-export function isValidGeminiApiKeyCandidate(raw: unknown): raw is string {
+function isKeyTemporarilyRejected(cleaned: string): boolean {
+  const until = rejectedRuntimeGeminiKeys.get(cleaned);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    rejectedRuntimeGeminiKeys.delete(cleaned);
+    return false;
+  }
+  return true;
+}
+
+export function isValidGeminiApiKeyCandidate(raw: unknown, ignoreRejectionCache = false): raw is string {
   const trimmed = cleanRawKey(raw);
   if (trimmed.length < 20) return false;
   if (/\s/.test(trimmed)) return false;
-  if (rejectedRuntimeGeminiKeys.has(trimmed)) return false;
+  if (!ignoreRejectionCache && isKeyTemporarilyRejected(trimmed)) return false;
   if (
     trimmed === "MY_GEMINI_API_KEY" ||
     trimmed === "YOUR_GEMINI_API_KEY" ||
@@ -188,6 +199,18 @@ export function getServerGeminiApiKeyCandidates(): GeminiKeyCandidate[] {
     }
   } catch {
     // ignore fs read errors
+  }
+
+  if (result.length === 0) {
+    for (const entry of rawEntries) {
+      if (isValidGeminiApiKeyCandidate(entry.value, true)) {
+        const cleaned = cleanRawKey(entry.value);
+        if (!seen.has(cleaned)) {
+          seen.add(cleaned);
+          result.push({ key: cleaned, sourceVar: entry.sourceVar });
+        }
+      }
+    }
   }
 
   return result;
