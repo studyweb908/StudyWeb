@@ -406,23 +406,6 @@ class AITutorBackgroundManager {
         }
       }
 
-      // If proxy cookie-check intercepted the request, synthesize a grounded response from active workspace materials
-      if ((!data || (!data.reply && !data.text)) && !isGreeting && lastErrorCode === 'PROXY_COOKIE_CHECK') {
-        const usableFiles = compactAttachedFiles.filter((f: any) => f && (f.summary || f.transcription || (Array.isArray(f.highlights) && f.highlights.length > 0)));
-        if (usableFiles.length > 0) {
-          const excerpts = usableFiles.slice(0, 3).map((f: any) => {
-            const body = [f.summary, ...(Array.isArray(f.highlights) ? f.highlights : []), f.transcription].filter(Boolean).join('\n');
-            return `### **${f.name || 'Study Material'}**\n${body.slice(0, 900)}`;
-          });
-          data = {
-            reply: excerpts.join('\n\n'),
-            activeWorkspaceContext: workspaceName,
-            activeContextFiles: usableFiles.map((f: any) => f.name).filter(Boolean),
-            followUpQuestions: rawFollowUps.slice(0, 3)
-          };
-        }
-      }
-
       const fallbackReply = isGreeting
         ? `Hi there! How can I help you today? Feel free to ask me any question, or upload files, notes, or links for me to analyze.`
         : lastServerErrorMessage || `Unable to get an AI response right now. Please try again.`;

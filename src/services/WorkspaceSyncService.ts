@@ -243,6 +243,30 @@ export class WorkspaceSyncService {
         reportSupabaseError('saveWorkspaceFile', error, true);
         return false;
       }
+
+      // Best-effort dual-write to workspace_materials if the table exists in the database
+      if (userId) {
+        Promise.resolve(
+          supabase
+            .from('workspace_materials')
+            .upsert(
+              {
+                id: validFileId,
+                user_id: userId,
+                workspace_id: validWsId,
+                file_name: cleanName || 'Study Material',
+                original_file_name: file.name || cleanName || 'Study Material',
+                file_type: file.type || 'doc',
+                file_size: file.size || '1 KB',
+                storage_path: file.storagePath || safeUrl || null,
+                extracted_text: file.contentText || file.transcription || file.summary || null,
+                updated_at: new Date().toISOString()
+              },
+              { onConflict: 'id' }
+            )
+        ).catch(() => {});
+      }
+
       return true;
     } catch (err: any) {
       reportSupabaseError('saveWorkspaceFile', err, true);

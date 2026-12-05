@@ -26,10 +26,11 @@ export const supabase = supabaseUrl && supabaseAnonKey
       },
       global: {
         fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-          // Route browser /rest/v1/* and /auth/v1/* calls through same-origin /sb proxy to prevent CORS blocks
+          // Route browser /rest/v1/*, /auth/v1/*, /storage/v1/*, and /functions/v1/* calls through same-origin /sb proxy to prevent CORS blocks
           let resolvedInput = input;
           let isSameOriginProxy = false;
           let pathname = '';
+          const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
           const rawUrl =
             typeof input === 'string'
               ? input
@@ -45,9 +46,9 @@ export const supabase = supabaseUrl && supabaseAnonKey
               const targetBase = new URL(supabaseUrl);
               if (
                 parsed.origin === targetBase.origin &&
-                targetBase.origin === DEFAULT_SUPABASE_URL &&
                 (parsed.pathname.startsWith('/rest/v1/') ||
                   parsed.pathname.startsWith('/auth/v1/') ||
+                  parsed.pathname.startsWith('/storage/v1/') ||
                   parsed.pathname.startsWith('/functions/v1/'))
               ) {
                 const proxiedUrl = `${window.location.origin}/sb${parsed.pathname}${parsed.search}`;
@@ -58,8 +59,20 @@ export const supabase = supabaseUrl && supabaseAnonKey
             } catch {}
           }
 
-          const buildSafeJsonFallback = () => {
+          const buildFallbackResponse = (lastErr?: any) => {
             const isAuthPath = pathname.startsWith('/auth/v1/');
+            if (method !== 'GET' && method !== 'HEAD') {
+              return new Response(
+                JSON.stringify({
+                  message: lastErr?.message || 'Unable to reach Supabase service',
+                  code: 'SUPABASE_NETWORK_ERROR'
+                }),
+                {
+                  status: 503,
+                  headers: { 'Content-Type': 'application/json' }
+                }
+              );
+            }
             const body = isAuthPath
               ? JSON.stringify({ user: null, session: null })
               : JSON.stringify([]);
@@ -69,7 +82,8 @@ export const supabase = supabaseUrl && supabaseAnonKey
             });
           };
 
-          const tryFallbacks = async (): Promise<Response> => {
+          const tryFallbacks = async (initialErr?: any): Promise<Response> => {
+            let lastErr = initialErr;
             if (isSameOriginProxy && serverApiProxyUrl) {
               try {
                 const apiProxyInput =
@@ -82,7 +96,9 @@ export const supabase = supabaseUrl && supabaseAnonKey
                 if (!apiCt.includes('text/html')) {
                   return apiRes;
                 }
-              } catch {}
+              } catch (err) {
+                lastErr = err;
+              }
             }
             if (isSameOriginProxy) {
               try {
@@ -94,9 +110,11 @@ export const supabase = supabaseUrl && supabaseAnonKey
                 if (!directCt.includes('text/html')) {
                   return directRes;
                 }
-              } catch {}
+              } catch (err) {
+                lastErr = err;
+              }
             }
-            return buildSafeJsonFallback();
+            return buildFallbackResponse(lastErr);
           };
 
           try {
@@ -113,8 +131,8 @@ export const supabase = supabaseUrl && supabaseAnonKey
             }
 
             return res;
-          } catch {
-            return await tryFallbacks();
+          } catch (err) {
+            return await tryFallbacks(err);
           }
         }
       }

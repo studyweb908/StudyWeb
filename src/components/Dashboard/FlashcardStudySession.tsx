@@ -368,9 +368,69 @@ export default function FlashcardStudySession({
     return { box1, box2, box3, total, masteryPct };
   }, [deckCards]);
 
+  // Hydrate saved Internet Flashcard Decks and Workspace card review progress from Supabase on mount/login
+  useEffect(() => {
+    let isCancelled = false;
+    (async () => {
+      try {
+        const headers = await getSupabaseAuthHeaders();
+        if (!headers.Authorization) return;
+        const res = await fetch('/api/flashcards/sync', {
+          method: 'GET',
+          headers
+        });
+        if (!res.ok || isCancelled) return;
+        const data = await res.json().catch(() => null);
+        if (!data || isCancelled) return;
+
+        if (Array.isArray(data.internetDecks) && data.internetDecks.length > 0) {
+          setInternetDecks((prev) => {
+            const byId = new Map<string, SavedInternetDeck>();
+            for (const d of [...data.internetDecks, ...prev]) {
+              if (d && d.id && Array.isArray(d.cards)) {
+                byId.set(d.id, d);
+              }
+            }
+            const merged = Array.from(byId.values());
+            persistSavedInternetDecks(merged);
+            return merged;
+          });
+        }
+      } catch {}
+    })();
+    return () => {
+      isCancelled = true;
+    };
+  }, []);
+
+  const syncFlashcardsToCloud = useCallback(
+    async (payload: {
+      internetDecks?: SavedInternetDeck[];
+      workspaceId?: string;
+      deckTitle?: string;
+      workspaceCards?: FlashcardItem[];
+      reviewEvent?: { cardId: string; deckId?: string; rating: string; newBox: number };
+    }) => {
+      try {
+        const headers = await getSupabaseAuthHeaders();
+        if (!headers.Authorization) return;
+        await fetch('/api/flashcards/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload)
+        });
+      } catch {}
+    },
+    []
+  );
+
   // Persist card updates to the exact target deck (ALWAYS passes FULL Workspace object when updating workspace)
   const saveCardsToDeck = useCallback(
-    (targetDeckId: string, nextCards: FlashcardItem[]) => {
+    (
+      targetDeckId: string,
+      nextCards: FlashcardItem[],
+      reviewEvent?: { cardId: string; deckId?: string; rating: string; newBox: number }
+    ) => {
       if (targetDeckId.startsWith('ws-')) {
         const wsId = targetDeckId.replace('ws-', '');
         const targetWs =
@@ -382,15 +442,25 @@ export default function FlashcardStudySession({
             flashcards: nextCards
           });
         }
+        syncFlashcardsToCloud({
+          workspaceId: wsId,
+          deckTitle: targetWs?.name || 'Workspace Flashcards',
+          workspaceCards: nextCards,
+          reviewEvent
+        });
       } else {
         setInternetDecks((prev) => {
           const next = prev.map((d) => (d.id === targetDeckId ? { ...d, cards: nextCards } : d));
           persistSavedInternetDecks(next);
+          syncFlashcardsToCloud({
+            internetDecks: next,
+            reviewEvent
+          });
           return next;
         });
       }
     },
-    [activeWorkspace, workspaces, onUpdateWorkspace]
+    [activeWorkspace, workspaces, onUpdateWorkspace, syncFlashcardsToCloud]
   );
 
   // Reading Overview Auto-Timer & Scroll Detector
@@ -473,7 +543,12 @@ export default function FlashcardStudySession({
           : c
       );
 
-      saveCardsToDeck(activeDeck.id, nextCards);
+      saveCardsToDeck(activeDeck.id, nextCards, {
+        cardId: currentCard.id,
+        deckId: activeDeck.id,
+        rating,
+        newBox: nextBox
+      });
       StudyTrackerService.recordStudyAction('flashcard', activeDeck.title);
 
       // Compute updated filtered cards to advance smoothly
@@ -1149,6 +1224,12 @@ export default function FlashcardStudySession({
             }
           })();
         }
+
+        syncFlashcardsToCloud({
+          workspaceId: targetWs.id,
+          deckTitle: targetWs.name || 'Workspace Flashcards',
+          workspaceCards: nextCards
+        });
       }
     } else {
       const newDeck: SavedInternetDeck = {
@@ -1163,6 +1244,7 @@ export default function FlashcardStudySession({
       setInternetDecks((prev) => {
         const next = [newDeck, ...prev];
         persistSavedInternetDecks(next);
+        syncFlashcardsToCloud({ internetDecks: next });
         return next;
       });
       setActiveDeckId(newDeck.id);

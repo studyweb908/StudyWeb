@@ -497,6 +497,7 @@ export async function createExpressApp(): Promise<express.Express> {
       const reqOrigin = req.headers.origin;
       if (reqOrigin) {
         res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+        res.setHeader("Access-Control-Allow-Credentials", "true");
         res.setHeader("Vary", "Origin");
       } else {
         res.setHeader("Access-Control-Allow-Origin", "*");
@@ -505,11 +506,11 @@ export async function createExpressApp(): Promise<express.Express> {
         "Access-Control-Allow-Headers",
         String(
           req.headers["access-control-request-headers"] ||
-            "authorization, x-client-info, apikey, content-type, x-studyweb-user-id, prefer, range, accept-profile, content-profile, x-supabase-api-version"
+            "authorization, x-client-info, apikey, content-type, x-studyweb-user-id, prefer, range, accept-profile, content-profile, x-supabase-api-version, x-upsert, cache-control"
         )
       );
       res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
-      res.setHeader("Access-Control-Expose-Headers", "content-range, x-supabase-api-version");
+      res.setHeader("Access-Control-Expose-Headers", "content-range, x-supabase-api-version, content-length, content-type");
       if (req.method === "OPTIONS") {
         return res.status(204).end();
       }
@@ -524,20 +525,25 @@ export async function createExpressApp(): Promise<express.Express> {
     next();
   });
 
-  // Same-origin & server-side Supabase REST/Auth/Edge-Functions proxy (/sb and /api/supabase-proxy)
+  // Same-origin & server-side Supabase REST/Auth/Storage/Edge-Functions proxy (/sb and /api/supabase-proxy)
   app.use(["/sb", "/api/supabase-proxy", "/api/sb"], async (req, res) => {
     const reqOrigin = req.headers.origin;
     if (reqOrigin) {
       res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
       res.setHeader("Vary", "Origin");
     } else {
       res.setHeader("Access-Control-Allow-Origin", "*");
     }
     res.setHeader(
       "Access-Control-Allow-Headers",
-      String(req.headers["access-control-request-headers"] || "apikey, authorization, content-type, prefer, range, accept-profile, content-profile, x-client-info, x-supabase-api-version, x-studyweb-user-id")
+      String(
+        req.headers["access-control-request-headers"] ||
+          "apikey, authorization, content-type, prefer, range, accept-profile, content-profile, x-client-info, x-supabase-api-version, x-studyweb-user-id, x-upsert, cache-control"
+      )
     );
     res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Expose-Headers", "content-range, x-supabase-api-version, content-length, content-type");
     if (req.method === "OPTIONS") {
       return res.status(204).end();
     }
@@ -547,6 +553,7 @@ export async function createExpressApp(): Promise<express.Express> {
     if (
       !strippedPath.startsWith("/rest/v1/") &&
       !strippedPath.startsWith("/auth/v1/") &&
+      !strippedPath.startsWith("/storage/v1/") &&
       !strippedPath.startsWith("/functions/v1/")
     ) {
       return res.status(404).json({ error: "Unsupported proxy path" });
@@ -557,6 +564,11 @@ export async function createExpressApp(): Promise<express.Express> {
       process.env.SUPABASE_URL ||
       DEFAULT_SUPABASE_URL
     ).replace(/\/+$/, "");
+
+    const fallbackAnonKey =
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      DEFAULT_SUPABASE_KEY;
 
     try {
       const forwardHeaders: Record<string, string> = {};
@@ -571,6 +583,8 @@ export async function createExpressApp(): Promise<express.Express> {
         "content-profile",
         "x-client-info",
         "x-supabase-api-version",
+        "x-upsert",
+        "cache-control",
         "if-none-match",
         "if-modified-since",
       ]) {
@@ -578,6 +592,9 @@ export async function createExpressApp(): Promise<express.Express> {
         if (typeof val === "string" && val.length > 0) {
           forwardHeaders[key] = val;
         }
+      }
+      if (!forwardHeaders["apikey"] && fallbackAnonKey) {
+        forwardHeaders["apikey"] = fallbackAnonKey;
       }
 
       let rawBody: Buffer | undefined;
@@ -748,6 +765,7 @@ export async function createExpressApp(): Promise<express.Express> {
         ? userMeta.quiz_history_v1
         : [];
       let profileSessions: any[] = [];
+      let relationalSessions: any[] = [];
       if (supabase) {
         try {
           const { data: profRow } = await supabase
@@ -759,12 +777,59 @@ export async function createExpressApp(): Promise<express.Express> {
             profileSessions = profRow.onboarding_data.quiz_history_v1;
           }
         } catch {}
+
+        try {
+          const [quizzesRes, attemptsRes] = await Promise.all([
+            supabase.from("quizzes").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(40),
+            supabase.from("quiz_attempts").select("*").eq("user_id", userId).order("completed_at", { ascending: true }).limit(200),
+          ]);
+          const dbQuizzes = Array.isArray(quizzesRes.data) ? quizzesRes.data : [];
+          const dbAttempts = Array.isArray(attemptsRes.data) ? attemptsRes.data : [];
+          const attemptsByQuizId = new Map<string, any[]>();
+          for (const att of dbAttempts) {
+            const qid = String(att.quiz_id || "");
+            if (!qid) continue;
+            if (!attemptsByQuizId.has(qid)) attemptsByQuizId.set(qid, []);
+            attemptsByQuizId.get(qid)!.push({
+              id: String(att.id),
+              score: Number(att.score) || 0,
+              totalQuestions: Number(att.total_questions) || 0,
+              percentage: Number(att.percentage) || 0,
+              completedAt: att.completed_at || new Date().toISOString(),
+              userAnswers: att.answers && typeof att.answers === "object" ? att.answers : undefined,
+            });
+          }
+          relationalSessions = dbQuizzes
+            .filter((q: any) => q && q.id && Array.isArray(q.questions) && q.questions.length > 0)
+            .map((q: any) => {
+              const qAttempts = attemptsByQuizId.get(String(q.id)) || [];
+              const latestAtt = qAttempts.length > 0 ? qAttempts[qAttempts.length - 1] : null;
+              return {
+                id: String(q.id),
+                userId,
+                topic: q.title || "Study Quiz",
+                sourceType: q.workspace_id ? "uploaded" : "internet",
+                workspaceId: q.workspace_id || undefined,
+                quizType: "MCQ",
+                difficulty: q.difficulty || "Medium",
+                totalQuestions: q.questions.length,
+                questions: q.questions,
+                createdAt: q.created_at || new Date().toISOString(),
+                lastAttemptedAt: latestAtt?.completedAt || q.created_at,
+                lastScore: latestAtt ? latestAtt.score : undefined,
+                lastPercentage: latestAtt ? latestAtt.percentage : undefined,
+                attemptCount: qAttempts.length,
+                userAnswers: latestAtt?.userAnswers,
+                attempts: qAttempts,
+              };
+            });
+        } catch {}
       }
 
       const memSessions = serverQuizHistoryStore.get(userId) || [];
       const byId = new Map<string, any>();
 
-      for (const list of [profileSessions, rawMetaSessions, memSessions]) {
+      for (const list of [profileSessions, relationalSessions, rawMetaSessions, memSessions]) {
         for (const item of list) {
           if (!item || typeof item !== "object" || !item.id || !Array.isArray(item.questions)) {
             continue;
@@ -774,13 +839,16 @@ export async function createExpressApp(): Promise<express.Express> {
             continue;
           }
           const normalized = { ...item, userId };
-          const prev = byId.get(item.id);
+          const key = String(item.id);
+          const uuidKey = toValidUuid(key);
+          const existingKey = byId.has(key) ? key : byId.has(uuidKey) ? uuidKey : key;
+          const prev = byId.get(existingKey);
           if (!prev) {
-            byId.set(item.id, normalized);
+            byId.set(existingKey, normalized);
           } else {
             const prevAttempts = Number(prev.attemptCount) || (Array.isArray(prev.attempts) ? prev.attempts.length : 0);
             const currAttempts = Number(normalized.attemptCount) || (Array.isArray(normalized.attempts) ? normalized.attempts.length : 0);
-            byId.set(item.id, currAttempts >= prevAttempts ? normalized : prev);
+            byId.set(existingKey, currAttempts >= prevAttempts ? normalized : prev);
           }
         }
       }
@@ -833,8 +901,7 @@ export async function createExpressApp(): Promise<express.Express> {
       serverQuizHistoryStore.set(userId, sanitized);
 
       if (supabase) {
-        // Store quiz history inside public.profiles.onboarding_data (not auth user_metadata)
-        // so the Supabase JWT never bloats past Cloudflare's HTTP header limit.
+        // 1. Store quiz history inside public.profiles.onboarding_data (not auth user_metadata)
         let savedToProfile = false;
         try {
           const { data: profRow } = await supabase
@@ -870,6 +937,58 @@ export async function createExpressApp(): Promise<express.Express> {
           }
         } catch {}
 
+        // 2. Also persist quizzes and each independent attempt into relational `quizzes` and `quiz_attempts` tables
+        try {
+          for (const s of sanitized.slice(0, 20)) {
+            const quizUuid = toValidUuid(String(s.id));
+            const rawWsId = s.workspaceId && s.workspaceId !== "general-study" ? String(s.workspaceId) : null;
+            let validWsUuid: string | null = null;
+            if (rawWsId) {
+              const candidateWsUuid = toValidUuid(rawWsId);
+              const { data: wsExists } = await supabase
+                .from("workspaces")
+                .select("id")
+                .eq("id", candidateWsUuid)
+                .eq("user_id", userId)
+                .maybeSingle();
+              if (wsExists?.id) validWsUuid = candidateWsUuid;
+            }
+
+            await supabase.from("quizzes").upsert(
+              {
+                id: quizUuid,
+                user_id: userId,
+                workspace_id: validWsUuid,
+                title: String(s.topic || "Study Quiz").slice(0, 250),
+                questions: s.questions,
+                created_at: s.createdAt || new Date().toISOString(),
+              },
+              { onConflict: "id" }
+            );
+
+            const attemptsList = Array.isArray(s.attempts) ? s.attempts : [];
+            for (let idx = 0; idx < attemptsList.length; idx++) {
+              const att = attemptsList[idx];
+              if (!att || typeof att !== "object") continue;
+              const attUuid = toValidUuid(String(att.id || `${quizUuid}-attempt-${idx + 1}`));
+              await supabase.from("quiz_attempts").upsert(
+                {
+                  id: attUuid,
+                  quiz_id: quizUuid,
+                  user_id: userId,
+                  workspace_id: validWsUuid,
+                  score: Number(att.score) || 0,
+                  total_questions: Number(att.totalQuestions || s.totalQuestions || s.questions.length) || 0,
+                  percentage: Number(att.percentage) || 0,
+                  answers: att.userAnswers && typeof att.userAnswers === "object" ? att.userAnswers : {},
+                  completed_at: att.completedAt || s.lastAttemptedAt || new Date().toISOString(),
+                },
+                { onConflict: "id" }
+              );
+            }
+          }
+        } catch {}
+
         if (savedToProfile && Array.isArray(userMeta?.quiz_history_v1)) {
           try {
             await supabase.auth.updateUser({
@@ -887,6 +1006,496 @@ export async function createExpressApp(): Promise<express.Express> {
       return res.status(500).json({
         success: false,
         error: err?.message || "Failed to save quiz history",
+      });
+    }
+  });
+
+  // Authoritative Server-Side AI Tutor Conversation Store & Flashcard Store (isolated by verified Supabase user ID)
+  const serverAIConversationStore = new Map<string, Record<string, any[]>>();
+  const serverFlashcardStore = new Map<string, { internetDecks: any[]; workspaceDecks: Record<string, any[]> }>();
+
+  async function persistAIConversationForUser(params: {
+    supabase: any;
+    userId: string;
+    userEmail?: string;
+    workspaceId: string;
+    workspaceName?: string;
+    messages: any[];
+  }): Promise<void> {
+    const { supabase, userId, userEmail, workspaceId, workspaceName, messages } = params;
+    const wsKey = String(workspaceId || "general-study").trim() || "general-study";
+    const cleanMessages = (Array.isArray(messages) ? messages : [])
+      .filter((m: any) => m && typeof m === "object" && !m.isError && String(m.text || m.content || "").trim())
+      .slice(-80);
+
+    const userConvs = serverAIConversationStore.get(userId) || {};
+    userConvs[wsKey] = cleanMessages;
+    serverAIConversationStore.set(userId, userConvs);
+
+    if (!supabase) return;
+
+    // 1. Persist to relational ai_conversations + ai_messages tables (if created in Supabase)
+    try {
+      const convUuid = toValidUuid(`ai-conv-${userId}-${wsKey}`);
+      let validWsUuid: string | null = null;
+      if (wsKey !== "general-study") {
+        const candidateWs = toValidUuid(wsKey);
+        const { data: wsRow } = await supabase
+          .from("workspaces")
+          .select("id")
+          .eq("id", candidateWs)
+          .eq("user_id", userId)
+          .maybeSingle();
+        if (wsRow?.id) validWsUuid = candidateWs;
+      }
+
+      const convRes = await supabase.from("ai_conversations").upsert(
+        {
+          id: convUuid,
+          user_id: userId,
+          workspace_id: validWsUuid,
+          title:
+            workspaceName ||
+            (wsKey === "general-study" ? "General AI Tutor" : `Workspace Conversation (${wsKey})`),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "id" }
+      );
+
+      if (!convRes.error) {
+        const msgRows = cleanMessages
+          .filter((m: any) => m.id !== "welcome-msg" && !String(m.id || "").startsWith("welcome-"))
+          .map((m: any, idx: number) => ({
+            id: toValidUuid(`ai-msg-${userId}-${wsKey}-${m.id || idx}`),
+            conversation_id: convUuid,
+            user_id: userId,
+            role: m.sender === "user" || m.role === "user" ? "user" : "assistant",
+            content: String(m.text || m.content || ""),
+            metadata: {
+              msgId: m.id || `msg-${idx}`,
+              time: m.time || "",
+              source: m.source,
+              citations: m.citations,
+              followUpQuestions: m.followUpQuestions,
+              activeWorkspaceContext: m.activeWorkspaceContext,
+              orderIndex: idx,
+            },
+          }));
+        if (msgRows.length > 0) {
+          await supabase.from("ai_messages").upsert(msgRows, { onConflict: "id" });
+        }
+      }
+    } catch {}
+
+    // 2. Also persist to live profiles.onboarding_data.ai_tutor_chats_v1 so cross-device restore works immediately
+    try {
+      const { data: profRow } = await supabase
+        .from("profiles")
+        .select("onboarding_data")
+        .eq("id", userId)
+        .maybeSingle();
+      const prevOnboarding =
+        profRow?.onboarding_data && typeof profRow.onboarding_data === "object"
+          ? profRow.onboarding_data
+          : {};
+      const prevChats =
+        prevOnboarding.ai_tutor_chats_v1 && typeof prevOnboarding.ai_tutor_chats_v1 === "object"
+          ? prevOnboarding.ai_tutor_chats_v1
+          : {};
+      const mergedOnboarding = {
+        ...prevOnboarding,
+        ai_tutor_chats_v1: {
+          ...prevChats,
+          [wsKey]: cleanMessages,
+        },
+        ai_tutor_chats_updated_at: new Date().toISOString(),
+      };
+      const { data: updatedRow, error: updErr } = await supabase
+        .from("profiles")
+        .update({ onboarding_data: mergedOnboarding, updated_at: new Date().toISOString() })
+        .eq("id", userId)
+        .select("id")
+        .maybeSingle();
+      if (updErr || !updatedRow?.id) {
+        await supabase.from("profiles").upsert({
+          id: userId,
+          email: userEmail || "",
+          onboarding_data: mergedOnboarding,
+          updated_at: new Date().toISOString(),
+        });
+      }
+    } catch {}
+  }
+
+  // GET /api/ai-tutor/conversations — Load persisted AI Tutor conversation history for the authenticated user
+  app.get("/api/ai-tutor/conversations", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { userId, supabase } = await verifyQuizHistoryUser(req);
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          error: "Authentication required to load AI Tutor conversations.",
+          messages: [],
+        });
+      }
+
+      const wsKey = String(req.query?.workspaceId || "general-study").trim() || "general-study";
+      let relationalMessages: any[] = [];
+      let profileMessages: any[] = [];
+
+      if (supabase) {
+        // 1. Check relational ai_conversations + ai_messages tables
+        try {
+          const convUuid = toValidUuid(`ai-conv-${userId}-${wsKey}`);
+          const { data: msgRows, error: msgErr } = await supabase
+            .from("ai_messages")
+            .select("*")
+            .eq("conversation_id", convUuid)
+            .eq("user_id", userId)
+            .order("created_at", { ascending: true });
+          if (!msgErr && Array.isArray(msgRows) && msgRows.length > 0) {
+            relationalMessages = msgRows
+              .sort((a: any, b: any) => {
+                const idxA = typeof a.metadata?.orderIndex === "number" ? a.metadata.orderIndex : 0;
+                const idxB = typeof b.metadata?.orderIndex === "number" ? b.metadata.orderIndex : 0;
+                if (idxA !== idxB) return idxA - idxB;
+                return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+              })
+              .map((r: any) => ({
+                id: r.metadata?.msgId || r.id,
+                sender: r.role === "user" ? "user" : "ai",
+                text: r.content,
+                time: r.metadata?.time || "Saved",
+                source: r.metadata?.source || "StudyWeb AI Tutor",
+                citations: r.metadata?.citations,
+                followUpQuestions: r.metadata?.followUpQuestions,
+                activeWorkspaceContext: r.metadata?.activeWorkspaceContext,
+              }));
+          }
+        } catch {}
+
+        // 2. Check profiles.onboarding_data.ai_tutor_chats_v1
+        try {
+          const { data: profRow } = await supabase
+            .from("profiles")
+            .select("onboarding_data")
+            .eq("id", userId)
+            .maybeSingle();
+          const chatsObj = profRow?.onboarding_data?.ai_tutor_chats_v1;
+          if (chatsObj && typeof chatsObj === "object" && Array.isArray(chatsObj[wsKey])) {
+            profileMessages = chatsObj[wsKey];
+          }
+        } catch {}
+      }
+
+      const memMessages = serverAIConversationStore.get(userId)?.[wsKey] || [];
+      const bestList =
+        profileMessages.length >= relationalMessages.length && profileMessages.length >= memMessages.length
+          ? profileMessages
+          : relationalMessages.length >= memMessages.length
+          ? relationalMessages
+          : memMessages;
+
+      return res.json({
+        success: true,
+        userId,
+        workspaceId: wsKey,
+        messages: bestList,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to load AI Tutor conversation",
+        messages: [],
+      });
+    }
+  });
+
+  // POST /api/ai-tutor/conversations — Persist AI Tutor conversation history for the authenticated user
+  app.post("/api/ai-tutor/conversations", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { userId, userEmail, supabase } = await verifyQuizHistoryUser(req);
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          error: "Authentication required to save AI Tutor conversations.",
+        });
+      }
+
+      const wsKey = String(req.body?.workspaceId || "general-study").trim() || "general-study";
+      const wsName = req.body?.workspaceName ? String(req.body.workspaceName) : undefined;
+      const incomingMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+
+      await persistAIConversationForUser({
+        supabase,
+        userId,
+        userEmail,
+        workspaceId: wsKey,
+        workspaceName: wsName,
+        messages: incomingMessages,
+      });
+
+      return res.json({
+        success: true,
+        userId,
+        workspaceId: wsKey,
+        savedCount: incomingMessages.length,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to save AI Tutor conversation",
+      });
+    }
+  });
+
+  // GET /api/flashcards/sync — Retrieve persisted flashcard decks and card review progress for the authenticated user
+  app.get("/api/flashcards/sync", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { userId, supabase } = await verifyQuizHistoryUser(req);
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          error: "Authentication required to load flashcards.",
+          internetDecks: [],
+          workspaceDecks: {},
+        });
+      }
+
+      let internetDecks: any[] = [];
+      let workspaceDecks: Record<string, any[]> = {};
+
+      if (supabase) {
+        try {
+          const { data: profRow } = await supabase
+            .from("profiles")
+            .select("onboarding_data")
+            .eq("id", userId)
+            .maybeSingle();
+          const fcData = profRow?.onboarding_data?.flashcard_decks_v1;
+          if (fcData && typeof fcData === "object") {
+            if (Array.isArray(fcData.internetDecks)) {
+              internetDecks = fcData.internetDecks;
+            }
+            if (fcData.workspaceDecks && typeof fcData.workspaceDecks === "object") {
+              workspaceDecks = fcData.workspaceDecks;
+            }
+          }
+        } catch {}
+
+        // Also check relational flashcards table for any workspace cards
+        try {
+          const { data: dbCards } = await supabase
+            .from("flashcards")
+            .select("*")
+            .eq("user_id", userId)
+            .order("created_at", { ascending: false })
+            .limit(300);
+          if (Array.isArray(dbCards) && dbCards.length > 0) {
+            for (const c of dbCards) {
+              const wsId = String(c.workspace_id || "");
+              if (!wsId) continue;
+              if (!Array.isArray(workspaceDecks[wsId])) {
+                workspaceDecks[wsId] = [];
+              }
+              const exists = workspaceDecks[wsId].some(
+                (ec: any) => ec.id === c.id || (ec.front === c.front && ec.back === c.back)
+              );
+              if (!exists) {
+                workspaceDecks[wsId].push({
+                  id: String(c.id),
+                  front: c.front,
+                  back: c.back,
+                  topic: "Study Concept",
+                  difficulty: c.difficulty === 3 ? "Hard" : c.difficulty === 1 ? "Easy" : "Medium",
+                  box: (c.box === 2 || c.box === 3 ? c.box : 1) as 1 | 2 | 3,
+                  bookmarked: Boolean(c.bookmarked),
+                  lastStudied: c.last_reviewed || c.created_at,
+                });
+              }
+            }
+          }
+        } catch {}
+      }
+
+      const mem = serverFlashcardStore.get(userId);
+      if (mem) {
+        if (internetDecks.length === 0 && mem.internetDecks.length > 0) {
+          internetDecks = mem.internetDecks;
+        }
+        workspaceDecks = { ...mem.workspaceDecks, ...workspaceDecks };
+      }
+
+      return res.json({
+        success: true,
+        userId,
+        internetDecks,
+        workspaceDecks,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to load flashcards",
+        internetDecks: [],
+        workspaceDecks: {},
+      });
+    }
+  });
+
+  // POST /api/flashcards/sync — Persist flashcard decks, cards, and review progress across devices
+  app.post("/api/flashcards/sync", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { userId, userEmail, supabase } = await verifyQuizHistoryUser(req);
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          error: "Authentication required to save flashcards.",
+        });
+      }
+
+      const incomingInternetDecks = Array.isArray(req.body?.internetDecks) ? req.body.internetDecks : undefined;
+      const incomingWorkspaceId = req.body?.workspaceId ? String(req.body.workspaceId) : undefined;
+      const incomingWorkspaceCards = Array.isArray(req.body?.workspaceCards) ? req.body.workspaceCards : undefined;
+      const reviewEvent = req.body?.reviewEvent && typeof req.body.reviewEvent === "object" ? req.body.reviewEvent : undefined;
+
+      const existingMem = serverFlashcardStore.get(userId) || { internetDecks: [], workspaceDecks: {} };
+      if (incomingInternetDecks) {
+        existingMem.internetDecks = incomingInternetDecks.slice(0, 30);
+      }
+      if (incomingWorkspaceId && incomingWorkspaceCards) {
+        existingMem.workspaceDecks[incomingWorkspaceId] = incomingWorkspaceCards;
+      }
+      serverFlashcardStore.set(userId, existingMem);
+
+      if (supabase) {
+        // 1. Update profiles.onboarding_data.flashcard_decks_v1
+        try {
+          const { data: profRow } = await supabase
+            .from("profiles")
+            .select("onboarding_data")
+            .eq("id", userId)
+            .maybeSingle();
+          const prevOnboarding =
+            profRow?.onboarding_data && typeof profRow.onboarding_data === "object"
+              ? profRow.onboarding_data
+              : {};
+          const prevFc =
+            prevOnboarding.flashcard_decks_v1 && typeof prevOnboarding.flashcard_decks_v1 === "object"
+              ? prevOnboarding.flashcard_decks_v1
+              : { internetDecks: [], workspaceDecks: {} };
+
+          const nextInternetDecks = incomingInternetDecks
+            ? incomingInternetDecks.slice(0, 30)
+            : Array.isArray(prevFc.internetDecks)
+            ? prevFc.internetDecks
+            : [];
+          const nextWorkspaceDecks = {
+            ...(prevFc.workspaceDecks && typeof prevFc.workspaceDecks === "object" ? prevFc.workspaceDecks : {}),
+            ...(incomingWorkspaceId && incomingWorkspaceCards ? { [incomingWorkspaceId]: incomingWorkspaceCards } : {}),
+          };
+
+          const mergedOnboarding = {
+            ...prevOnboarding,
+            flashcard_decks_v1: {
+              internetDecks: nextInternetDecks,
+              workspaceDecks: nextWorkspaceDecks,
+              updatedAt: new Date().toISOString(),
+            },
+          };
+
+          const { data: updatedRow, error: updErr } = await supabase
+            .from("profiles")
+            .update({ onboarding_data: mergedOnboarding, updated_at: new Date().toISOString() })
+            .eq("id", userId)
+            .select("id")
+            .maybeSingle();
+          if (updErr || !updatedRow?.id) {
+            await supabase.from("profiles").upsert({
+              id: userId,
+              email: userEmail || "",
+              onboarding_data: mergedOnboarding,
+              updated_at: new Date().toISOString(),
+            });
+          }
+        } catch {}
+
+        // 2. If workspaceId + workspaceCards provided, also update workspaces.flashcards and relational flashcard_decks / flashcards tables
+        if (incomingWorkspaceId && incomingWorkspaceCards) {
+          const validWsUuid = toValidUuid(incomingWorkspaceId);
+          try {
+            await supabase
+              .from("workspaces")
+              .update({
+                flashcards: incomingWorkspaceCards,
+                updated_at: new Date().toISOString(),
+              })
+              .eq("id", validWsUuid)
+              .eq("user_id", userId);
+          } catch {}
+
+          try {
+            const deckUuid = toValidUuid(`fc-deck-${userId}-${validWsUuid}`);
+            await supabase.from("flashcard_decks").upsert(
+              {
+                id: deckUuid,
+                user_id: userId,
+                workspace_id: validWsUuid,
+                title: String(req.body?.deckTitle || "Workspace Flashcards"),
+              },
+              { onConflict: "id" }
+            );
+
+            for (let i = 0; i < incomingWorkspaceCards.length; i++) {
+              const c = incomingWorkspaceCards[i];
+              if (!c || typeof c !== "object") continue;
+              const cardUuid = toValidUuid(String(c.id || `fc-${userId}-${validWsUuid}-${i}`));
+              await supabase.from("flashcards").upsert(
+                {
+                  id: cardUuid,
+                  user_id: userId,
+                  workspace_id: validWsUuid,
+                  deck_id: deckUuid,
+                  front: String(c.front || c.question || "Concept"),
+                  back: String(c.back || c.answer || ""),
+                  difficulty: c.difficulty === "Hard" ? 3 : c.difficulty === "Easy" ? 1 : 2,
+                  review_count: Number(c.reviewCount || (c.box && c.box > 1 ? c.box : 0)) || 0,
+                  last_reviewed: c.lastStudied || null,
+                },
+                { onConflict: "id" }
+              );
+            }
+          } catch {}
+        }
+
+        // 3. If a reviewEvent is provided, also record in flashcard_reviews table (if created)
+        if (reviewEvent && reviewEvent.cardId) {
+          try {
+            const cardUuid = toValidUuid(String(reviewEvent.cardId));
+            const deckUuid = reviewEvent.deckId ? toValidUuid(String(reviewEvent.deckId)) : null;
+            await supabase.from("flashcard_reviews").insert({
+              user_id: userId,
+              deck_id: deckUuid,
+              flashcard_id: cardUuid,
+              rating: String(reviewEvent.rating || "good"),
+              new_box: Number(reviewEvent.newBox) || 1,
+              reviewed_at: new Date().toISOString(),
+            });
+          } catch {}
+        }
+      }
+
+      return res.json({
+        success: true,
+        userId,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to sync flashcards",
       });
     }
   });
@@ -4623,11 +5232,11 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         sanitizeUntrustedDocumentText(groundedSourceContext).cleanText
       ].filter(Boolean).join('\n\n');
 
-      // Verified active Gemini models — hydrogen (thinking) first for accuracy, flash + GA fallbacks next
+      // Verified active Gemini models — gemini-3-flash-preview first for fast, accurate academic generation
       const baseCandidateModels: string[] = [
-        "gemini-4-hydrogen",
         "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-flash-lite-preview",
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite"
       ];
@@ -4899,7 +5508,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         }
       }
 
-      // Handle failed Gemini invocation or keyless synthesis safely without dummy placeholders
+      // Handle failed Gemini invocation or proxy OAuth restriction safely without dummy placeholders
       if (!responseText) {
         if (isCasualGreeting) {
           responseText = buildConversationalChatGPTReply(prompt, hasRelevantWorkspaceMaterial ? searchableMaterials.length : 0);
@@ -4932,7 +5541,9 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               : "StudyWeb Reference";
           } else {
             return res.status(503).json({
-              error: "The AI Tutor service is unavailable right now (AI model key not configured or offline). Please configure GEMINI_API_KEY or try again.",
+              error: lastError?.message
+                ? `The AI Tutor could not generate a response right now (${lastError.message}). Your message has been preserved — please click Retry.`
+                : "The AI Tutor service is unavailable right now (AI model key not configured or offline). Your message has been preserved — please click Retry.",
               errorCode: "AI_SERVICE_UNAVAILABLE",
               retryable: true,
               correlationId
@@ -5045,6 +5656,47 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         ? workspaceName
         : undefined;
 
+      // Persist the conversation turn in Supabase for the authenticated user
+      if (authenticatedUserId) {
+        const wsKeyForSave = String(workspaceId || 'general-study').trim() || 'general-study';
+        const supabaseForSave = getSupabaseServerClient(req.headers.authorization || (bodyObj?.supabaseToken ? `Bearer ${bodyObj.supabaseToken}` : undefined));
+        const priorTurns = (Array.isArray(history) ? history : [])
+          .filter((h: any) => h && String(h.content || h.text || '').trim())
+          .map((h: any, idx: number) => ({
+            id: h.id || `hist-${idx}`,
+            sender: (h.role === 'model' || h.role === 'ai' || h.role === 'assistant' || h.sender === 'ai') ? 'ai' : 'user',
+            text: String(h.content || h.text || ''),
+            time: h.time || 'Earlier',
+          }));
+        const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const fullConversation = [
+          ...priorTurns,
+          {
+            id: `msg-user-${Date.now()}`,
+            sender: 'user',
+            text: prompt,
+            time: nowTime,
+          },
+          {
+            id: `msg-ai-${Date.now() + 1}`,
+            sender: 'ai',
+            text: responseText,
+            time: nowTime,
+            source: responseSource || 'StudyWeb AI Tutor',
+            citations: responseCitations.length > 0 ? responseCitations : undefined,
+            followUpQuestions: parsedFollowUps.slice(0, 3),
+            activeWorkspaceContext: safeWorkspaceLabel,
+          },
+        ];
+        await persistAIConversationForUser({
+          supabase: supabaseForSave,
+          userId: authenticatedUserId,
+          workspaceId: wsKeyForSave,
+          workspaceName: safeWorkspaceLabel,
+          messages: fullConversation,
+        }).catch(() => {});
+      }
+
       res.status(200).json({ 
         reply: responseText,
         text: responseText, 
@@ -5086,15 +5738,40 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
   });
 
   // API Route: AI Tutor Clear Chat Session & Memory
-  app.post(["/api/ai-tutor-clear", "/api/ai-tutor/clear"], (req, res) => {
+  app.post(["/api/ai-tutor-clear", "/api/ai-tutor/clear"], async (req, res) => {
     res.setHeader("Content-Type", "application/json");
     try {
       const { workspaceId, userId } = req.body || {};
-      console.log(`[AI Tutor] Chat history cleared for workspace: ${workspaceId || 'global'}, user: ${userId || 'guest'}`);
+      const wsKey = String(workspaceId || "general-study").trim() || "general-study";
+      const { userId: verifiedUserId, userEmail, supabase } = await verifyQuizHistoryUser(req);
+      const effectiveUid = verifiedUserId || (userId ? String(userId) : null);
+
+      if (effectiveUid) {
+        const memConvs = serverAIConversationStore.get(effectiveUid);
+        if (memConvs) {
+          delete memConvs[wsKey];
+        }
+      }
+
+      if (verifiedUserId && supabase) {
+        try {
+          const convUuid = toValidUuid(`ai-conv-${verifiedUserId}-${wsKey}`);
+          await supabase.from("ai_messages").delete().eq("conversation_id", convUuid).eq("user_id", verifiedUserId);
+        } catch {}
+        await persistAIConversationForUser({
+          supabase,
+          userId: verifiedUserId,
+          userEmail,
+          workspaceId: wsKey,
+          messages: [],
+        }).catch(() => {});
+      }
+
+      console.log(`[AI Tutor] Chat history cleared for workspace: ${wsKey}, user: ${effectiveUid || 'guest'}`);
       return res.status(200).json({
         success: true,
         cleared: true,
-        workspaceId: workspaceId || 'global',
+        workspaceId: wsKey,
         clearedAt: new Date().toISOString()
       });
     } catch {

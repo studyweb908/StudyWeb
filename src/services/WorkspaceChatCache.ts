@@ -130,6 +130,11 @@ class WorkspaceChatCacheManager {
       window.dispatchEvent(new CustomEvent('studyweb-chat-cache-updated', {
         detail: { workspaceId, userId, count: messages.length }
       }));
+
+      // Schedule debounced cloud persistence for authenticated users
+      if (userId && userId !== 'guest') {
+        this.scheduleCloudSync(workspaceId, userId, messages);
+      }
     }
 
     // Notify active subscribers
@@ -138,6 +143,114 @@ class WorkspaceChatCacheManager {
       subs.forEach(fn => {
         try { fn(messages); } catch {}
       });
+    }
+  }
+
+  private cloudSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private scheduleCloudSync(
+    workspaceId: string,
+    userId: string,
+    messages: CachedChatMessage[]
+  ): void {
+    const syncKey = `${userId}_${workspaceId}`;
+    const existing = this.cloudSyncTimers.get(syncKey);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.cloudSyncTimers.delete(syncKey);
+      this.syncToCloud(workspaceId, userId, messages).catch(() => {});
+    }, 600);
+    this.cloudSyncTimers.set(syncKey, timer);
+  }
+
+  /**
+   * Synchronizes the conversation history for a workspace to Supabase via /api/ai-tutor/conversations
+   */
+  public async syncToCloud(
+    workspaceId: string,
+    userId: string | null | undefined,
+    messages?: CachedChatMessage[]
+  ): Promise<boolean> {
+    if (typeof window === 'undefined' || !userId || userId === 'guest' || !workspaceId) {
+      return false;
+    }
+    const msgsToSave = (messages || this.getMessages(workspaceId, userId)).filter(
+      m => m && !m.isError && !m.isFileReadyBadge && m.id !== 'welcome-msg' && !String(m.id || '').startsWith('welcome-')
+    );
+    if (msgsToSave.length === 0) return false;
+
+    try {
+      const { supabase } = await import('../lib/supabase');
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) return false;
+
+      const res = await fetch('/api/ai-tutor/conversations', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          workspaceId,
+          messages: msgsToSave
+        })
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Hydrates the conversation history for a workspace from Supabase on login / device switch
+   */
+  public async hydrateFromCloud(
+    workspaceId: string,
+    userId: string | null | undefined
+  ): Promise<CachedChatMessage[] | null> {
+    if (typeof window === 'undefined' || !userId || userId === 'guest' || !workspaceId) {
+      return null;
+    }
+    try {
+      const { supabase } = await import('../lib/supabase');
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) return null;
+
+      const res = await fetch(
+        `/api/ai-tutor/conversations?workspaceId=${encodeURIComponent(workspaceId)}`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${token}`
+          }
+        }
+      );
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      const remoteMessages: CachedChatMessage[] = Array.isArray(data?.messages)
+        ? data.messages.filter((m: any) => m && !m.isError && String(m.text || '').trim())
+        : [];
+
+      if (remoteMessages.length === 0) return null;
+
+      const key = this.getStorageKey(userId, workspaceId);
+      this.memoryCache.set(key, remoteMessages);
+      try {
+        localStorage.setItem(key, JSON.stringify(remoteMessages));
+      } catch {}
+
+      const subs = this.listeners.get(workspaceId);
+      if (subs) {
+        subs.forEach(fn => {
+          try { fn(remoteMessages); } catch {}
+        });
+      }
+      return remoteMessages;
+    } catch {
+      return null;
     }
   }
 

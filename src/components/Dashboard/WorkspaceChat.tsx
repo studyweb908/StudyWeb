@@ -857,6 +857,7 @@ export default function WorkspaceChat({
   // When switching between General Study Mode and Workspaces (or between Workspaces),
   // clear transient streaming/drafts and load that mode/workspace's isolated conversation history
   useEffect(() => {
+    let isCancelled = false;
     if (prevWorkspaceIdRef.current !== workspace.id) {
       prevWorkspaceIdRef.current = workspace.id;
       stopStreamingAnimation();
@@ -865,6 +866,7 @@ export default function WorkspaceChat({
       setIsThinking(AITutorBackgroundService.isWorkspaceThinking(workspace.id));
     }
 
+    let hasLocalHistory = false;
     try {
       const stored = localStorage.getItem(chatHistoryKey);
       if (stored) {
@@ -874,12 +876,34 @@ export default function WorkspaceChat({
           if (cleanMsgs.length > 0) {
             cleanMsgs.forEach((m: Message) => streamedMessageIdsRef.current.add(m.id));
             setMessages(cleanMsgs);
-            return;
+            hasLocalHistory = cleanMsgs.some(m => m.id !== 'welcome-msg' && !String(m.id || '').startsWith('welcome-'));
           }
         }
       }
     } catch {}
-    setMessages([buildWelcomeMessage(false)]);
+
+    if (!hasLocalHistory) {
+      setMessages([buildWelcomeMessage(false)]);
+    }
+
+    // Hydrate from Supabase cloud conversation store so cross-device history is restored seamlessly
+    if (resolvedUserId && resolvedUserId !== 'guest') {
+      WorkspaceChatCache.hydrateFromCloud(workspace.id, resolvedUserId).then((cloudMsgs) => {
+        if (isCancelled || !cloudMsgs || cloudMsgs.length === 0) return;
+        const validCloud = (cloudMsgs as Message[]).filter((m: Message) => !m.isError && !isLegacyDummyMessage(m));
+        if (validCloud.length > 0) {
+          validCloud.forEach((m: Message) => streamedMessageIdsRef.current.add(m.id));
+          setMessages((prev) => {
+            const realPrevCount = prev.filter(m => m.id !== 'welcome-msg' && !String(m.id || '').startsWith('welcome-')).length;
+            return validCloud.length >= realPrevCount ? validCloud : prev;
+          });
+        }
+      }).catch(() => {});
+    }
+
+    return () => {
+      isCancelled = true;
+    };
   }, [chatHistoryKey, workspace.id, resolvedUserId, buildWelcomeMessage, stopStreamingAnimation]);
 
   // Listen for background AI Tutor query events, chat resets, and window focus/visibility changes
@@ -1053,11 +1077,14 @@ export default function WorkspaceChat({
     AITutorBackgroundService.resetWorkspaceChat(workspace.id, resolvedUserId, freshWelcome as any);
     setMessages(freshWelcome);
 
-    // Explicitly notify backend server to clear conversation history in Gemini API session
+    // Explicitly notify backend server to clear conversation history in Gemini API session and Supabase
     try {
       fetch('/api/ai-tutor-clear', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+        },
         body: JSON.stringify({
           workspaceId: workspace.id,
           userId: resolvedUserId
