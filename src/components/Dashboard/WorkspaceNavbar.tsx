@@ -99,8 +99,8 @@ export default function WorkspaceNavbar({
     { id: 'library' as const, label: 'Upload Material', icon: Files, desc: 'Add files & links', badge: fileCount },
     { id: 'chat' as const, label: 'AI Tutor', icon: MessageSquare, desc: 'Interactive help' },
     { id: 'notes' as const, label: 'Notes', icon: Edit3, desc: 'Notebook draft', badge: noteCount, comingSoon: true },
-    { id: 'flashcards' as const, label: 'Flashcards', icon: BrainCircuit, desc: 'Leitner system', badge: flashcardCount },
-    { id: 'quiz' as const, label: 'Quizzes', icon: Award, desc: 'Practice exam', badge: quizCount },
+    { id: 'flashcards' as const, label: 'Flashcards', icon: BrainCircuit, desc: 'Coming soon', badge: flashcardCount, comingSoon: true },
+    { id: 'quiz' as const, label: 'Quizzes', icon: Award, desc: 'Coming soon', badge: quizCount, comingSoon: true },
   ];
 
   return (
@@ -215,8 +215,12 @@ export default function WorkspaceNavbar({
                     </span>
                   </div>
                   
-                  {/* Item counter badges */}
-                  {typeof feat.badge === 'number' && feat.badge > 0 && (
+                  {/* Coming Soon or item counter badges */}
+                  {isComingSoon ? (
+                    <span className="text-[8.5px] sm:text-[9px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider bg-slate-200/80 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0">
+                      Soon
+                    </span>
+                  ) : typeof feat.badge === 'number' && feat.badge > 0 ? (
                     <span className={`text-[8.5px] sm:text-[9.5px] px-1 sm:px-1.5 py-0.5 rounded font-black transition-all shrink-0 ${
                       isSelected 
                         ? 'bg-white/20 text-white' 
@@ -224,7 +228,7 @@ export default function WorkspaceNavbar({
                     }`}>
                       {feat.badge}
                     </span>
-                  )}
+                  ) : null}
                 </div>
                 
                 {/* Secondary guide text */}

@@ -460,33 +460,37 @@ export default function WorkspaceOverview({
           </div>
         </button>
 
-        {/* Stat 3: Flashcards */}
+        {/* Stat 3: Flashcards (Coming Soon) */}
         <button
           type="button"
-          onClick={() => setActiveWorkspaceTab('flashcards')}
-          className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-3.5 sm:p-5 rounded-2xl flex items-center gap-2.5 sm:gap-3.5 text-left hover:border-indigo-300 dark:hover:border-indigo-700 transition-colors cursor-pointer min-w-0"
+          disabled
+          aria-disabled="true"
+          title="Flashcards — Coming Soon"
+          className="bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800/70 p-3.5 sm:p-5 rounded-2xl flex items-center gap-2.5 sm:gap-3.5 text-left opacity-60 grayscale cursor-not-allowed min-w-0 select-none"
         >
-          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-100 dark:border-emerald-900/30 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700/60 flex items-center justify-center text-slate-400 shrink-0">
             <Layers className="w-4.5 h-4.5 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
             <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider truncate">Flashcards</p>
-            <p className="text-base sm:text-lg font-black text-slate-900 dark:text-white leading-tight tabular-nums">{cardCount}</p>
+            <p className="text-xs font-bold text-slate-400 dark:text-slate-500 leading-tight mt-0.5">Coming Soon</p>
           </div>
         </button>
 
-        {/* Stat 4: Quizzes */}
+        {/* Stat 4: Quizzes (Coming Soon) */}
         <button
           type="button"
-          onClick={() => setActiveWorkspaceTab('quiz')}
-          className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-3.5 sm:p-5 rounded-2xl flex items-center gap-2.5 sm:gap-3.5 text-left hover:border-indigo-300 dark:hover:border-indigo-700 transition-colors cursor-pointer min-w-0"
+          disabled
+          aria-disabled="true"
+          title="Quizzes — Coming Soon"
+          className="bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800/70 p-3.5 sm:p-5 rounded-2xl flex items-center gap-2.5 sm:gap-3.5 text-left opacity-60 grayscale cursor-not-allowed min-w-0 select-none"
         >
-          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-100 dark:border-amber-900/30 flex items-center justify-center text-amber-600 dark:text-amber-400 shrink-0">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700/60 flex items-center justify-center text-slate-400 shrink-0">
             <Award className="w-4.5 h-4.5 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
             <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider truncate">Quizzes</p>
-            <p className="text-base sm:text-lg font-black text-slate-900 dark:text-white leading-tight tabular-nums">{quizCount}</p>
+            <p className="text-xs font-bold text-slate-400 dark:text-slate-500 leading-tight mt-0.5">Coming Soon</p>
           </div>
         </button>
       </div>

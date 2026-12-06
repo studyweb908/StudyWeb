@@ -30,7 +30,6 @@ import { getRealUserActivities, recordUserActivity, UserActivityItem } from '../
 import { HomeWorkspaceSkeleton, RecentActivitySkeleton } from './DashboardSkeletons';
 import { readSyncProfileSnapshot, fetchAndReconcileSupabaseProfile } from '../../utils/profileStorage';
 import { StudyTrackerService } from '../../services/StudyTrackerService';
-import { loadQuizHistory } from '../../utils/quizHistoryStorage';
 
 interface DashboardHomeProps {
   setActiveTab: (tab: string) => void;
@@ -434,14 +433,6 @@ export default function DashboardHome({
         const hasAskedTutor = realActivities.some(
           a => a.iconType === 'tutor' || /tutor|asked|interview|question/i.test(a.title)
         );
-        const totalQuizzesOrFlashcards = workspaces.reduce(
-          (sum, ws) => sum + (ws.quizzes?.length || 0) + (ws.flashcards?.length || 0),
-          0
-        );
-        const hasCompletedPractice =
-          totalQuizzesOrFlashcards > 0 ||
-          realActivities.some(a => a.iconType === 'quiz') ||
-          loadQuizHistory().length > 0;
 
         const steps = [
           {
@@ -479,18 +470,16 @@ export default function DashboardHome({
             id: 'step-practice',
             num: '03',
             title: 'Complete an interactive quiz or practice session',
-            subtitle: hasCompletedPractice
-              ? 'Interactive adaptive quizzes & active recall practice active'
-              : 'Take an interactive adaptive quiz or active recall practice session to master your notes.',
-            done: hasCompletedPractice,
-            locked: false,
+            subtitle: 'Interactive adaptive quizzes & active recall flashcards are coming soon.',
+            done: false,
+            locked: true,
             icon: <Award className="w-4 h-4" />,
-            ctaLabel: hasCompletedPractice ? 'Open Quizzes' : 'Start Practice Quiz',
-            onAction: () => setActiveTab('quiz-center')
+            ctaLabel: 'Coming Soon',
+            onAction: () => {}
           }
         ];
 
-        const activeStepsCount = 3;
+        const activeStepsCount = 2;
         const completedCount = steps.filter(s => !s.locked && s.done).length;
         const progressPct = Math.round((completedCount / activeStepsCount) * 100);
 

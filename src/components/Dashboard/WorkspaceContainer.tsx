@@ -37,10 +37,9 @@ import { Workspace, WorkspaceFile, FlashcardItem, WorkspaceNote } from './Worksp
 import WorkspaceOverview from './WorkspaceOverview';
 import WorkspaceLibrary from './WorkspaceLibrary';
 import WorkspaceChat from './WorkspaceChat';
+import ComingSoon from './ComingSoon';
 
 // Lazy-loaded Secondary Subcomponents
-const WorkspaceFlashcards = lazy(() => import('./WorkspaceFlashcards'));
-const WorkspaceQuiz = lazy(() => import('./WorkspaceQuiz'));
 const WorkspaceNotebook = lazy(() => import('./WorkspaceNotebook'));
 
 interface WorkspaceContainerProps {
@@ -610,19 +609,16 @@ export default function WorkspaceContainer({ workspace, workspaces = [], onSwitc
 
         <Suspense fallback={null}>
           {activeTab === 'flashcards' && (
-            <WorkspaceFlashcards 
-              workspace={workspace} 
-              onAddFlashcard={handleAddFlashcard}
-              onToggleBookmark={handleToggleBookmark}
-              onBoxChange={handleBoxChange}
-              onUpdateWorkspace={updateWorkspaceState}
+            <ComingSoon
+              title="Flashcards"
+              description="Spaced-repetition flashcards generated directly from your workspace materials are coming soon."
             />
           )}
 
           {activeTab === 'quiz' && (
-            <WorkspaceQuiz 
-              workspace={workspace} 
-              onUpdateWorkspace={onUpdateWorkspace}
+            <ComingSoon
+              title="Quizzes"
+              description="Adaptive practice quizzes and exam drills built from your workspace notes are coming soon."
             />
           )}
 

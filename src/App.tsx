@@ -94,11 +94,10 @@ import { StreakCelebrationModal } from './components/Dashboard/StreakCelebration
 import WorkspaceSelector from './components/Dashboard/WorkspaceSelector';
 import WorkspaceContainer from './components/Dashboard/WorkspaceContainer';
 import WorkspaceChat from './components/Dashboard/WorkspaceChat';
-import QuizCenterView from './components/Dashboard/QuizCenterView';
-import FlashcardStudySession from './components/Dashboard/FlashcardStudySession';
+import ComingSoon from './components/Dashboard/ComingSoon';
 import CameraNoteScannerModal from './components/Dashboard/CameraNoteScannerModal';
 import ToastContainer from './components/ToastContainer';
-import { PendingQuizIntent, hydrateQuizHistoryFromCloud, clearAllLocalQuizDataOnLogout } from './utils/quizHistoryStorage';
+import { hydrateQuizHistoryFromCloud, clearAllLocalQuizDataOnLogout } from './utils/quizHistoryStorage';
 import { hydrateXpFromCloud } from './utils/xpStorage';
 
 const StudyPlannerView = lazyWithRetry(() => import('./components/Dashboard/AuxiliaryViews').then(m => ({ default: m.StudyPlannerView })));
@@ -178,33 +177,12 @@ export default function App() {
 
   const [isLoadingWorkspaces, setIsLoadingWorkspaces] = useState<boolean>(true);
   const [hasVisitedAITutor, setHasVisitedAITutor] = useState<boolean>(() => activeTab === 'ai-tutor');
-  const [hasVisitedQuizzes, setHasVisitedQuizzes] = useState<boolean>(() => activeTab === 'quiz-center');
-  const [hasVisitedFlashcards, setHasVisitedFlashcards] = useState<boolean>(() => activeTab === 'flashcards');
-  const [pendingQuizIntent, setPendingQuizIntent] = useState<PendingQuizIntent | null>(null);
 
   useEffect(() => {
     if (activeTab === 'ai-tutor') {
       setHasVisitedAITutor(true);
-    } else if (activeTab === 'quiz-center') {
-      setHasVisitedQuizzes(true);
-    } else if (activeTab === 'flashcards') {
-      setHasVisitedFlashcards(true);
     }
   }, [activeTab]);
-
-  useEffect(() => {
-    const handleOpenQuizzesIntent = (e: Event) => {
-      const customEvent = e as CustomEvent<PendingQuizIntent>;
-      if (customEvent.detail) {
-        setPendingQuizIntent(customEvent.detail);
-      }
-      setActiveTab('quiz-center');
-    };
-    window.addEventListener('studyweb-open-quizzes-intent', handleOpenQuizzesIntent);
-    return () => {
-      window.removeEventListener('studyweb-open-quizzes-intent', handleOpenQuizzesIntent);
-    };
-  }, [setActiveTab]);
 
   // Workspace context handles persistance, but we still need to manage workspaces array locally.
   const handleUpdateWorkspace = (updated: Workspace) => {
@@ -937,38 +915,18 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        {(activeTab === 'quiz-center' || hasVisitedQuizzes) && (
-          <motion.div
-            initial={false}
-            animate={activeTab === 'quiz-center' ? { opacity: 1, y: 0 } : { opacity: 0, y: 8 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className={activeTab === 'quiz-center' ? 'w-full min-w-0' : 'hidden'}
-          >
-            <QuizCenterView
-              workspaces={workspaces}
-              activeWorkspace={activeWorkspace}
-              onSelectWorkspace={handleSelectWorkspace}
-              onUpdateWorkspace={handleUpdateWorkspace}
-              pendingQuizIntent={pendingQuizIntent}
-              onClearPendingQuizIntent={() => setPendingQuizIntent(null)}
-            />
-          </motion.div>
+        {activeTab === 'quiz-center' && (
+          <ComingSoon
+            title="Quizzes"
+            description="Interactive adaptive quizzes and practice exams are coming soon. In the meantime, focus on your Workspaces, AI Tutor, and Scan Notes."
+          />
         )}
 
-        {(activeTab === 'flashcards' || hasVisitedFlashcards) && (
-          <motion.div
-            initial={false}
-            animate={activeTab === 'flashcards' ? { opacity: 1, y: 0 } : { opacity: 0, y: 8 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className={activeTab === 'flashcards' ? 'w-full min-w-0' : 'hidden'}
-          >
-            <FlashcardStudySession
-              workspaces={workspaces}
-              activeWorkspace={activeWorkspace}
-              onSelectWorkspace={handleSelectWorkspace}
-              onUpdateWorkspace={handleUpdateWorkspace}
-            />
-          </motion.div>
+        {activeTab === 'flashcards' && (
+          <ComingSoon
+            title="Flashcards"
+            description="Spaced-repetition active recall flashcards are coming soon. In the meantime, focus on your Workspaces, AI Tutor, and Scan Notes."
+          />
         )}
       </div>
     );
