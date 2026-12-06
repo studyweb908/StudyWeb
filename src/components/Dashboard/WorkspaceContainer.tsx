@@ -166,9 +166,9 @@ export default function WorkspaceContainer({ workspace, workspaces = [], onSwitc
   // Real-time fetch & merge of uploaded files from Supabase when entering or switching workspaces
   useEffect(() => {
     let isMounted = true;
-    if (!workspace?.id) return;
+    if (!workspace?.id || workspace.id === 'general-study') return;
 
-    WorkspaceSyncService.fetchWorkspaceFiles(workspace.id)
+    WorkspaceSyncService.fetchWorkspaceFiles(workspace.id, false)
       .then((remoteFiles) => {
         if (!isMounted || !Array.isArray(remoteFiles) || remoteFiles.length === 0) return;
         const currentFiles = workspace.files || [];

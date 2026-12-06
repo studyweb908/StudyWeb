@@ -35,6 +35,9 @@ export interface TutorMessage {
   isFileReadyBadge?: boolean;
   readyFileName?: string;
   readyFileType?: string;
+  tutorMode?: 'general' | 'workspace' | 'contextual';
+  canonicalThreeMode?: 'general' | 'workspace' | 'contextual';
+  contextualSourceType?: 'youtube' | 'scan_notes' | 'document' | null;
   isError?: boolean;
   failedPrompt?: string;
   errorCode?: string | number;
@@ -44,7 +47,8 @@ export interface TutorMessage {
 export interface SendTutorRequestOptions {
   workspaceId: string;
   workspaceName?: string;
-  tutorMode?: 'general' | 'workspace';
+  tutorMode?: 'general' | 'workspace' | 'contextual';
+  activeContextualSource?: any;
   userId?: string | null;
   prompt: string;
   persona?: string;
@@ -54,6 +58,7 @@ export interface SendTutorRequestOptions {
   accessToken?: string | null;
   allowOutsideResearch?: boolean;
   userMsg: TutorMessage;
+  onStreamDelta?: (partialMsg: TutorMessage) => void;
 }
 
 interface InFlightRequest {
@@ -61,6 +66,7 @@ interface InFlightRequest {
   chatHistoryKey: string;
   prompt: string;
   startedAt: number;
+  abortController: AbortController;
   promise: Promise<TutorMessage>;
 }
 
@@ -165,6 +171,12 @@ class AITutorBackgroundManager {
     const nextGen = (this.resetGeneration.get(workspaceId) || 0) + 1;
     this.resetGeneration.set(workspaceId, nextGen);
 
+    const existingInFlight = this.inFlight.get(workspaceId);
+    if (existingInFlight) {
+      try {
+        existingInFlight.abortController.abort();
+      } catch {}
+    }
     this.inFlight.delete(workspaceId);
     this.persistInFlightState(workspaceId, null);
 
@@ -194,16 +206,45 @@ class AITutorBackgroundManager {
   }
 
   /**
-   * Dispatches an AI tutor request in the background.
+   * Dispatches an AI tutor request in the background with real-time SSE streaming.
    * Immediately saves the user message to localStorage, tracks in-flight state,
-   * performs network requests, and persists the resulting AI message to storage.
+   * streams progressive tokens to listeners, and persists the final AI message to storage.
    */
   public async sendTutorMessage(options: SendTutorRequestOptions): Promise<TutorMessage> {
-    const { workspaceId, userId, prompt, history, compactAttachedFiles = [], allWorkspaces = [], accessToken, allowOutsideResearch = false, userMsg, workspaceName, tutorMode } = options;
-    const resolvedTutorMode: 'general' | 'workspace' =
-      tutorMode || (workspaceId && workspaceId !== 'general-study' && workspaceId !== 'local-workspace' ? 'workspace' : 'general');
+    const {
+      workspaceId,
+      userId,
+      prompt,
+      history,
+      compactAttachedFiles = [],
+      allWorkspaces = [],
+      accessToken,
+      allowOutsideResearch = false,
+      userMsg,
+      workspaceName,
+      tutorMode,
+      activeContextualSource,
+      onStreamDelta
+    } = options;
+    const resolvedTutorMode: 'general' | 'workspace' | 'contextual' =
+      tutorMode ||
+      (activeContextualSource
+        ? 'contextual'
+        : workspaceId && workspaceId !== 'general-study' && workspaceId !== 'local-workspace'
+        ? 'workspace'
+        : 'general');
     const chatKey = getChatHistoryKey(userId, workspaceId);
     const requestGen = this.resetGeneration.get(workspaceId) || 0;
+    const abortController = new AbortController();
+    const streamingMsgId = `msg-ai-${Date.now()}`;
+
+    // Abort any stale in-flight request for the same workspace before starting the new one
+    const prevInFlight = this.inFlight.get(workspaceId);
+    if (prevInFlight) {
+      try {
+        prevInFlight.abortController.abort();
+      } catch {}
+    }
 
     // 1. Immediately persist user message to dual-tier cache (in-memory + storage)
     try {
@@ -260,8 +301,9 @@ class AITutorBackgroundManager {
 
       const proxyEndpoints = ['/api/ai-tutor', '/api/ai-tutor-proxy'];
 
-      // Multi-attempt POST to server-side AI Tutor proxy routes
+      // Multi-attempt POST to server-side AI Tutor proxy routes (with real SSE streaming)
       for (let attempt = 0; attempt < proxyEndpoints.length && !data; attempt++) {
+        if (abortController.signal.aborted) break;
         if (attempt > 0) {
           await new Promise(resolve => setTimeout(resolve, 400));
         }
@@ -269,7 +311,7 @@ class AITutorBackgroundManager {
           const endpoint = proxyEndpoints[attempt];
           const reqHeaders: Record<string, string> = {
             'Content-Type': 'application/json',
-            'Accept': 'application/json'
+            'Accept': 'text/event-stream, application/json'
           };
           if (userId) reqHeaders['x-studyweb-user-id'] = String(userId);
           if (freshAccessToken) reqHeaders['Authorization'] = `Bearer ${freshAccessToken}`;
@@ -278,6 +320,7 @@ class AITutorBackgroundManager {
             method: 'POST',
             credentials: 'same-origin',
             headers: reqHeaders,
+            signal: abortController.signal,
             body: JSON.stringify({
               prompt: userMsg.text,
               history,
@@ -285,17 +328,87 @@ class AITutorBackgroundManager {
               workspaceId,
               workspaceName,
               tutorMode: resolvedTutorMode,
+              activeContextualSource,
               userId,
               supabaseToken: freshAccessToken,
               attachedFiles: compactAttachedFiles,
               allWorkspaces,
               allowOutsideResearch,
-              citationMode: true
+              citationMode: true,
+              stream: true,
+              clientSubmittedAt: Date.now()
             })
           });
 
           const contentType = postRes.headers.get('content-type') || '';
-          if (contentType.includes('application/json')) {
+          if (contentType.includes('text/event-stream') && postRes.body) {
+            const reader = postRes.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let accumulatedText = '';
+            let metaMode: 'general' | 'workspace' | 'contextual' | undefined = resolvedTutorMode;
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+
+              for (const rawLine of lines) {
+                const line = rawLine.trim();
+                if (!line.startsWith('data:')) continue;
+                const jsonStr = line.slice(5).trim();
+                if (!jsonStr) continue;
+                try {
+                  const evt = JSON.parse(jsonStr);
+                  if (evt.type === 'meta') {
+                    if (evt.canonicalThreeMode) metaMode = evt.canonicalThreeMode;
+                  } else if (evt.type === 'delta') {
+                    accumulatedText = typeof evt.text === 'string' ? evt.text : (accumulatedText + (evt.delta || ''));
+                    if ((this.resetGeneration.get(workspaceId) || 0) === requestGen) {
+                      const partialMsg: TutorMessage = {
+                        id: streamingMsgId,
+                        sender: 'ai',
+                        text: accumulatedText,
+                        source: 'StudyWeb AI Tutor',
+                        canonicalThreeMode: metaMode,
+                        activeWorkspaceContext: workspaceName && workspaceId !== 'general-study' ? workspaceName : undefined,
+                        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                      };
+                      onStreamDelta?.(partialMsg);
+                      if (typeof window !== 'undefined') {
+                        window.dispatchEvent(
+                          new CustomEvent('studyweb-tutor-stream-delta', {
+                            detail: {
+                              workspaceId,
+                              message: partialMsg
+                            }
+                          })
+                        );
+                      }
+                    }
+                  } else if (evt.type === 'done') {
+                    data = evt;
+                  } else if (evt.type === 'error') {
+                    lastErrorCode = evt.errorCode || `HTTP_${evt.status || 503}`;
+                    lastServerErrorMessage = evt.error ? String(evt.error) : '';
+                    lastErrorText = evt.error ? `[${lastErrorCode}] ${evt.error}` : `[${lastErrorCode}] Stream error`;
+                    shouldSkipGetFallback = true;
+                  }
+                } catch {}
+              }
+            }
+
+            if (!data && accumulatedText.trim()) {
+              data = {
+                reply: accumulatedText.trim(),
+                text: accumulatedText.trim(),
+                canonicalThreeMode: metaMode
+              };
+            }
+            if (data || shouldSkipGetFallback) break;
+          } else if (contentType.includes('application/json')) {
             const parsed = await postRes.json().catch(() => null);
             if (postRes.ok && parsed && (parsed.reply || parsed.text)) {
               data = parsed;
@@ -324,6 +437,12 @@ class AITutorBackgroundManager {
             lastErrorText = `[${errCode}] Server returned status ${postRes.status}`;
           }
         } catch (err: any) {
+          if (err?.name === 'AbortError' || abortController.signal.aborted) {
+            lastErrorCode = 'REQUEST_CANCELLED';
+            lastErrorText = 'Request cancelled';
+            shouldSkipGetFallback = true;
+            break;
+          }
           const errCode = err?.code || 'NETWORK_ERR';
           lastErrorCode = errCode;
           lastErrorText = `[${errCode}] ${err?.message || 'Network connection error'}`;
@@ -331,7 +450,7 @@ class AITutorBackgroundManager {
       }
 
       // Secondary GET attempt via server-side proxy ONLY for network/route errors
-      if (!data && !shouldSkipGetFallback) {
+      if (!data && !shouldSkipGetFallback && !abortController.signal.aborted) {
         try {
           const params = new URLSearchParams({
             prompt: userMsg.text.slice(0, 1200),
@@ -349,6 +468,7 @@ class AITutorBackgroundManager {
           const getRes = await fetch(`/api/ai-tutor-proxy?${params.toString()}`, {
             method: 'GET',
             credentials: 'same-origin',
+            signal: abortController.signal,
             headers: {
               'Accept': 'application/json',
               ...(userId ? { 'x-studyweb-user-id': String(userId) } : {})
@@ -415,11 +535,13 @@ class AITutorBackgroundManager {
       // Build AI or honest error message (never treat an API failure as a normal academic response)
       const aiMsg: TutorMessage = data && (data.reply || data.text)
         ? {
-            id: `msg-ai-${Date.now()}`,
+            id: streamingMsgId,
             sender: 'ai',
             text: data.reply || data.text,
             citations: data.citations,
             source: 'StudyWeb AI Tutor',
+            canonicalThreeMode: data.canonicalThreeMode || resolvedTutorMode,
+            contextualSourceType: data.contextualSourceType || null,
             workspaceNotice: undefined,
             activeWorkspaceContext: data.activeWorkspaceContext,
             activeContextFiles: Array.isArray(data.activeContextFiles) ? data.activeContextFiles : [],
@@ -431,10 +553,11 @@ class AITutorBackgroundManager {
             time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
           }
         : {
-            id: `msg-ai-${Date.now()}`,
+            id: streamingMsgId,
             sender: 'ai',
             text: fallbackReply,
             source: 'StudyWeb AI Tutor',
+            canonicalThreeMode: resolvedTutorMode,
             activeWorkspaceContext: undefined,
             followUpQuestions: isFailureResponse ? [] : rawFollowUps.slice(0, 3),
             originalQuery: userMsg.text,
@@ -445,16 +568,18 @@ class AITutorBackgroundManager {
             time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
           };
 
-      // If the user started a New Chat while this older request was running, discard this older response!
-      if ((this.resetGeneration.get(workspaceId) || 0) !== requestGen) {
+      // If the user started a New Chat or superseded this request while it was running, discard this older response!
+      if ((this.resetGeneration.get(workspaceId) || 0) !== requestGen || abortController.signal.aborted) {
         return aiMsg;
       }
 
-      // 4. Persist AI message to dual-tier cache (in-memory + storage)
-      try {
-        WorkspaceChatCache.appendMessage(workspaceId, userId, aiMsg as any);
-      } catch (storageErr) {
-        console.error('[AITutorBackgroundService] Failed to persist AI response:', storageErr);
+      // 4. Persist AI message to dual-tier cache ONLY if it is a successful response (never save failed AI responses as normal messages)
+      if (!aiMsg.isError) {
+        try {
+          WorkspaceChatCache.appendMessage(workspaceId, userId, aiMsg as any);
+        } catch (storageErr) {
+          console.error('[AITutorBackgroundService] Failed to persist AI response:', storageErr);
+        }
       }
 
       // 5. Clear in-flight state
@@ -496,6 +621,7 @@ class AITutorBackgroundManager {
       chatHistoryKey: chatKey,
       prompt,
       startedAt: Date.now(),
+      abortController,
       promise: executionPromise
     });
 

@@ -4263,32 +4263,9 @@ async function generateTutorVisualIfNeeded(
       return `### ${cleanTopic}\n\n${cleanCtx}`;
     }
 
-    // 7. Synthesize a structured academic analysis via studyGenerationEngine so valid questions never fail with 503
-    try {
-      const understanding = buildSourceUnderstanding({
-        mode: "internet",
-        topic: cleanTopic,
-        ragContext: rawTrimmed,
-        requestedCount: scopeProfile.requestedCount || 5
-      });
-      const analysis = buildComprehensiveTopicMarkdownAnalysis({
-        understanding,
-        rawQuery: cleanTopic
-      });
-      if (analysis?.summary && analysis.summary.trim().length > 30) {
-        return analysis.summary.trim();
-      }
-    } catch {
-      // ignore synthesis fallback errors
-    }
-
-    return [
-      `### ${cleanTopic}`,
-      `Here is a structured overview to help you study **${cleanTopic}**:`,
-      `- **Core Focus:** Identify the primary definition, inputs, and governing relationship of **${cleanTopic}**.`,
-      `- **Key Mechanism:** Break the problem down into sequential cause-and-effect steps and verify units or boundary conditions.`,
-      `- **Study Tip:** Try asking a targeted question about a specific formula, law, or example of **${cleanTopic}**, or attach your lecture notes or textbook page below for a line-by-line analysis.`
-    ].join("\n");
+    // Never fabricate a generic placeholder template when no verified answer or encyclopedic reference exists.
+    // Returning "" ensures that /api/ai-tutor returns an honest retryable 503 error when the AI model is unavailable.
+    return "";
   }
 
   function generateLocalAITutorResponse(
@@ -4824,14 +4801,58 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
     }
   });
 
-  // API Route: AI Tutor Query via Server-Side Proxy (/api/ai-tutor & /api/ai-tutor-proxy)
-  app.all(["/api/ai-tutor", "/api/ai-tutor-proxy"], async (req, res) => {
+  // API Route: AI Tutor Query via Server-Side Proxy (/api/ai-tutor, /api/ai-tutor/stream & /api/ai-tutor-proxy)
+  app.all(["/api/ai-tutor", "/api/ai-tutor/stream", "/api/ai-tutor-proxy"], async (req, res) => {
     const correlationId = `tutor-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const routeStartTime = Date.now();
-    res.setHeader("Content-Type", "application/json");
+    const bodyObj = (req.body && typeof req.body === "object") ? req.body : {};
+    const queryObj = (req.query && typeof req.query === "object") ? req.query : {};
+    const isStreamRequested =
+      req.path === "/api/ai-tutor/stream" ||
+      bodyObj.stream === true ||
+      queryObj.stream === "true" ||
+      String(req.headers.accept || "").includes("text/event-stream");
+    const clientSubmittedAt = Number(bodyObj.clientSubmittedAt) || routeStartTime;
+    const submissionToStartMs = Math.max(0, routeStartTime - clientSubmittedAt);
+    let sseHeadersSent = false;
+    const ensureSseHeaders = () => {
+      if (!sseHeadersSent) {
+        res.status(200);
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        if (typeof (res as any).flushHeaders === "function") {
+          (res as any).flushHeaders();
+        }
+        sseHeadersSent = true;
+      }
+    };
+    const sendSseEvent = (payload: Record<string, any>) => {
+      ensureSseHeaders();
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+    const sendFinalTutorResponse = (statusCode: number, payload: Record<string, any>) => {
+      if (isStreamRequested) {
+        if (statusCode >= 400) {
+          sendSseEvent({
+            type: "error",
+            status: statusCode,
+            ...payload
+          });
+        } else {
+          sendSseEvent({
+            type: "done",
+            ...payload
+          });
+        }
+        res.end();
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      return res.status(statusCode).json(payload);
+    };
     try {
-      const bodyObj = (req.body && typeof req.body === "object") ? req.body : {};
-      const queryObj = (req.query && typeof req.query === "object") ? req.query : {};
       const rawPrompt = bodyObj.prompt || queryObj.prompt || "";
       const prompt = (typeof rawPrompt === "string" && rawPrompt.trim())
         ? rawPrompt.trim()
@@ -4945,16 +4966,26 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
       };
 
       const requestedTutorMode = String(bodyObj.tutorMode || queryObj.tutorMode || '').toLowerCase().trim();
+      const activeContextualSource =
+        bodyObj.activeContextualSource && typeof bodyObj.activeContextualSource === 'object'
+          ? bodyObj.activeContextualSource
+          : null;
+      const isExplicitContextualMode =
+        requestedTutorMode === 'contextual' || Boolean(activeContextualSource);
       const isExplicitGeneralMode =
-        requestedTutorMode === 'general' ||
-        !workspaceId ||
-        workspaceId === 'general-study' ||
-        workspaceId === 'local-workspace';
+        !isExplicitContextualMode &&
+        (requestedTutorMode === 'general' ||
+          !workspaceId ||
+          workspaceId === 'general-study' ||
+          workspaceId === 'local-workspace');
       const isRealWorkspaceId =
         !isExplicitGeneralMode &&
+        !isExplicitContextualMode &&
         Boolean(workspaceId && workspaceId !== 'general-study' && workspaceId !== 'local-workspace');
-      const resolvedExplicitMode: 'general' | 'workspace' | undefined =
-        requestedTutorMode === 'general'
+      const resolvedExplicitMode: 'general' | 'workspace' | 'contextual' | undefined =
+        isExplicitContextualMode
+          ? 'contextual'
+          : requestedTutorMode === 'general'
           ? 'general'
           : requestedTutorMode === 'workspace' && isRealWorkspaceId
           ? 'workspace'
@@ -5041,19 +5072,13 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
                 : Promise.resolve({ data: null, error: null }),
               safeUserUuid
                 ? client.from('workspaces').select('id, name, subject, description, files, notes, flashcards, quizzes').eq('user_id', safeUserUuid)
-                : (safeWsUuid
-                    ? client.from('workspaces').select('id, name, subject, description, files, notes, flashcards, quizzes').eq('id', safeWsUuid)
-                    : Promise.resolve({ data: null, error: null })),
+                : Promise.resolve({ data: null, error: null }),
               safeUserUuid
                 ? client.from('workspace_files').select('*').eq('user_id', safeUserUuid)
-                : (safeWsUuid
-                    ? client.from('workspace_files').select('*').eq('workspace_id', safeWsUuid)
-                    : Promise.resolve({ data: null, error: null })),
+                : Promise.resolve({ data: null, error: null }),
               safeUserUuid
                 ? client.from('study_notes').select('id, title, content, workspace_id').eq('user_id', safeUserUuid).limit(30)
-                : (safeWsUuid
-                    ? client.from('study_notes').select('id, title, content, workspace_id').eq('workspace_id', safeWsUuid).limit(20)
-                    : Promise.resolve({ data: null, error: null }))
+                : Promise.resolve({ data: null, error: null })
             ]);
 
             let [profileRes, wsRes, wsFilesRes, wsNotesRes] = await runQueries(supabase);
@@ -5440,13 +5465,14 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
         return isImgOrPdf && hasBinary;
       });
 
-      // Evaluate structured 4-Mode Context Resolution & Edge-Case Verification (Modes A, B, C, D)
+      // Evaluate structured Context Resolution & Edge-Case Verification (Modes 1, 2, 3 / Modes A, B, C, D)
       const resolvedTutorContext = resolveAITutorContext({
         prompt,
         authenticatedUserId: authenticatedUserId || null,
         activeWorkspaceId: isRealWorkspaceId ? workspaceId : null,
         activeWorkspaceName: isRealWorkspaceId ? workspaceName : null,
         explicitTutorMode: resolvedExplicitMode,
+        activeContextualSource,
         attachedFiles: effectiveFiles,
         allWorkspaces: isExplicitGeneralMode ? [] : Array.from(allWorkspacesMap.values()),
         inaccessibleAccountFiles: Array.isArray(bodyObj.inaccessibleAccountFiles)
@@ -5469,11 +5495,14 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
 
       // If the user referenced a missing, processing, corrupted, inaccessible, or other-workspace document, return the clear explanation immediately
       if (resolvedTutorContext.immediateEdgeCaseReply) {
-        return res.status(200).json({
+        const edgeDoneMs = Date.now() - routeStartTime;
+        return sendFinalTutorResponse(200, {
           reply: resolvedTutorContext.immediateEdgeCaseReply,
           text: resolvedTutorContext.immediateEdgeCaseReply,
           source: "StudyWeb Context Guard",
           tutorMode: resolvedTutorContext.selectedMode,
+          canonicalThreeMode: resolvedTutorContext.canonicalThreeMode,
+          contextualSourceType: resolvedTutorContext.contextualSourceType,
           intentCategory: resolvedTutorContext.intentCategory,
           responseScope: scopeType,
           isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
@@ -5486,7 +5515,14 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
             `How do I attach or select a file for this chat?`,
             `What is currently in my active workspace?`
           ],
-          suggestOutsideResearch: false
+          suggestOutsideResearch: false,
+          performanceMetrics: {
+            submissionToStartMs,
+            contextRetrievalMs: edgeDoneMs,
+            ttftMs: edgeDoneMs,
+            geminiApiMs: 0,
+            totalResponseMs: edgeDoneMs
+          }
         });
       }
 
@@ -5865,13 +5901,16 @@ The user sent a natural greeting or casual message ("${prompt.trim()}").
 3. Do NOT say anything like "not in your workspace", "General Study", or ask them to search the web.
 4. Keep follow-up suggestions short and friendly.`;
       } else if ((!hasRelevantWorkspaceMaterial || !resolvedTutorContext.isTopicFoundInWorkspace) && prompt.trim().length > 0) {
-        webKnowledge = await fetchRealWebKnowledge(topicLabel, prompt);
-
-        if (webKnowledge.contextText) {
-          groundedSourceContext = [
-            groundedSourceContext,
-            `=== WEB SEARCH KNOWLEDGE FOR "${topicLabel}" ===\n${webKnowledge.contextText}`
-          ].filter(Boolean).join('\n\n');
+        // Only run external web knowledge scraping before Gemini when explicitly requested (deepResearch/allowOutsideResearch)
+        // or when no Gemini API key is configured, avoiding 1.5-3.0s blocking latency on standard questions.
+        if (deepResearch || allowOutsideResearch || !getGeminiApiKey()) {
+          webKnowledge = await fetchRealWebKnowledge(topicLabel, prompt);
+          if (webKnowledge.contextText) {
+            groundedSourceContext = [
+              groundedSourceContext,
+              `=== WEB SEARCH KNOWLEDGE FOR "${topicLabel}" ===\n${webKnowledge.contextText}`
+            ].filter(Boolean).join('\n\n');
+          }
         }
 
         if (!hasRelevantWorkspaceMaterial) {
@@ -5884,15 +5923,19 @@ Answer the student's exact question directly and proportionally using accurate s
         }
       }
 
+      const contextRetrievalMs = Date.now() - routeStartTime;
+
       // If the user asks StudyWeb to generate an image, do not generate any image and respond immediately
       if (isImageOrDiagramRequest(prompt)) {
         const noImageReply = "I cannot generate image. I can help you with your study tasks.";
         const cleanSubj = topicLabel || workspaceName || "your study topic";
-        return res.status(200).json({
+        return sendFinalTutorResponse(200, {
           reply: noImageReply,
           text: noImageReply,
           source: "StudyWeb AI Tutor",
           modelUsed: "StudyWeb AI Tutor",
+          tutorMode: resolvedTutorContext.selectedMode,
+          canonicalThreeMode: resolvedTutorContext.canonicalThreeMode,
           documentCount: effectiveFiles.length,
           activeWorkspaceContext: workspaceName || "Active Workspace",
           activeContextFiles: [],
@@ -6174,9 +6217,22 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         return partsToUse.length === 1 && partsToUse[0].text ? partsToUse[0].text : partsToUse;
       };
 
-      // Multi-turn Gemini Chatbot invocation via ai.chats.create / ai.models.generateContent
+      // Multi-turn Gemini Chatbot invocation via ai.chats.create / ai.models.generateContent (with genuine streaming when isStreamRequested is true)
       const maxPasses = 1;
       let geminiGroundingCitations: Array<{ sourceName: string; page?: number; quote: string; url?: string }> = [];
+      let ttftMs = 0;
+      let geminiApiMs = 0;
+
+      if (isStreamRequested) {
+        sendSseEvent({
+          type: "meta",
+          correlationId,
+          tutorMode: resolvedTutorContext.selectedMode,
+          canonicalThreeMode: resolvedTutorContext.canonicalThreeMode,
+          contextualSourceType: resolvedTutorContext.contextualSourceType,
+          contextRetrievalMs
+        });
+      }
 
       for (let pass = 0; pass < maxPasses && !responseText && !isCasualGreeting && hasConfiguredGeminiKey; pass++) {
         const modelsForPass = candidateModels.slice(0, 3);
@@ -6200,13 +6256,14 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
             });
 
             let response: any = null;
+            let streamedAccumulated = "";
             let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
             try {
               const activeParts = currentTurnParts;
               const hasMediaOrVideoPart = activeParts.some((p: any) => Boolean(p?.fileData || p?.inlineData));
               const isGemini4Series = currentModel.startsWith("gemini-4-");
               const isFlashLite = currentModel === "gemini-3.1-flash-lite";
-              const timeoutMs = hasMediaOrVideoPart ? 12000 : isDeepReasoningTask ? 9000 : 5500;
+              const timeoutMs = hasMediaOrVideoPart ? 24000 : isDeepReasoningTask ? 20000 : 16000;
               const shouldUseWebGrounding =
                 deepResearch &&
                 !hasRelevantWorkspaceMaterial &&
@@ -6232,38 +6289,107 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                   : {})
               });
 
-              const invokeTutorCall = async (useSearch: boolean) => {
-                const config = buildTutorModelConfig(useSearch);
-                let genPromise: Promise<any>;
-                if (!hasMediaOrVideoPart) {
-                  // Multi-turn chatbot interface via ai.chats.create + chat.sendMessage
-                  const chat = ai.chats.create({
-                    model: currentModel,
-                    history: buildChatHistoryTurns(6),
-                    config
-                  });
-                  genPromise = chat.sendMessage({
-                    message: prompt
-                  });
-                } else {
-                  genPromise = ai.models.generateContent({
-                    model: currentModel,
-                    contents: buildContentsPayload(activeParts, 6),
-                    config
-                  });
-                }
+              if (isStreamRequested) {
+                const config = buildTutorModelConfig(shouldUseWebGrounding);
+                const streamPromise = (async () => {
+                  let streamIter: AsyncGenerator<any, any, unknown>;
+                  if (!hasMediaOrVideoPart) {
+                    const chat = ai.chats.create({
+                      model: currentModel,
+                      history: buildChatHistoryTurns(6),
+                      config
+                    });
+                    streamIter = await chat.sendMessageStream({
+                      message: prompt
+                    });
+                  } else {
+                    streamIter = await ai.models.generateContentStream({
+                      model: currentModel,
+                      contents: buildContentsPayload(activeParts, 6),
+                      config
+                    });
+                  }
+                  let lastSentVisibleLen = 0;
+                  for await (const chunk of streamIter) {
+                    const chunkText = chunk?.text || "";
+                    if (chunkText) {
+                      if (!ttftMs) {
+                        ttftMs = Date.now() - routeStartTime;
+                      }
+                      streamedAccumulated += chunkText;
+                      // Strip trailing [FOLLOW_UP:... tags from progressive preview so raw tags never flash in UI
+                      const followUpSplitIdx = streamedAccumulated.search(/\[FOLLOW_UP:/i);
+                      const visiblePortion =
+                        followUpSplitIdx >= 0
+                          ? streamedAccumulated.slice(0, followUpSplitIdx)
+                          : streamedAccumulated;
+                      if (visiblePortion.length > lastSentVisibleLen) {
+                        const deltaText = visiblePortion.slice(lastSentVisibleLen);
+                        lastSentVisibleLen = visiblePortion.length;
+                        sendSseEvent({
+                          type: "delta",
+                          delta: deltaText,
+                          text: visiblePortion,
+                          ttftMs
+                        });
+                      }
+                    }
+                    const chunks = chunk?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+                    if (Array.isArray(chunks) && geminiGroundingCitations.length === 0) {
+                      geminiGroundingCitations = chunks
+                        .filter((c: any) => c?.web?.uri)
+                        .slice(0, 5)
+                        .map((c: any) => ({
+                          sourceName: c.web.title || c.web.uri,
+                          page: 1,
+                          quote: c.web.uri,
+                          url: c.web.uri
+                        }));
+                    }
+                  }
+                  return { text: streamedAccumulated };
+                })();
                 const modelTimeout = new Promise<never>((_, reject) => {
                   timeoutHandle = setTimeout(() => reject(new Error(`Model ${currentModel} timed out after ${timeoutMs}ms`)), timeoutMs);
                 });
-                const resVal = await Promise.race([genPromise, modelTimeout]);
+                response = await Promise.race([streamPromise, modelTimeout]);
                 if (timeoutHandle) {
                   clearTimeout(timeoutHandle);
                   timeoutHandle = null;
                 }
-                return resVal;
-              };
+              } else {
+                const invokeTutorCall = async (useSearch: boolean) => {
+                  const config = buildTutorModelConfig(useSearch);
+                  let genPromise: Promise<any>;
+                  if (!hasMediaOrVideoPart) {
+                    const chat = ai.chats.create({
+                      model: currentModel,
+                      history: buildChatHistoryTurns(6),
+                      config
+                    });
+                    genPromise = chat.sendMessage({
+                      message: prompt
+                    });
+                  } else {
+                    genPromise = ai.models.generateContent({
+                      model: currentModel,
+                      contents: buildContentsPayload(activeParts, 6),
+                      config
+                    });
+                  }
+                  const modelTimeout = new Promise<never>((_, reject) => {
+                    timeoutHandle = setTimeout(() => reject(new Error(`Model ${currentModel} timed out after ${timeoutMs}ms`)), timeoutMs);
+                  });
+                  const resVal = await Promise.race([genPromise, modelTimeout]);
+                  if (timeoutHandle) {
+                    clearTimeout(timeoutHandle);
+                    timeoutHandle = null;
+                  }
+                  return resVal;
+                };
 
-              response = await invokeTutorCall(shouldUseWebGrounding);
+                response = await invokeTutorCall(shouldUseWebGrounding);
+              }
             } catch (retryErr: any) {
               if (timeoutHandle) clearTimeout(timeoutHandle);
               if (isQuotaOrRateLimitError(retryErr)) {
@@ -6272,11 +6398,14 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               throw retryErr;
             }
 
-            if (response && response.text && response.text.trim()) {
-              responseText = response.text.trim();
+            const finalModelText = (response?.text || streamedAccumulated || "").trim();
+            if (finalModelText) {
+              responseText = finalModelText;
               responseSource = "StudyWeb AI Tutor";
-              const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
-              if (Array.isArray(chunks)) {
+              geminiApiMs = Date.now() - modelStartTime;
+              if (!ttftMs) ttftMs = Date.now() - routeStartTime;
+              const chunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+              if (Array.isArray(chunks) && geminiGroundingCitations.length === 0) {
                 geminiGroundingCitations = chunks
                   .filter((c: any) => c?.web?.uri)
                   .slice(0, 5)
@@ -6287,7 +6416,9 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                     url: c.web.uri
                   }));
               }
-              console.log(`[AI Tutor][${correlationId}] Completed with ${currentModel} in ${Date.now() - modelStartTime}ms`);
+              console.log(
+                `[AI Tutor][${correlationId}] Completed with ${currentModel} in ${geminiApiMs}ms (context=${contextRetrievalMs}ms, ttft=${ttftMs}ms, stream=${isStreamRequested})`
+              );
               break;
             } else {
               throw new Error("Empty response from model");
@@ -6327,6 +6458,12 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
           responseText = buildConversationalChatGPTReply(prompt, hasRelevantWorkspaceMaterial ? searchableMaterials.length : 0);
           responseSource = "AI Assistant";
         } else {
+          // If webKnowledge was not fetched yet and Gemini failed, attempt verified encyclopedic lookup on demand
+          if (!webKnowledge.summaryMarkdown && !webKnowledge.contextText && !hasRelevantWorkspaceMaterial && prompt.trim().length > 0) {
+            try {
+              webKnowledge = await fetchRealWebKnowledge(topicLabel, prompt);
+            } catch {}
+          }
           // Use grounded workspace RAG or verified encyclopedic reference; never invent placeholder templates
           const localDocSynthesis = generateLocalAITutorResponse(
             prompt,
@@ -6352,8 +6489,19 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               : webKnowledge.summaryMarkdown
               ? "Web Knowledge Search"
               : "StudyWeb Reference";
+            if (!ttftMs) ttftMs = Date.now() - routeStartTime;
+            if (isStreamRequested) {
+              const followUpSplitIdx = responseText.search(/\[FOLLOW_UP:/i);
+              const visiblePortion = followUpSplitIdx >= 0 ? responseText.slice(0, followUpSplitIdx) : responseText;
+              sendSseEvent({
+                type: "delta",
+                delta: visiblePortion,
+                text: visiblePortion,
+                ttftMs
+              });
+            }
           } else {
-            return res.status(503).json({
+            return sendFinalTutorResponse(503, {
               error: lastError?.message
                 ? `The AI Tutor could not generate a response right now (${lastError.message}). Your message has been preserved — please click Retry.`
                 : "The AI Tutor service is unavailable right now (AI model key not configured or offline). Your message has been preserved — please click Retry.",
@@ -6510,11 +6658,14 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         }).catch(() => {});
       }
 
-      res.status(200).json({ 
+      const totalResponseMs = Date.now() - routeStartTime;
+      return sendFinalTutorResponse(200, { 
         reply: responseText,
         text: responseText, 
         source: responseSource || "StudyWeb AI Tutor",
         tutorMode: resolvedTutorContext.selectedMode,
+        canonicalThreeMode: resolvedTutorContext.canonicalThreeMode,
+        contextualSourceType: resolvedTutorContext.contextualSourceType,
         intentCategory: resolvedTutorContext.intentCategory,
         responseScope: scopeType,
         isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
@@ -6528,6 +6679,13 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         generatedImageUrl: visualResult?.imageUrl,
         generatedImageCaption: visualResult?.caption,
         citations: responseCitations.length > 0 ? responseCitations : undefined,
+        performanceMetrics: {
+          submissionToStartMs,
+          contextRetrievalMs,
+          ttftMs: ttftMs || totalResponseMs,
+          geminiApiMs,
+          totalResponseMs
+        },
         extractionFeed: {
           filesProcessed: processedFileNames,
           totalEstimatedPages: hasRelevantWorkspaceMaterial ? totalEstimatedPages : 0,
@@ -6543,8 +6701,10 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
     } catch (error: any) {
       const totalDuration = Date.now() - routeStartTime;
       console.error(`[AI Tutor Error][${correlationId}] Exception in ${totalDuration}ms:`, error?.message || error);
-      res.status(503).json({
+      return sendFinalTutorResponse(503, {
         error: "Something went wrong. There is a server error. Please try again.",
+        errorCode: "AI_SERVICE_UNAVAILABLE",
+        retryable: true,
         correlationId
       });
     }

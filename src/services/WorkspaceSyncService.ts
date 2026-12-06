@@ -6,7 +6,9 @@ import { loadStoredWorkspaces } from '../utils/workspaceStorage';
 
 const workspacesCacheByUser = new Map<string, { data: Workspace[]; timestamp: number }>();
 const inflightFetchByUser = new Map<string, Promise<Workspace[]>>();
-const WORKSPACES_CACHE_TTL_MS = 15_000;
+const workspaceFilesCacheByWsId = new Map<string, { data: WorkspaceFile[]; timestamp: number }>();
+const inflightFilesFetchByWsId = new Map<string, Promise<WorkspaceFile[]>>();
+const WORKSPACES_CACHE_TTL_MS = 60_000;
 let lastSupabaseToastTime = 0;
 
 function isTransientNetworkOrAuthError(err: any): boolean {
@@ -59,6 +61,8 @@ export class WorkspaceSyncService {
     } else {
       workspacesCacheByUser.clear();
       inflightFetchByUser.clear();
+      workspaceFilesCacheByWsId.clear();
+      inflightFilesFetchByWsId.clear();
     }
   }
 
@@ -120,7 +124,16 @@ export class WorkspaceSyncService {
       return true;
     }
 
-    this.clearCache(userId);
+    const existingCached = workspacesCacheByUser.get(userId);
+    if (existingCached) {
+      const normalizedWs: Workspace = { ...workspace, id: validId };
+      const exists = existingCached.data.some((w) => w.id === validId || toValidUuid(w.id) === validId);
+      const updatedList = exists
+        ? existingCached.data.map((w) => (w.id === validId || toValidUuid(w.id) === validId ? normalizedWs : w))
+        : [normalizedWs, ...existingCached.data];
+      workspacesCacheByUser.set(userId, { data: updatedList, timestamp: Date.now() });
+    }
+    workspaceFilesCacheByWsId.set(validId, { data: workspace.files || [], timestamp: Date.now() });
 
     const sanitizedFilesForJsonb = (workspace.files || []).map((f: WorkspaceFile) => {
       const copy: any = { ...f };
@@ -899,6 +912,7 @@ export class WorkspaceSyncService {
             jsonbFlashcards.forEach((fc: any) => { if (fc && fc.id) fcMapById.set(fc.id, fc); });
             const flashcards = Array.from(fcMapById.values());
 
+            workspaceFilesCacheByWsId.set(toValidUuid(row.id), { data: files, timestamp: Date.now() });
             return {
               id: row.id,
               name: row.name || 'Untitled Workspace',
@@ -976,7 +990,8 @@ export class WorkspaceSyncService {
    * Fetches all files for a specific workspace directly from Supabase workspace_files table,
    * strictly scoped to the authenticated user.
    */
-  public static async fetchWorkspaceFiles(workspaceId: string): Promise<WorkspaceFile[]> {
+  public static async fetchWorkspaceFiles(workspaceId: string, forceRefresh = false): Promise<WorkspaceFile[]> {
+    if (!workspaceId || workspaceId === 'general-study') return [];
     const localUid = typeof window !== 'undefined' ? localStorage.getItem('studyweb_active_user_id') : null;
     const getLocalFilesFallback = (uid: string | null): WorkspaceFile[] => {
       if (!uid || !workspaceId) return [];
@@ -992,50 +1007,73 @@ export class WorkspaceSyncService {
       if (!userId) return [];
 
       const validWsId = toValidUuid(workspaceId);
-      const { data: rows, error } = await supabase
-        .from('workspace_files')
-        .select('*')
-        .eq('workspace_id', validWsId)
-        .eq('user_id', userId)
-        .order('created_at', { ascending: false });
-
-      if (error) {
-        reportSupabaseError('fetchWorkspaceFiles', error, false);
-        return getLocalFilesFallback(userId);
-      }
-      if (!rows) return getLocalFilesFallback(userId);
-
-      return rows.map((f: any): WorkspaceFile => {
-        let hydratedBase64: string | undefined = undefined;
-        let hydratedMime: string | undefined = undefined;
-        if (typeof f.url === 'string' && f.url.startsWith('data:')) {
-          const m = f.url.match(/^data:([^;]+);base64,(.+)$/);
-          if (m) {
-            hydratedMime = m[1];
-            hydratedBase64 = m[2];
-          }
+      if (!forceRefresh) {
+        const cached = workspaceFilesCacheByWsId.get(validWsId);
+        if (cached && Date.now() - cached.timestamp < WORKSPACES_CACHE_TTL_MS) {
+          return cached.data;
         }
-        return {
-          id: f.id,
-          name: f.name || 'Untitled Document',
-          type: f.type || 'doc',
-          size: f.size || '1 KB',
-          uploadDate: f.upload_date || f.created_at || new Date().toISOString(),
-          status: (f.status as any) || 'indexed',
-          url: f.url || undefined,
-          fileBase64: hydratedBase64,
-          fileMimeType: hydratedMime,
-          storagePath: f.storage_path || undefined,
-          summary: f.summary || '',
-          highlights: Array.isArray(f.highlights) ? f.highlights : [],
-          tags: Array.isArray(f.tags) && f.tags.length > 0 ? f.tags : ['Document'],
-          transcription: f.transcription || f.content_text || undefined,
-          formulas: Array.isArray(f.formulas) ? f.formulas : [],
-          extractedDiagrams: f.extracted_diagrams || undefined,
-          contentText: f.content_text || f.transcription || undefined,
-          pages: typeof f.pages === 'number' ? f.pages : undefined
-        };
-      });
+        const inflight = inflightFilesFetchByWsId.get(validWsId);
+        if (inflight) {
+          return inflight;
+        }
+      }
+
+      const fetchFilesPromise = (async (): Promise<WorkspaceFile[]> => {
+        try {
+          const { data: rows, error } = await supabase
+            .from('workspace_files')
+            .select('*')
+            .eq('workspace_id', validWsId)
+            .eq('user_id', userId)
+            .order('created_at', { ascending: false });
+
+          if (error) {
+            reportSupabaseError('fetchWorkspaceFiles', error, false);
+            return getLocalFilesFallback(userId);
+          }
+          if (!rows) return getLocalFilesFallback(userId);
+
+          const mappedFiles = rows.map((f: any): WorkspaceFile => {
+            let hydratedBase64: string | undefined = undefined;
+            let hydratedMime: string | undefined = undefined;
+            if (typeof f.url === 'string' && f.url.startsWith('data:')) {
+              const m = f.url.match(/^data:([^;]+);base64,(.+)$/);
+              if (m) {
+                hydratedMime = m[1];
+                hydratedBase64 = m[2];
+              }
+            }
+            return {
+              id: f.id,
+              name: f.name || 'Untitled Document',
+              type: f.type || 'doc',
+              size: f.size || '1 KB',
+              uploadDate: f.upload_date || f.created_at || new Date().toISOString(),
+              status: (f.status as any) || 'indexed',
+              url: f.url || undefined,
+              fileBase64: hydratedBase64,
+              fileMimeType: hydratedMime,
+              storagePath: f.storage_path || undefined,
+              summary: f.summary || '',
+              highlights: Array.isArray(f.highlights) ? f.highlights : [],
+              tags: Array.isArray(f.tags) && f.tags.length > 0 ? f.tags : ['Document'],
+              transcription: f.transcription || f.content_text || undefined,
+              formulas: Array.isArray(f.formulas) ? f.formulas : [],
+              extractedDiagrams: f.extracted_diagrams || undefined,
+              contentText: f.content_text || f.transcription || undefined,
+              pages: typeof f.pages === 'number' ? f.pages : undefined
+            };
+          });
+
+          workspaceFilesCacheByWsId.set(validWsId, { data: mappedFiles, timestamp: Date.now() });
+          return mappedFiles;
+        } finally {
+          inflightFilesFetchByWsId.delete(validWsId);
+        }
+      })();
+
+      inflightFilesFetchByWsId.set(validWsId, fetchFilesPromise);
+      return await fetchFilesPromise;
     } catch (err) {
       reportSupabaseError('fetchWorkspaceFiles', err, false);
       return getLocalFilesFallback(localUid);

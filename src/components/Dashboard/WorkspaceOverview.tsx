@@ -158,10 +158,12 @@ export default function WorkspaceOverview({
     }
   };
 
+  const resolvedUrlFileIdsRef = React.useRef<Set<string>>(new Set());
+
   // Ensure any existing URL-named file in workspace.files is automatically resolved to its analyzed NotebookLM title
   useEffect(() => {
     if (!onUpdateWorkspace || files.length === 0) return;
-    const toFix = files.filter(f => isRawUrlOrPlaceholderTitle(f.name));
+    const toFix = files.filter(f => !resolvedUrlFileIdsRef.current.has(f.id) && isRawUrlOrPlaceholderTitle(f.name));
     if (toFix.length === 0) return;
 
     let cancelled = false;
@@ -169,12 +171,13 @@ export default function WorkspaceOverview({
       const nextFiles = [...files];
       let changed = false;
       for (const item of toFix) {
+        resolvedUrlFileIdsRef.current.add(item.id);
         try {
           const resolved = item.url
             ? await resolveQuickLinkTitleClient(item.url, item.type)
             : cleanNotebookLMTitle(item.name, item.url, item.type);
           const idx = nextFiles.findIndex(f => f.id === item.id);
-          if (idx !== -1 && resolved && !isRawUrlOrPlaceholderTitle(resolved)) {
+          if (idx !== -1 && resolved && !isRawUrlOrPlaceholderTitle(resolved) && nextFiles[idx].name !== resolved) {
             nextFiles[idx] = { ...nextFiles[idx], name: resolved };
             changed = true;
             WorkspaceSyncService.saveWorkspaceFile(workspace.id, nextFiles[idx]).catch(() => {});

@@ -89,12 +89,28 @@ export interface NormalizedWorkspaceSummary {
   quizzesCount: number;
 }
 
+export type CanonicalThreeTutorMode = 'general' | 'workspace' | 'contextual';
+
+export interface ActiveContextualLearningSource {
+  type: 'youtube' | 'scan_notes' | 'document';
+  id?: string;
+  title?: string;
+  url?: string;
+  description?: string;
+  transcript?: string;
+  timestamps?: string[];
+  ocrText?: string;
+  pageOrSection?: string;
+  isAvailable?: boolean;
+}
+
 export interface ContextDetectionInput {
   prompt: string;
   authenticatedUserId?: string | null;
   activeWorkspaceId?: string | null;
   activeWorkspaceName?: string | null;
-  explicitTutorMode?: 'general' | 'workspace';
+  explicitTutorMode?: 'general' | 'workspace' | 'contextual';
+  activeContextualSource?: ActiveContextualLearningSource | null;
   attachedFiles?: any[];
   allWorkspaces?: any[];
   inaccessibleAccountFiles?: Array<{ id?: string; name: string; workspaceId?: string; workspaceName?: string }>;
@@ -137,6 +153,8 @@ export interface ResolvedTutorContext {
   isTopicFoundInWorkspace: boolean;
   responseScopeProfile: ResponseScopeProfile;
   selectedMode: AITutorOperatingMode;
+  canonicalThreeMode: CanonicalThreeTutorMode;
+  contextualSourceType?: 'youtube' | 'scan_notes' | 'document' | null;
   intentCategory: QuestionIntentCategory;
   accessibleWorkspaceMaterials: NormalizedStudyMaterial[];
   accessibleStandaloneMaterials: NormalizedStudyMaterial[];
@@ -894,16 +912,23 @@ export function buildModeSystemInstructions(
     edgeCaseNotice?: string | null;
     responseScopeProfile?: ResponseScopeProfile;
     isTopicFoundInWorkspace?: boolean;
+    contextualSourceType?: 'youtube' | 'scan_notes' | 'document' | null;
   }
 ): string {
   const scopeDirective = context.responseScopeProfile?.scopeDirectiveForLLM || '';
 
   const coreResponseIntelligenceDirective = `
-CORE RESPONSE INTELLIGENCE & CONVERSATIONAL DISCIPLINE (HIGHEST PRIORITY):
-1. ANSWER ONLY WHAT THE STUDENT ASKS: Never add unrequested chapter summaries, full study guides, practice MCQs, or extra theoretical sections when the student asked a specific question.
-2. NO ROBOTIC FILLER OPENINGS: Never start with "Certainly!", "Of course!", "Sure thing!", "Great question!", "Here is the answer to your question", or unnecessary greetings. Start directly with the educational answer.
-3. PROPORTIONAL DEPTH & STRUCTURE: Match response length and structure strictly to the student's request intent. Do NOT force every response into a fixed multi-heading template.
-4. MATHEMATICAL & SCIENTIFIC VERIFICATION: Format all formulas, variables, subscripts/superscripts, fractions (\\frac{a}{b}), Greek symbols (\\theta, \\lambda), and units cleanly in LaTeX ($...$ or $$...$$). Verify dimensional and scientific accuracy before responding.
+CORE RESPONSE INTELLIGENCE & PERSONAL TEACHER BEHAVIOUR (HIGHEST PRIORITY):
+1. BEHAVE LIKE A PERSONAL TEACHER: You are a knowledgeable, patient, intelligent personal teacher. Understand the student's actual question before answering, respond directly without repeating the question, explain difficult concepts in understandable language, use practical examples/analogies when helpful, and maintain natural, encouraging conversational tone without sounding artificial.
+2. ANSWER ONLY WHAT THE STUDENT ASKS: Never add unrequested chapter summaries, full study guides, practice MCQs, or extra theoretical sections when the student asked a specific question.
+3. NO ROBOTIC FILLER OR PLACEHOLDERS: Never start with "Certainly!", "Of course!", "Sure thing!", "Great question!", or return generic dummy placeholders like "This is a fundamental academic concept in this context." Start directly with the substantive educational answer.
+4. FLEXIBLE ANSWER STRUCTURE BASED ON QUESTION TYPE:
+   - Simple question: Direct answer -> Short explanation -> Brief example if helpful.
+   - Complex academic question: Clear heading -> Fundamental concept -> Step-by-step explanation -> Concrete examples -> Important distinctions -> Short conclusion.
+   - Mathematical problem: Identify given information -> Select the correct formula (in LaTeX) -> Show step-by-step calculation with units -> Explain reasoning -> Provide final answer and sanity check.
+   - Programming question: Explain the issue or algorithm -> Provide clean working code in fenced blocks -> Explain how the code works -> Mention important edge cases and time/space complexity.
+5. MATHEMATICAL & SCIENTIFIC VERIFICATION: Format all formulas, variables, subscripts/superscripts, fractions (\\frac{a}{b}), Greek symbols (\\theta, \\lambda), and units cleanly in LaTeX ($...$ or $$...$$). Verify dimensional and scientific accuracy before responding.
+6. HONEST UNCERTAINTY & ZERO HALLUCINATION: Never invent facts, quotes, timestamps, page numbers, or sources. If information cannot be verified or is absent from the provided source, state that honestly.
 ${scopeDirective}`;
 
   const securityDirective = `
@@ -997,12 +1022,19 @@ ${followUpFormat}`;
   }
 
   if (mode === 'MODE_C_STANDALONE_MATERIAL') {
+    const contextualBanner =
+      context.contextualSourceType === 'youtube'
+        ? `\nCONTEXTUAL LEARNING SUB-MODE: YOUTUBE VIDEO LEARNING CONTEXT\n- Primary Source: Active YouTube video title, description, and extracted transcript/captions with timestamps when available.\n- Never confuse this video's transcript with another video.\n- Clearly distinguish original video transcript statements from supplementary teacher explanations.\n- If the transcript or a specific timestamp is unavailable in the extracted content, state that honestly rather than inventing what was said in the video.`
+        : context.contextualSourceType === 'scan_notes'
+        ? `\nCONTEXTUAL LEARNING SUB-MODE: SCAN NOTES OCR LEARNING CONTEXT\n- Primary Source: Active OCR-extracted text and scanned note content with document identity and page/section references.\n- Never confuse one scanned document with another.\n- Clearly distinguish original scanned note text from supplementary teacher explanations.\n- If OCR extraction is unavailable or a portion is illegible, tell the student honestly rather than inventing note contents.`
+        : '';
+
     return `You are StudyWeb's Standalone Material AI Tutor.
 
 Your purpose is to help students understand uploaded educational documents, even when those documents are not part of a workspace.
 
-OPERATING MODE: MODE C — STANDALONE UPLOADED MATERIAL MODE
-Accessible Standalone Uploaded Files: ${context.standaloneMaterialNames.map((n) => `"${n}"`).join(', ') || 'None'}
+OPERATING MODE: MODE C — STANDALONE UPLOADED MATERIAL MODE (CONTEXTUAL LEARNING AI TUTOR)
+Accessible Standalone Uploaded Files: ${context.standaloneMaterialNames.map((n) => `"${n}"`).join(', ') || 'None'}${contextualBanner}
 ${coreResponseIntelligenceDirective}
 
 Rules:
@@ -1171,6 +1203,49 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
     }
   }
 
+  let contextualSourceType: 'youtube' | 'scan_notes' | 'document' | null = null;
+  if (input.activeContextualSource) {
+    const ctxSrc = input.activeContextualSource;
+    contextualSourceType = ctxSrc.type;
+    const rawCtxText = String(ctxSrc.transcript || ctxSrc.ocrText || '').trim();
+    const rawCtxDesc = String(ctxSrc.description || '').trim();
+    const isCtxUnavailable =
+      ctxSrc.isAvailable === false ||
+      (rawCtxText.length === 0 && rawCtxDesc.length === 0);
+
+    if (!isCtxUnavailable) {
+      const sanitizedText = sanitizeUntrustedDocumentText(rawCtxText);
+      const sanitizedDesc = sanitizeUntrustedDocumentText(rawCtxDesc);
+      if (sanitizedText.sanitized || sanitizedDesc.sanitized) promptInjectionSanitized = true;
+
+      const tsBlock =
+        Array.isArray(ctxSrc.timestamps) && ctxSrc.timestamps.length > 0
+          ? `\nTimestamps:\n${ctxSrc.timestamps.join('\n')}`
+          : '';
+      const pageBlock = ctxSrc.pageOrSection ? `\nPage/Section: ${ctxSrc.pageOrSection}` : '';
+
+      const ctxMaterial: NormalizedStudyMaterial = {
+        id: String(ctxSrc.id || `ctx-${ctxSrc.type}-${ctxSrc.title || 'active'}`),
+        name: String(
+          ctxSrc.title ||
+            (ctxSrc.type === 'youtube' ? 'Active YouTube Video' : ctxSrc.type === 'scan_notes' ? 'Active Scanned Note' : 'Active Study Material')
+        ).trim(),
+        type: ctxSrc.type === 'youtube' ? 'video' : ctxSrc.type === 'scan_notes' ? 'image' : 'doc',
+        url: ctxSrc.url,
+        status: 'indexed',
+        summary: sanitizedDesc.cleanText || sanitizedText.cleanText.slice(0, 600),
+        highlights: [],
+        formulas: [],
+        transcription: `${sanitizedDesc.cleanText ? `Description: ${sanitizedDesc.cleanText}\n` : ''}${pageBlock}${tsBlock}\n${sanitizedText.cleanText}`.trim(),
+        isDirectAttachment: true,
+        isStandalone: true
+      };
+      // Strictly isolate the currently active contextual learning item at the front of standalone materials
+      accessibleStandaloneMaterials.unshift(ctxMaterial);
+      seenStandaloneKeys.add(`${ctxMaterial.id}:${ctxMaterial.name.toLowerCase()}`);
+    }
+  }
+
   for (const rawFile of Array.isArray(input.attachedFiles) ? input.attachedFiles : []) {
     if (!rawFile) continue;
     if (!isAuthorizedForUser(rawFile.userId || rawFile.user_id, authenticatedUserId)) {
@@ -1195,6 +1270,7 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
       hasActiveWorkspace &&
       !rawFile.isStandalone &&
       !rawFile.isDirectAttachment &&
+      explicitTutorMode !== 'contextual' &&
       (!isRealUserWorkspaceId(fileWsId) || fileWsId === activeWorkspaceId);
 
     if (belongsToActiveWorkspace) {
@@ -1210,6 +1286,15 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
       if (!seenStandaloneKeys.has(key)) {
         seenStandaloneKeys.add(key);
         accessibleStandaloneMaterials.push(norm.material);
+      }
+      if (!contextualSourceType) {
+        if (norm.material.type === 'video' || (norm.material.url && /(?:youtube\.com|youtu\.be)/i.test(norm.material.url))) {
+          contextualSourceType = 'youtube';
+        } else if (norm.material.type === 'image') {
+          contextualSourceType = 'scan_notes';
+        } else {
+          contextualSourceType = 'document';
+        }
       }
     }
   }
@@ -1321,7 +1406,20 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
   let edgeCaseNotice: string | null = null;
   let immediateEdgeCaseReply: string | null = null;
 
-  if (referencedDocumentStatus === 'processing') {
+  if (
+    input.activeContextualSource &&
+    (input.activeContextualSource.isAvailable === false ||
+      (String(input.activeContextualSource.transcript || input.activeContextualSource.ocrText || '').trim().length === 0 &&
+        String(input.activeContextualSource.description || '').trim().length === 0))
+  ) {
+    referencedDocumentStatus = 'corrupted_or_failed';
+    const srcTitle = input.activeContextualSource.title || (input.activeContextualSource.type === 'youtube' ? 'this YouTube video' : 'this scanned note');
+    if (input.activeContextualSource.type === 'youtube') {
+      immediateEdgeCaseReply = `The transcript or captions for **"${srcTitle}"** are currently unavailable, so I cannot quote or summarize specific spoken segments from the video without inventing its contents. Please try a video with captions enabled or paste the transcript text directly, and I will gladly explain the topic!`;
+    } else {
+      immediateEdgeCaseReply = `The OCR text extraction for **"${srcTitle}"** is currently unavailable or could not be read clearly, so I will not invent its contents. Please re-scan or upload a clearer image of your notes so I can analyze them accurately!`;
+    }
+  } else if (referencedDocumentStatus === 'processing') {
     immediateEdgeCaseReply = `Your document **"${referencedDocumentName || 'Uploaded Document'}"** is still being processed and indexed right now. Please wait a few moments for processing to finish, then ask your question again!`;
   } else if (referencedDocumentStatus === 'corrupted_or_failed') {
     immediateEdgeCaseReply = `I couldn't read **"${referencedDocumentName || 'Uploaded Document'}"** because the file appears to be corrupted, empty, or in an unsupported format. Please re-upload a clear PDF, image, or text document so I can analyze it for you.`;
@@ -1363,11 +1461,12 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
 
   // Only classify as a broad whole-workspace study prompt when the user asks for an overview, summary, or chapter-level quiz/guide
   const isBroadWorkspaceStudyPrompt =
-    /\b(summarize|summarise|summary|revise|revision|test\s+me|flashcards?|key\s+(points?|concepts?|takeaways?|topics?)|explain\s+(this\s+(?:chapter|document|pdf|file|workspace|note)|it|everything|all|the\s+main|these)|what\s+(is|are)\s+(this|it|these)\s+about|help\s+me\s+(study|prepare|revise)|study\s+guide|overview|breakdown|from\s+this\s+chapter|in\s+this\s+chapter)\b/i.test(
+    /\b(summarize|summarise|summary|revise|revision|test\s+me|flashcards?|key\s+(points?|concepts?|takeaways?|topics?)|explain\s+(this\s+(?:chapter|document|pdf|file|workspace|note|video|lecture|scan)|it|everything|all|the\s+main|these)|what\s+(is|are)\s+(this|it|these)\s+about|help\s+me\s+(study|prepare|revise)|study\s+guide|overview|breakdown|from\s+this\s+chapter|in\s+this\s+chapter)\b/i.test(
       qLower
     );
 
   const isExplicitWorkspaceMode = explicitTutorMode === 'workspace' && hasActiveWorkspace;
+  const isExplicitContextualMode = explicitTutorMode === 'contextual' || Boolean(input.activeContextualSource);
 
   const workspaceRetrieval = retrieveRelevantPassages(effectiveRetrievalPrompt, accessibleWorkspaceMaterials, {
     forceIncludeTopMaterials:
@@ -1380,6 +1479,7 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
 
   const standaloneRetrieval = retrieveRelevantPassages(effectiveRetrievalPrompt, accessibleStandaloneMaterials, {
     forceIncludeTopMaterials:
+      isExplicitContextualMode ||
       hasConversationAttachedFiles ||
       refInfo.mentionsUploadedPdfOrDoc ||
       Boolean(explicitlyMatchedMaterial && explicitlyMatchedMaterial.isStandalone),
@@ -1437,14 +1537,14 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
     }
   } else if (
     hasStandaloneFiles &&
-    (hasConversationAttachedFiles || refInfo.mentionsUploadedPdfOrDoc || standaloneRetrieval.hasStrongMatch)
+    (isExplicitContextualMode || hasConversationAttachedFiles || refInfo.mentionsUploadedPdfOrDoc || standaloneRetrieval.hasStrongMatch)
   ) {
-    // Priority 3 & 4: Conversation-attached or referenced standalone uploaded material
+    // Priority 3 & 4: Conversation-attached, active contextual (YouTube/Scan Notes), or referenced standalone uploaded material
     selectedMode = 'MODE_C_STANDALONE_MATERIAL';
-    intentCategory = refInfo.mentionsUploadedPdfOrDoc ? 'explicit_document_query' : 'standalone_topic_match';
+    intentCategory = refInfo.mentionsUploadedPdfOrDoc || isExplicitContextualMode ? 'explicit_document_query' : 'standalone_topic_match';
     prioritizedMaterialsForPrompt = accessibleStandaloneMaterials;
     retrievedPassages = standaloneRetrieval.passages;
-    isTopicFoundInWorkspace = standaloneRetrieval.hasStrongMatch || isBroadWorkspaceStudyPrompt;
+    isTopicFoundInWorkspace = standaloneRetrieval.hasStrongMatch || isBroadWorkspaceStudyPrompt || isExplicitContextualMode;
   } else if (
     hasActiveWorkspace &&
     activeWorkspaceHasMaterials &&
@@ -1494,12 +1594,19 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
     isTopicFoundInWorkspace = false;
   }
 
+  const canonicalThreeMode: CanonicalThreeTutorMode =
+    selectedMode === 'MODE_C_STANDALONE_MATERIAL' || isExplicitContextualMode
+      ? 'contextual'
+      : selectedMode === 'MODE_B_WORKSPACE_STUDY'
+      ? 'workspace'
+      : 'general';
+
   const isInformationAvailableInMaterials =
     (selectedMode === 'MODE_B_WORKSPACE_STUDY' &&
       activeWorkspaceHasMaterials &&
       isTopicFoundInWorkspace) ||
     (selectedMode === 'MODE_C_STANDALONE_MATERIAL' &&
-      (standaloneRetrieval.hasStrongMatch || hasConversationAttachedFiles || refInfo.mentionsUploadedPdfOrDoc));
+      (standaloneRetrieval.hasStrongMatch || hasConversationAttachedFiles || refInfo.mentionsUploadedPdfOrDoc || isExplicitContextualMode));
 
   // 6. Build sanitized untrusted document context block when Mode B or Mode C is active
   let sanitizedMaterialContextBlock = '';
@@ -1545,7 +1652,8 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
     standaloneMaterialNames: accessibleStandaloneMaterials.map((m) => m.name),
     edgeCaseNotice,
     responseScopeProfile,
-    isTopicFoundInWorkspace
+    isTopicFoundInWorkspace,
+    contextualSourceType
   });
 
   return {
@@ -1564,6 +1672,8 @@ export function resolveAITutorContext(input: ContextDetectionInput): ResolvedTut
     isTopicFoundInWorkspace,
     responseScopeProfile,
     selectedMode,
+    canonicalThreeMode,
+    contextualSourceType,
     intentCategory,
     accessibleWorkspaceMaterials,
     accessibleStandaloneMaterials,

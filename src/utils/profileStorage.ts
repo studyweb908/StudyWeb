@@ -33,7 +33,7 @@ export interface ScholarProfileData {
 let memoryProfileCache: ScholarProfileData | null = null;
 let lastRemoteFetchTime = 0;
 let inflightProfilePromise: Promise<{ profile: ScholarProfileData; isCloudSynced: boolean }> | null = null;
-const PROFILE_CACHE_TTL_MS = 20_000;
+const PROFILE_CACHE_TTL_MS = 120_000;
 
 export function isLegacyDummyAvatar(url?: string | null): boolean {
   if (!url || typeof url !== 'string') return true;

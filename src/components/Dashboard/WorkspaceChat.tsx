@@ -115,6 +115,9 @@ interface Message {
   isFileReadyBadge?: boolean;
   readyFileName?: string;
   readyFileType?: string;
+  canonicalThreeMode?: 'general' | 'workspace' | 'contextual';
+  contextualSourceType?: 'youtube' | 'scan_notes' | 'document' | null;
+  isLiveStreaming?: boolean;
   isError?: boolean;
   failedPrompt?: string;
   errorCode?: string | number;
@@ -814,6 +817,24 @@ export default function WorkspaceChat({
       setIsThinking(thinking);
     };
 
+    const handleStreamDelta = (e: any) => {
+      const detail = e.detail;
+      if (!detail || detail.workspaceId !== workspace.id || !detail.message) return;
+      const partialMsg: Message = {
+        ...detail.message,
+        isLiveStreaming: true
+      };
+      setMessages(prev => {
+        const idx = prev.findIndex(m => m.id === partialMsg.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = { ...next[idx], ...partialMsg };
+          return next;
+        }
+        return [...prev, partialMsg];
+      });
+    };
+
     const handleMessageCompleted = (e: any) => {
       const detail = e.detail;
       if (!detail || detail.workspaceId !== workspace.id) return;
@@ -821,11 +842,20 @@ export default function WorkspaceChat({
       if (!newMsg) return;
 
       setIsThinking(false);
+      let wasAlreadyStreamedLive = false;
       setMessages(prev => {
-        if (prev.some(m => m.id === newMsg.id)) return prev;
-        return [...prev, newMsg];
+        const idx = prev.findIndex(m => m.id === newMsg.id);
+        if (idx >= 0) {
+          wasAlreadyStreamedLive = Boolean(prev[idx].isLiveStreaming);
+          const next = [...prev];
+          next[idx] = { ...(newMsg as Message), isLiveStreaming: false };
+          return next;
+        }
+        return [...prev, { ...(newMsg as Message), isLiveStreaming: false }];
       });
-      startStreamingMessage(newMsg);
+      if (!wasAlreadyStreamedLive) {
+        startStreamingMessage(newMsg);
+      }
 
       if (autoSpeak && !newMsg.isError) {
         handleSpeakMessage(newMsg.id, newMsg.text);
@@ -921,6 +951,7 @@ export default function WorkspaceChat({
     }
 
     window.addEventListener('studyweb-tutor-status-change', handleStatusChange);
+    window.addEventListener('studyweb-tutor-stream-delta', handleStreamDelta);
     window.addEventListener('studyweb-tutor-message-completed', handleMessageCompleted);
     window.addEventListener('studyweb-tutor-chat-reset', handleChatReset);
     window.addEventListener('studyweb-workspace-file-ready', handleFileReadyEvent);
@@ -933,6 +964,7 @@ export default function WorkspaceChat({
 
     return () => {
       window.removeEventListener('studyweb-tutor-status-change', handleStatusChange);
+      window.removeEventListener('studyweb-tutor-stream-delta', handleStreamDelta);
       window.removeEventListener('studyweb-tutor-message-completed', handleMessageCompleted);
       window.removeEventListener('studyweb-tutor-chat-reset', handleChatReset);
       window.removeEventListener('studyweb-workspace-file-ready', handleFileReadyEvent);
@@ -1900,10 +1932,12 @@ export default function WorkspaceChat({
       }));
 
     try {
+      const hasDirectContextualAttachment = newlyConvertedFiles.length > 0 && isGeneralStudyMode;
+      let streamedLiveInTurn = false;
       const aiMsg = await AITutorBackgroundService.sendTutorMessage({
         workspaceId: workspace.id,
         workspaceName: workspace.name,
-        tutorMode: isGeneralStudyMode ? 'general' : 'workspace',
+        tutorMode: hasDirectContextualAttachment ? 'contextual' : (isGeneralStudyMode ? 'general' : 'workspace'),
         userId: resolvedUserId,
         prompt: userMsg.text,
         history,
@@ -1911,14 +1945,35 @@ export default function WorkspaceChat({
         allWorkspaces: compactAllWorkspaces,
         accessToken,
         allowOutsideResearch: Boolean(sendOptions?.allowOutsideResearch),
-        userMsg
+        userMsg,
+        onStreamDelta: (partialMsg) => {
+          streamedLiveInTurn = true;
+          setMessages(prev => {
+            const idx = prev.findIndex(m => m.id === partialMsg.id);
+            const liveMsg: Message = { ...(partialMsg as Message), isLiveStreaming: true };
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = { ...next[idx], ...liveMsg };
+              return next;
+            }
+            return [...prev, liveMsg];
+          });
+        }
       });
 
       setMessages(prev => {
-        if (prev.some(m => m.id === aiMsg.id)) return prev;
-        return [...prev, aiMsg as Message];
+        const idx = prev.findIndex(m => m.id === aiMsg.id);
+        const completedMsg: Message = { ...(aiMsg as Message), isLiveStreaming: false };
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = completedMsg;
+          return next;
+        }
+        return [...prev, completedMsg];
       });
-      startStreamingMessage(aiMsg as Message);
+      if (!streamedLiveInTurn) {
+        startStreamingMessage(aiMsg as Message);
+      }
 
       if (autoSpeak && !aiMsg.isError) {
         handleSpeakMessage(aiMsg.id, aiMsg.text);
@@ -2386,10 +2441,13 @@ export default function WorkspaceChat({
               );
             }
 
-            const isMsgStreaming = streamingMsgId === msg.id && msg.sender === 'ai' && !msg.isError;
-            const visibleMsgText = isMsgStreaming
-              ? (String(msg.text || '').match(/\S+\s*|\n+/g) || [String(msg.text || '')]).slice(0, streamedWordCount).join('')
-              : msg.text;
+            const isMsgStreaming =
+              Boolean(msg.isLiveStreaming) ||
+              (streamingMsgId === msg.id && msg.sender === 'ai' && !msg.isError);
+            const visibleMsgText =
+              !msg.isLiveStreaming && streamingMsgId === msg.id && msg.sender === 'ai' && !msg.isError
+                ? (String(msg.text || '').match(/\S+\s*|\n+/g) || [String(msg.text || '')]).slice(0, streamedWordCount).join('')
+                : msg.text;
 
             return (
             <div
@@ -2413,22 +2471,36 @@ export default function WorkspaceChat({
                     : 'bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-slate-800 dark:text-slate-100 rounded-tl-sm shadow-xs'
                 }`}>
                   
-                  {/* AI Message Header with Workspace Material Attribution (only shown when uploaded files were analyzed) */}
+                  {/* AI Message Header with Three-Mode Identification & Workspace Material Attribution */}
                   {msg.sender === 'ai' && (
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 pb-2 border-b border-slate-100 dark:border-slate-800 text-xs">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-bold text-indigo-600 dark:text-indigo-400">
                           AI Tutor
                         </span>
-                        {!msg.isError && msg.id !== 'welcome-msg' && !msg.id.startsWith('welcome-') && msg.activeContextFiles && msg.activeContextFiles.length > 0 && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium border border-slate-200/70 dark:border-slate-700/70">
-                            <BookOpen className="w-3 h-3 text-indigo-500 shrink-0" />
-                            <span className="truncate max-w-[220px] sm:max-w-[320px]">
-                              {msg.activeWorkspaceContext
-                                ? `${msg.activeWorkspaceContext}: ${msg.activeContextFiles.slice(0, 2).join(', ')}${msg.activeContextFiles.length > 2 ? ` +${msg.activeContextFiles.length - 2}` : ''}`
-                                : `${msg.activeContextFiles.slice(0, 2).join(', ')}${msg.activeContextFiles.length > 2 ? ` +${msg.activeContextFiles.length - 2}` : ''}`}
+                        {!msg.isError && msg.id !== 'welcome-msg' && !msg.id.startsWith('welcome-') && (
+                          msg.activeContextFiles && msg.activeContextFiles.length > 0 ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium border border-slate-200/70 dark:border-slate-700/70">
+                              <BookOpen className="w-3 h-3 text-indigo-500 shrink-0" />
+                              <span className="truncate max-w-[220px] sm:max-w-[320px]">
+                                {msg.canonicalThreeMode === 'contextual'
+                                  ? `Contextual Mode: ${msg.activeContextFiles.slice(0, 2).join(', ')}${msg.activeContextFiles.length > 2 ? ` +${msg.activeContextFiles.length - 2}` : ''}`
+                                  : msg.activeWorkspaceContext
+                                  ? `Workspace Mode (${msg.activeWorkspaceContext}): ${msg.activeContextFiles.slice(0, 2).join(', ')}${msg.activeContextFiles.length > 2 ? ` +${msg.activeContextFiles.length - 2}` : ''}`
+                                  : `${msg.activeContextFiles.slice(0, 2).join(', ')}${msg.activeContextFiles.length > 2 ? ` +${msg.activeContextFiles.length - 2}` : ''}`}
+                              </span>
                             </span>
-                          </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100/80 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400 text-[10.5px] font-semibold">
+                              <span>
+                                {msg.canonicalThreeMode === 'workspace' && (msg.activeWorkspaceContext || (workspace.id !== 'general-study' && workspace.name))
+                                  ? `Workspace Mode: ${msg.activeWorkspaceContext || workspace.name}`
+                                  : msg.canonicalThreeMode === 'contextual'
+                                  ? 'Contextual Learning Mode'
+                                  : 'General Study Mode'}
+                              </span>
+                            </span>
+                          )
                         )}
                       </div>
                       <span className="text-[11px] text-slate-400 tabular-nums">

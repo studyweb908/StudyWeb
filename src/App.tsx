@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect, lazy, Suspense, type ComponentType, type LazyExoticComponent } from 'react';
+import { useState, useEffect, useRef, lazy, Suspense, type ComponentType, type LazyExoticComponent } from 'react';
 import { motion, useScroll, useSpring, AnimatePresence } from 'motion/react';
 import { useTaskContext } from './context/TaskContext';
 import Navigation from './components/Navigation';
@@ -173,9 +173,23 @@ export default function App() {
     return null;
   });
 
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>(() => {
+    if (typeof window !== 'undefined') {
+      const uid = localStorage.getItem('studyweb_active_user_id') || null;
+      return uid ? loadStoredWorkspaces(uid) : [];
+    }
+    return [];
+  });
+  const workspacesRef = useRef<Workspace[]>(workspaces);
+  useEffect(() => {
+    workspacesRef.current = workspaces;
+  }, [workspaces]);
+  const activeWorkspaceRef = useRef<Workspace | null>(activeWorkspace);
+  useEffect(() => {
+    activeWorkspaceRef.current = activeWorkspace;
+  }, [activeWorkspace]);
 
-  const [isLoadingWorkspaces, setIsLoadingWorkspaces] = useState<boolean>(true);
+  const [isLoadingWorkspaces, setIsLoadingWorkspaces] = useState<boolean>(() => workspaces.length === 0);
   const [hasVisitedAITutor, setHasVisitedAITutor] = useState<boolean>(() => activeTab === 'ai-tutor');
 
   useEffect(() => {
@@ -343,10 +357,19 @@ export default function App() {
     saveStoredWorkspaces(newWorkspaces, currentUserId);
   };
 
-  // Synchronize strictly from Supabase backend on mount and on authentication changes (never trust frontend cache)
+  // Synchronize strictly from Supabase backend on mount and on authentication changes without tearing down rendered UI
   useEffect(() => {
-    const syncFromSupabase = async () => {
-      setIsLoadingWorkspaces(true);
+    let syncInProgress = false;
+
+    const syncFromSupabase = async (options?: { background?: boolean; forceRefresh?: boolean }) => {
+      if (syncInProgress) return;
+      syncInProgress = true;
+      const isBackground = Boolean(options?.background);
+      const shouldForceRefresh = Boolean(options?.forceRefresh);
+
+      if (!isBackground && workspacesRef.current.length === 0) {
+        setIsLoadingWorkspaces(true);
+      }
       try {
         if (!supabase) return;
         const { data: { session } } = await supabase.auth.getSession();
@@ -369,11 +392,11 @@ export default function App() {
 
           // Fetch user's profile, workspaces, quiz history, activities, study hours/streak, and XP in parallel from Supabase
           const [remoteWorkspaces, reconciledProfileRes] = await Promise.all([
-            WorkspaceSyncService.fetchWorkspaces(userId, true),
-            fetchAndReconcileSupabaseProfile(true),
+            WorkspaceSyncService.fetchWorkspaces(userId, shouldForceRefresh),
+            fetchAndReconcileSupabaseProfile(shouldForceRefresh),
             hydrateQuizHistoryFromCloud(userId),
             hydrateUserActivitiesFromCloud(userId),
-            StudyTrackerService.syncWithBackend(true),
+            StudyTrackerService.syncWithBackend(shouldForceRefresh),
             hydrateXpFromCloud()
           ]);
 
@@ -414,17 +437,16 @@ export default function App() {
             setShowOnboarding(true);
           }
 
-          // Backend is the single source of truth: overwrite frontend state & localStorage with exact remoteWorkspaces
+          // Backend is the single source of truth: update frontend state & localStorage with remoteWorkspaces
           const authoritativeWorkspaces = Array.isArray(remoteWorkspaces) ? remoteWorkspaces : [];
           setWorkspaces(authoritativeWorkspaces);
           saveStoredWorkspaces(authoritativeWorkspaces, userId);
-          if (activeWorkspace) {
+          const prevActive = activeWorkspaceRef.current;
+          if (prevActive && prevActive.id !== 'general-study') {
             const match = authoritativeWorkspaces.find(
-              w => w.id === activeWorkspace.id || toValidUuid(w.id) === toValidUuid(activeWorkspace.id)
+              (w) => w.id === prevActive.id || toValidUuid(w.id) === toValidUuid(prevActive.id)
             );
-            setActiveWorkspace(match || null);
-          } else {
-            setActiveWorkspace(null);
+            setActiveWorkspace(match || prevActive);
           }
         } else {
           setWorkspaces([]);
@@ -433,22 +455,26 @@ export default function App() {
       } catch (err) {
         console.debug('Supabase workspace sync notice:', err);
       } finally {
+        syncInProgress = false;
         setIsLoadingWorkspaces(false);
       }
     };
 
-    syncFromSupabase();
+    syncFromSupabase({ background: workspacesRef.current.length > 0, forceRefresh: true });
 
-    const handleAuthChange = () => {
-      syncFromSupabase();
+    const handleExplicitAuthSuccess = () => {
+      syncFromSupabase({ background: false, forceRefresh: true });
       window.dispatchEvent(new Event('studyweb_profile_updated'));
     };
 
     let authSubscription: any = null;
     if (supabase) {
       const { data } = supabase.auth.onAuthStateChange((event) => {
-        if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-          handleAuthChange();
+        if (event === 'SIGNED_IN') {
+          syncFromSupabase({ background: workspacesRef.current.length > 0, forceRefresh: false });
+          window.dispatchEvent(new Event('studyweb_profile_updated'));
+        } else if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+          syncFromSupabase({ background: true, forceRefresh: false });
         } else if (event === 'SIGNED_OUT') {
           setIsLoggedIn(false);
           setCurrentUserId(null);
@@ -479,23 +505,23 @@ export default function App() {
       authSubscription = data?.subscription;
     }
 
-    window.addEventListener('studyweb-login-success', handleAuthChange);
-    window.addEventListener('studyweb-signup-success', handleAuthChange);
+    window.addEventListener('studyweb-login-success', handleExplicitAuthSuccess);
+    window.addEventListener('studyweb-signup-success', handleExplicitAuthSuccess);
 
     let lastFocusSyncAt = Date.now();
     const handleFocusSync = () => {
       if (document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (now - lastFocusSyncAt < 20_000) return;
+      if (now - lastFocusSyncAt < 60_000) return;
       lastFocusSyncAt = now;
-      handleAuthChange();
+      syncFromSupabase({ background: true, forceRefresh: false });
     };
     window.addEventListener('focus', handleFocusSync);
     document.addEventListener('visibilitychange', handleFocusSync);
 
     return () => {
-      window.removeEventListener('studyweb-login-success', handleAuthChange);
-      window.removeEventListener('studyweb-signup-success', handleAuthChange);
+      window.removeEventListener('studyweb-login-success', handleExplicitAuthSuccess);
+      window.removeEventListener('studyweb-signup-success', handleExplicitAuthSuccess);
       window.removeEventListener('focus', handleFocusSync);
       document.removeEventListener('visibilitychange', handleFocusSync);
       if (authSubscription) {

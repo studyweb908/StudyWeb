@@ -683,6 +683,124 @@ async function main() {
     }
   });
 
+  await runTest('22. Mode 3 Contextual Learning: YouTube video transcript isolation & missing transcript honesty', () => {
+    const activeYtRes = resolveAITutorContext({
+      prompt: 'What does the speaker say at 02:15 about glycolysis?',
+      authenticatedUserId: 'user-1',
+      activeWorkspaceId: 'ws-bio',
+      activeWorkspaceName: 'Biology 101',
+      activeContextualSource: {
+        type: 'youtube',
+        id: 'yt-video-1',
+        title: 'Cellular Respiration Crash Course',
+        description: 'Overview of glycolysis, Krebs cycle, and electron transport chain.',
+        url: 'https://www.youtube.com/watch?v=00jbG_cfGuQ',
+        transcript: '[00:00] Welcome to biology. [02:15] Glycolysis splits one 6-carbon glucose molecule into two 3-carbon pyruvate molecules in the cytoplasm, yielding 2 net ATP.',
+        timestamps: ['00:00 - Introduction', '02:15 - Glycolysis in cytoplasm'],
+        isAvailable: true
+      }
+    });
+
+    assert.equal(activeYtRes.canonicalThreeMode, 'contextual');
+    assert.equal(activeYtRes.selectedMode, 'MODE_C_STANDALONE_MATERIAL');
+    assert.equal(activeYtRes.contextualSourceType, 'youtube');
+    assert.equal(activeYtRes.immediateEdgeCaseReply, null);
+    assert.ok(activeYtRes.sanitizedMaterialContextBlock.includes('Glycolysis splits one 6-carbon glucose'));
+    assert.ok(activeYtRes.systemInstruction.includes('CONTEXTUAL LEARNING SUB-MODE: YOUTUBE VIDEO LEARNING CONTEXT'));
+
+    const missingYtRes = resolveAITutorContext({
+      prompt: 'Summarize this video',
+      authenticatedUserId: 'user-1',
+      activeContextualSource: {
+        type: 'youtube',
+        id: 'yt-video-no-captions',
+        title: 'Silent Lecture Video',
+        transcript: '',
+        isAvailable: false
+      }
+    });
+
+    assert.equal(missingYtRes.canonicalThreeMode, 'contextual');
+    assert.equal(missingYtRes.referencedDocumentStatus, 'corrupted_or_failed');
+    assert.ok(missingYtRes.immediateEdgeCaseReply?.includes('transcript or captions'));
+  });
+
+  await runTest('23. Mode 3 Contextual Learning: Scan Notes OCR isolation & missing OCR honesty', () => {
+    const activeScanRes = resolveAITutorContext({
+      prompt: 'Explain the equation on Page 3 of my scanned notes',
+      authenticatedUserId: 'user-1',
+      activeContextualSource: {
+        type: 'scan_notes',
+        id: 'scan-note-1',
+        title: ' Handwritten_Thermodynamics_Page3.jpg ',
+        ocrText: 'Gibbs Free Energy: dG = dH - T*dS. When dG < 0, the reaction is spontaneous.',
+        pageOrSection: 'Page 3, Section B',
+        isAvailable: true
+      }
+    });
+
+    assert.equal(activeScanRes.canonicalThreeMode, 'contextual');
+    assert.equal(activeScanRes.selectedMode, 'MODE_C_STANDALONE_MATERIAL');
+    assert.equal(activeScanRes.contextualSourceType, 'scan_notes');
+    assert.equal(activeScanRes.immediateEdgeCaseReply, null);
+    assert.ok(activeScanRes.sanitizedMaterialContextBlock.includes('Gibbs Free Energy'));
+    assert.ok(activeScanRes.sanitizedMaterialContextBlock.includes('Page 3, Section B'));
+    assert.ok(activeScanRes.systemInstruction.includes('CONTEXTUAL LEARNING SUB-MODE: SCAN NOTES OCR LEARNING CONTEXT'));
+
+    const missingScanRes = resolveAITutorContext({
+      prompt: 'Explain this scanned page',
+      authenticatedUserId: 'user-1',
+      activeContextualSource: {
+        type: 'scan_notes',
+        id: 'scan-note-empty',
+        title: 'Blank_Scan.png',
+        ocrText: '',
+        isAvailable: false
+      }
+    });
+
+    assert.equal(missingScanRes.canonicalThreeMode, 'contextual');
+    assert.equal(missingScanRes.referencedDocumentStatus, 'corrupted_or_failed');
+    assert.ok(missingScanRes.immediateEdgeCaseReply?.includes('OCR text extraction'));
+  });
+
+  await runTest('24. Live API: /api/ai-tutor supports SSE progressive streaming (stream: true) with performanceMetrics', async () => {
+    const res = await fetch('http://localhost:3000/api/ai-tutor', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream'
+      },
+      body: JSON.stringify({
+        userId: 'test-student-1',
+        prompt: "Explain Newton's second law of motion.",
+        tutorMode: 'general',
+        workspaceId: 'general-study',
+        stream: true
+      })
+    });
+
+    assert.equal(res.status, 200);
+    const contentType = res.headers.get('content-type') || '';
+    assert.ok(contentType.includes('text/event-stream'), `Expected text/event-stream, got ${contentType}`);
+
+    const rawSse = await res.text();
+    const events = rawSse
+      .split('\n\n')
+      .map((block) => block.trim())
+      .filter((block) => block.startsWith('data:'))
+      .map((block) => JSON.parse(block.slice(5).trim()));
+
+    const deltaEvents = events.filter((e) => e.type === 'delta');
+    const doneEvent = events.find((e) => e.type === 'done');
+
+    assert.ok(deltaEvents.length >= 1, 'Expected at least 1 progressive delta event');
+    assert.ok(doneEvent, 'Expected a terminal done event');
+    assert.equal(doneEvent.canonicalThreeMode, 'general');
+    assert.ok(String(doneEvent.reply || '').length > 20);
+    assert.ok(typeof doneEvent.performanceMetrics?.totalResponseMs === 'number');
+  });
+
   const passedCount = results.filter((r) => r.passed).length;
   const failedCount = results.filter((r) => !r.passed).length;
 
