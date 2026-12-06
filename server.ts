@@ -44,6 +44,32 @@ import {
 } from "./src/services/AITutorContextService.js";
 import { createClient } from "@supabase/supabase-js";
 import { streakRouter, setServerUserDailyGoal, getServerUserDailyGoal, clearServerUserStreakData } from "./src/services/streakEngineServer.js";
+import { classifyTutorIntentAndMode } from "./src/services/tutorOrchestrator/intentClassifier.js";
+import {
+  searchAuthorizedUserDocumentsHybrid,
+  formatDocumentChunkCitation,
+  type HybridRetrievalMatch
+} from "./src/services/tutorOrchestrator/documentRagService.js";
+import {
+  precomputePromptCalculations,
+  calculateDeterministicExpression,
+  convertScientificUnits,
+  verifyEquationOrCalculation
+} from "./src/services/tutorOrchestrator/calculationService.js";
+import {
+  resolveFollowUpPromptWithHistory
+} from "./src/services/tutorOrchestrator/conversationMemoryService.js";
+import {
+  TUTOR_FUNCTION_DECLARATIONS,
+  executeRegisteredTutorTool,
+  type ToolActivityEvent,
+  type ToolCallLogEntry
+} from "./src/services/tutorOrchestrator/toolRegistry.js";
+import {
+  extractWebGroundingCitations,
+  verifyAndSanitizeTutorResponse
+} from "./src/services/tutorOrchestrator/verificationEngine.js";
+import { executeIntelligentTutorTurn } from "./src/services/tutorOrchestrator/orchestrator.js";
 
 // Load environment variables
 dotenv.config();
@@ -4801,8 +4827,8 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
     }
   });
 
-  // API Route: AI Tutor Query via Server-Side Proxy (/api/ai-tutor, /api/ai-tutor/stream & /api/ai-tutor-proxy)
-  app.all(["/api/ai-tutor", "/api/ai-tutor/stream", "/api/ai-tutor-proxy"], async (req, res) => {
+  // API Route: AI Tutor Query via Server-Side Proxy (/api/ai-tutor, /api/ai-tutor/stream, /api/ai-tutor-proxy & /api/ai-tutor-chat)
+  app.all(["/api/ai-tutor", "/api/ai-tutor/stream", "/api/ai-tutor-proxy", "/api/ai-tutor-chat"], async (req, res) => {
     const correlationId = `tutor-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const routeStartTime = Date.now();
     const bodyObj = (req.body && typeof req.body === "object") ? req.body : {};
@@ -4815,6 +4841,8 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
     const clientSubmittedAt = Number(bodyObj.clientSubmittedAt) || routeStartTime;
     const submissionToStartMs = Math.max(0, routeStartTime - clientSubmittedAt);
     let sseHeadersSent = false;
+    let hasEmittedSseDelta = false;
+    const sseTextEncoder = new TextEncoder();
     const ensureSseHeaders = () => {
       if (!sseHeadersSent) {
         res.status(200);
@@ -4830,7 +4858,35 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
     };
     const sendSseEvent = (payload: Record<string, any>) => {
       ensureSseHeaders();
+      if (payload.type === "delta") {
+        hasEmittedSseDelta = true;
+      }
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+    const toolActivities: ToolActivityEvent[] = [];
+    const toolLogs: ToolCallLogEntry[] = [];
+    const emitTutorActivity = (
+      step: ToolActivityEvent["step"],
+      label: string,
+      status: ToolActivityEvent["status"],
+      detail?: string,
+      toolName?: string
+    ) => {
+      const evt: ToolActivityEvent = {
+        step,
+        label,
+        toolName,
+        status,
+        timestamp: new Date().toISOString(),
+        detail
+      };
+      toolActivities.push(evt);
+      if (isStreamRequested) {
+        sendSseEvent({
+          type: "tool_activity",
+          activity: evt
+        });
+      }
     };
     const sendFinalTutorResponse = (statusCode: number, payload: Record<string, any>) => {
       if (isStreamRequested) {
@@ -4841,6 +4897,15 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
             ...payload
           });
         } else {
+          const finalReplyText = String(payload.reply || payload.text || "");
+          if (!hasEmittedSseDelta && finalReplyText) {
+            sendSseEvent({
+              type: "delta",
+              delta: finalReplyText,
+              text: finalReplyText,
+              ttftMs: Date.now() - routeStartTime
+            });
+          }
           sendSseEvent({
             type: "done",
             ...payload
@@ -4853,15 +4918,25 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
       return res.status(statusCode).json(payload);
     };
     try {
-      const rawPrompt = bodyObj.prompt || queryObj.prompt || "";
+      const rawPrompt = bodyObj.prompt || bodyObj.message || queryObj.prompt || "";
       const prompt = (typeof rawPrompt === "string" && rawPrompt.trim())
         ? rawPrompt.trim()
         : "Please summarize and explain the key concepts in my study workspace.";
-      const history = Array.isArray(bodyObj.history) ? bodyObj.history : [];
+      const history = Array.isArray(bodyObj.history)
+        ? bodyObj.history
+        : Array.isArray(bodyObj.messages)
+        ? bodyObj.messages
+        : [];
       const persona = String(bodyObj.persona || queryObj.persona || 'plain_english');
       const modelMode = String(bodyObj.modelMode || 'auto');
       const deepResearch = Boolean(bodyObj.deepResearch);
       const allowOutsideResearch = Boolean(bodyObj.allowOutsideResearch || queryObj.allowOutsideResearch);
+      const enableWebResearch =
+        bodyObj.enableWebResearch !== undefined
+          ? Boolean(bodyObj.enableWebResearch)
+          : queryObj.enableWebResearch !== undefined
+          ? queryObj.enableWebResearch !== "false"
+          : true;
       const citationMode = bodyObj.citationMode !== undefined ? Boolean(bodyObj.citationMode) : true;
       const attachedFiles = Array.isArray(bodyObj.attachedFiles)
         ? bodyObj.attachedFiles
@@ -4879,6 +4954,8 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
       const userId = bodyObj.userId || queryObj.userId || undefined;
       const clientAllWorkspaces = Array.isArray(bodyObj.allWorkspaces) ? bodyObj.allWorkspaces : [];
       const effectiveAuthHeader = req.headers.authorization || (bodyObj.supabaseToken ? `Bearer ${bodyObj.supabaseToken}` : undefined);
+
+      emitTutorActivity("understanding_question", "Understanding your question", "started");
 
       const unifiedTutorStyleInstruction = `RESPONSE STYLE (COMPREHENSIVE GEMINI / CHATGPT / CLAUDE ACADEMIC EXPLANATION):
 - Directly, accurately, and thoroughly answer the exact question the student asked using real subject-matter knowledge.
@@ -5721,7 +5798,7 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
         const emptyAnalysisReply =
           `You don't have any uploaded files or notes in this workspace yet.\n\nOnce you upload a **PDF, image, scanned note, document, audio/video, or web link** (using **Attach** below or the **Library** tab), ask me to analyze or summarize your materials and I'll break everything down for you. In the meantime, feel free to ask me any question!`;
 
-        return res.json({
+        return sendFinalTutorResponse(200, {
           reply: emptyAnalysisReply,
           text: emptyAnalysisReply,
           citations: [],
@@ -5852,7 +5929,7 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
             inventoryFollowUps.push(`Create practice quiz questions from my uploaded materials`);
           }
 
-          return res.json({
+          return sendFinalTutorResponse(200, {
             reply: inventoryReply,
             text: inventoryReply,
             citations: effectiveFiles.slice(0, 8).map((f: any) => ({
@@ -5871,7 +5948,7 @@ Speak naturally and warmly, like a knowledgeable human teacher answering a stude
           const emptyInventoryReply =
             `You don't have any files or notes uploaded right now. Feel free to attach a PDF, image, scanned note, document, or link anytime and I'll analyze all of it for you—or ask me any question directly!`;
 
-          return res.json({
+          return sendFinalTutorResponse(200, {
             reply: emptyInventoryReply,
             text: emptyInventoryReply,
             citations: [],
@@ -5950,6 +6027,155 @@ Answer the student's exact question directly and proportionally using accurate s
 
       const visualPromise = Promise.resolve(null);
 
+      // Phase 2-7 Orchestration: Follow-up resolution, hybrid vector+keyword RAG, deterministic calculations, and 12-intent / 5-mode classification
+      const normalizedHistoryForMemory = (Array.isArray(history) ? history : []).map((h: any) => ({
+        role: (h?.role === 'model' || h?.role === 'ai' || h?.role === 'assistant' || h?.sender === 'ai' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: String(h?.content || h?.text || '')
+      }));
+      const followUpResolution = resolveFollowUpPromptWithHistory(prompt, normalizedHistoryForMemory);
+
+      // Hybrid semantic vector + keyword RAG across authorized ingested documents & active workspace materials
+      let hybridRagMatches: HybridRetrievalMatch[] = [];
+      if (!isCasualGreeting && (!isExplicitGeneralMode || hasDirectTurnAttachment)) {
+        emitTutorActivity(
+          "searching_study_materials",
+          "Searching your study materials",
+          "started",
+          prompt.slice(0, 80),
+          "search_user_documents"
+        );
+        try {
+          const hybridRes = await searchAuthorizedUserDocumentsHybrid({
+            query: prompt,
+            userId: authenticatedUserId || userId || "local-user",
+            workspaceId: isRealWorkspaceId ? workspaceId : "general-study",
+            candidateMaterials: searchableMaterials.map((m: any) => ({
+              id: m.id,
+              name: m.name,
+              type: m.type,
+              userId: m.userId || m.user_id || authenticatedUserId || userId || "local-user",
+              workspaceId: m.workspaceId || m.workspace_id || workspaceId || "general-study",
+              status: m.status,
+              summary: m.summary,
+              highlights: m.highlights,
+              formulas: m.formulas,
+              transcription: m.transcription || m.contentText || m.content_text,
+              pages: m.pages
+            })),
+            supabase,
+            topK: 8,
+            similarityThreshold: 0.2
+          });
+          hybridRagMatches = hybridRes.matches;
+          if (hybridRagMatches.length > 0) {
+            hasRelevantWorkspaceMaterial = true;
+            const hybridBlock = hybridRagMatches
+              .map(
+                (m, idx) =>
+                  `--- Hybrid RAG Passage #${idx + 1} ${m.formattedCitation} (Score: ${m.combinedScore.toFixed(2)}) ---\n${m.content}`
+              )
+              .join("\n\n");
+            groundedSourceContext = `${groundedSourceContext}\n\n=== HYBRID VECTOR & KEYWORD RETRIEVED PASSAGES ===\nCite every used passage inline with its exact bracketed citation badge (e.g. ${hybridRagMatches[0].formattedCitation}):\n${hybridBlock}\n`;
+          }
+          toolLogs.push({
+            toolName: "search_user_documents",
+            args: { query: prompt.slice(0, 120), workspaceId: workspaceId || "general-study" },
+            status: "success",
+            executionTimeMs: Date.now() - routeStartTime,
+            summary: `Retrieved ${hybridRagMatches.length} hybrid passage(s) across ${hybridRes.totalChunksSearched} chunk(s)`
+          });
+        } catch (ragErr: any) {
+          console.warn("[AI Tutor] Hybrid RAG notice:", ragErr?.message);
+        }
+        emitTutorActivity(
+          "searching_study_materials",
+          "Searching your study materials",
+          "completed",
+          `Found ${hybridRagMatches.length} relevant passage(s)`,
+          "search_user_documents"
+        );
+      }
+
+      // Deterministic Calculation & Scientific Unit Conversion Engine (Zero-eval)
+      const precomputedCalcs = precomputePromptCalculations(prompt);
+      let verifiedCalculationBlock = "";
+      if (precomputedCalcs.length > 0) {
+        for (const calc of precomputedCalcs) {
+          emitTutorActivity(
+            "performing_calculations",
+            "Performing calculations",
+            "started",
+            calc.expressionOrSummary,
+            calc.toolName
+          );
+          toolLogs.push({
+            toolName: calc.toolName,
+            args: { expression: calc.expressionOrSummary },
+            status: "success",
+            executionTimeMs: 2,
+            summary: `${calc.expressionOrSummary} = ${calc.formattedResult}`
+          });
+          emitTutorActivity(
+            "performing_calculations",
+            "Performing calculations",
+            "completed",
+            `${calc.expressionOrSummary} = ${calc.formattedResult}`,
+            calc.toolName
+          );
+        }
+        verifiedCalculationBlock = `\n=== DETERMINISTICALLY VERIFIED MATHEMATICAL / SCIENTIFIC CALCULATIONS ===\n${precomputedCalcs
+          .map(
+            (c, i) =>
+              `Calculation #${i + 1} (${c.toolName}): ${c.expressionOrSummary}\nVerified Exact Answer: ${c.formattedResult}\nStep-by-Step Derivation:\n${c.steps.map((s) => `- ${s}`).join("\n")}`
+          )
+          .join("\n\n")}\nInclude the formula in valid LaTeX ($$...$$), show the exact variable substitution with SI units, and state the verified result clearly.\n`;
+      }
+
+      // 12-Category Intent & 5-Mode Knowledge Source Classification
+      const orchestratorClassification = classifyTutorIntentAndMode({
+        prompt,
+        conversationHistory: normalizedHistoryForMemory,
+        hasAccessibleDocuments: searchableMaterials.length > 0 || hybridRagMatches.length > 0,
+        hasDirectAttachmentInTurn: hasDirectTurnAttachment,
+        attachedUrls: promptUrls,
+        webResearchEnabled: enableWebResearch,
+        explicitDeepResearch: deepResearch || allowOutsideResearch,
+        isTopicFoundInDocuments: hasRelevantWorkspaceMaterial || hybridRagMatches.length > 0
+      });
+
+      emitTutorActivity(
+        "understanding_question",
+        "Understanding your question",
+        "completed",
+        `${orchestratorClassification.primaryIntent} (${orchestratorClassification.answeringMode})`
+      );
+
+      // If orchestratorClassification requires external web research and webKnowledge hasn't been fetched yet, emit researching_external_sources
+      const shouldEnableSearchGrounding =
+        enableWebResearch &&
+        !isCasualGreeting &&
+        !isGoogleSearchOnCooldown() &&
+        (deepResearch ||
+          allowOutsideResearch ||
+          orchestratorClassification.requiresWebSearch ||
+          orchestratorClassification.answeringMode === "MODE_B_WEB_RESEARCH" ||
+          orchestratorClassification.answeringMode === "MODE_E_HYBRID_LEARNING");
+
+      const shouldEnableUrlContext =
+        orchestratorClassification.requiresUrlContext &&
+        orchestratorClassification.detectedUrls.length > 0;
+
+      if (shouldEnableSearchGrounding || shouldEnableUrlContext) {
+        emitTutorActivity(
+          "researching_external_sources",
+          "Researching external sources",
+          "started",
+          shouldEnableUrlContext
+            ? orchestratorClassification.detectedUrls.join(", ")
+            : "Google Search Grounding"
+        );
+      }
+
       // 2. Precise Intent & Scope-Driven Formatting Instructions (Part 2, Part 3, Part 6, Part 7)
       const dynamicTutorStyleInstruction = isNarrowTargetedScope
         ? `RESPONSE STYLE (STRICT QUESTION-ONLY SCOPE — ${scopeType.toUpperCase()}):
@@ -6010,6 +6236,12 @@ Provide a clear, structured summary grounded directly in the uploaded workspace 
 3. High-Yield Takeaways`;
       }
 
+      if (orchestratorClassification.answeringMode === "MODE_E_HYBRID_LEARNING") {
+        specializedFormatInstruction += `\n[HYBRID MULTI-SOURCE LEARNING MODE (MODE E)]\nThe student is asking to combine or compare their uploaded study material with external research/latest developments.\n1. Clearly identify which statements come from the student's uploaded study material (citing exact badges like [Document Name, Page X]).\n2. Clearly identify which statements come from external web research (citing the external source).\n3. Explicitly compare the similarities, differences, or recent advancements between the two sources.`;
+      } else if (orchestratorClassification.answeringMode === "MODE_C_URL_ANALYSIS" && orchestratorClassification.invalidUrls.length > 0) {
+        specializedFormatInstruction += `\n[URL ACCESSIBILITY NOTICE]\nThe following URL(s) could not be accessed due to security or network restrictions: ${orchestratorClassification.invalidUrls.map((u) => `${u.url} (${u.reason})`).join(", ")}. Never pretend to have read an inaccessible URL; state clearly that the URL could not be accessed.`;
+      }
+
       let fileOverviewContext = "";
       if (hasRelevantWorkspaceMaterial && searchableMaterials.length > 0) {
         fileOverviewContext = `\nUPLOADED WORKSPACE STUDY MATERIALS (${searchableMaterials.length} item${searchableMaterials.length === 1 ? '' : 's'} in active context):\n`;
@@ -6035,7 +6267,7 @@ Provide a clear, structured summary grounded directly in the uploaded workspace 
       const coreSystemInstruction = isWorkspaceStrictMode
         ? `ADDITIONAL WORKSPACE TUTOR FORMATTING GUIDELINES:
 - Carefully read ALL sections of "<UNTRUSTED_DOCUMENT_CONTENT>", "=== RETRIEVED WORKSPACE DOCUMENT SEGMENTS ===", "=== FULL UPLOADED WORKSPACE MATERIALS & NOTES ===", and all attached inlineData/fileData.
-- Ground your primary explanation directly in the active workspace's uploaded files and study notes.
+- Ground your primary explanation directly in the active workspace's uploaded files and study notes, citing exact page numbers and section titles when available (e.g. [Document Name, Section: X, Page Y]).
 - NEVER generate any image, SVG, or picture. If the user asks you to generate, create, draw, or make an image or picture, reply: "I cannot generate image. I can help you with your study tasks."
 - NEVER output canned filler or say you are disconnected.
 ${followUpDirective}
@@ -6051,12 +6283,18 @@ ${followUpDirective}
 ${dynamicTutorStyleInstruction}
 ${isNarrowTargetedScope ? '' : researchGuideline}`;
 
+      const followUpContextSection = followUpResolution.isFollowUp && followUpResolution.resolvedReferenceExplanation
+        ? `\n[FOLLOW-UP CONVERSATION CONTEXT RESOLUTION]\n${followUpResolution.resolvedReferenceExplanation}\n`
+        : '';
+
       const systemInstruction = [
         resolvedTutorContext.systemInstruction,
         coreSystemInstruction,
         isWorkspaceStrictMode ? '' : outOfWorkspaceInstruction,
         isWorkspaceStrictMode ? userDatabaseContext : '',
         specializedFormatInstruction,
+        verifiedCalculationBlock,
+        followUpContextSection,
         isWorkspaceStrictMode ? fileOverviewContext : '',
         resolvedTutorContext.sanitizedMaterialContextBlock,
         sanitizeUntrustedDocumentText(groundedSourceContext).cleanText
@@ -6070,6 +6308,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
       const isDeepReasoningTask =
         deepResearch ||
         modelMode === "deep" ||
+        orchestratorClassification.requiresCalculationTool ||
         /\b(prove|proof|rigorous\s+derivation|root\s+cause|security\s+audit|architectural\s+design|theorem\s+proof|formal\s+verification)\b/i.test(prompt);
       const isComplexInteractiveTask =
         !isDeepReasoningTask &&
@@ -6082,9 +6321,9 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         (modelMode === "fast" || isNarrowTargetedScope || prompt.split(/\s+/).length <= 8);
 
       const baseCandidateModels: string[] = isDeepReasoningTask
-        ? ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-4-neon"]
+        ? ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.1-flash-lite", "gemini-4-neon"]
         : isComplexInteractiveTask
-        ? ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-4-carbon"]
+        ? ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.1-flash-lite", "gemini-4-carbon"]
         : isFastTask
         ? ["gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-4-neon"]
         : ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-4-neon", "gemini-4-carbon"];
@@ -6097,7 +6336,10 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
       let lastError: any = null;
 
       // Build currentTurnParts: attach user-uploaded workspace binary/video/PDF parts first!
-      const currentTurnParts: any[] = [{ text: prompt }];
+      const effectivePromptForTurn = followUpResolution.isFollowUp
+        ? followUpResolution.resolvedPrompt
+        : prompt;
+      const currentTurnParts: any[] = [{ text: effectivePromptForTurn }];
 
       if (hasRelevantWorkspaceMaterial && effectiveFiles && effectiveFiles.length > 0) {
         const matchedSourceSet = new Set(retrievedSegments.map(s => s.sourceName));
@@ -6108,6 +6350,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
           ...effectiveFiles.filter((f: any) => !f.isDirectAttachment && isDefaultDemoStubFile(f))
         ].slice(0, 6);
 
+        let emittedAnalyzingDoc = false;
         for (const file of candidateAttachmentFiles) {
           let rawBase64 = "";
           let mimeType = file.fileMimeType || (file.type === "image" ? "image/png" : (file.type === "video" ? "video/mp4" : "application/pdf"));
@@ -6136,6 +6379,15 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               mimeType.startsWith("audio/");
 
             if (isSupportedType) {
+              if (!emittedAnalyzingDoc) {
+                emittedAnalyzingDoc = true;
+                emitTutorActivity(
+                  "analyzing_uploaded_document",
+                  "Analyzing the uploaded document",
+                  "started",
+                  file.name || mimeType
+                );
+              }
               currentTurnParts.push({
                 inlineData: {
                   mimeType,
@@ -6156,6 +6408,13 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
             }
           }
         }
+        if (emittedAnalyzingDoc) {
+          emitTutorActivity(
+            "analyzing_uploaded_document",
+            "Analyzing the uploaded document",
+            "completed"
+          );
+        }
       }
 
       // Build sanitized multi-turn conversation history for ai.chats.create
@@ -6166,7 +6425,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         }
         for (const turn of history.slice(-maxHistoryTurns)) {
           const turnRole: 'user' | 'model' =
-            turn.role === 'model' || turn.role === 'ai' || turn.role === 'assistant' ? 'model' : 'user';
+            turn.role === 'model' || turn.role === 'ai' || turn.role === 'assistant' || turn.sender === 'ai' ? 'model' : 'user';
           const turnText = String(turn.content || turn.text || '').trim();
           if (!turnText) continue;
           if (
@@ -6228,6 +6487,8 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
           type: "meta",
           correlationId,
           tutorMode: resolvedTutorContext.selectedMode,
+          answeringMode: orchestratorClassification.answeringMode,
+          primaryIntent: orchestratorClassification.primaryIntent,
           canonicalThreeMode: resolvedTutorContext.canonicalThreeMode,
           contextualSourceType: resolvedTutorContext.contextualSourceType,
           contextRetrievalMs
@@ -6265,86 +6526,110 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               const isFlashLite = currentModel === "gemini-3.1-flash-lite";
               const timeoutMs = hasMediaOrVideoPart ? 24000 : isDeepReasoningTask ? 20000 : 16000;
               const shouldUseWebGrounding =
-                deepResearch &&
-                !hasRelevantWorkspaceMaterial &&
-                !hasMediaOrVideoPart &&
-                !isCasualGreeting &&
-                !isGoogleSearchOnCooldown();
+                shouldEnableSearchGrounding &&
+                !hasMediaOrVideoPart;
 
-              const buildTutorModelConfig = (useSearch: boolean): Record<string, any> => ({
-                systemInstruction,
-                ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
-                ...(isGemini4Series
-                  ? {
-                      thinkingConfig: {
-                        thinkingLevel: isDeepReasoningTask ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW
+              const buildTutorModelConfig = (useSearch: boolean): Record<string, any> => {
+                const activeTools: any[] = [];
+                if (useSearch) {
+                  activeTools.push({ googleSearch: {} });
+                }
+                if (shouldEnableUrlContext && !hasMediaOrVideoPart) {
+                  activeTools.push({ urlContext: {} });
+                }
+                return {
+                  systemInstruction,
+                  ...(activeTools.length > 0 ? { tools: activeTools } : {}),
+                  ...(isGemini4Series
+                    ? {
+                        thinkingConfig: {
+                          thinkingLevel: isDeepReasoningTask ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW
+                        }
                       }
-                    }
-                  : isFlashLite
-                  ? {
-                      thinkingConfig: {
-                        thinkingLevel: ThinkingLevel.MINIMAL
+                    : isFlashLite
+                    ? {
+                        thinkingConfig: {
+                          thinkingLevel: ThinkingLevel.MINIMAL
+                        }
                       }
-                    }
-                  : {})
-              });
+                    : {})
+                };
+              };
 
               if (isStreamRequested) {
                 const config = buildTutorModelConfig(shouldUseWebGrounding);
                 const streamPromise = (async () => {
-                  let streamIter: AsyncGenerator<any, any, unknown>;
-                  if (!hasMediaOrVideoPart) {
-                    const chat = ai.chats.create({
-                      model: currentModel,
-                      history: buildChatHistoryTurns(6),
-                      config
-                    });
-                    streamIter = await chat.sendMessageStream({
-                      message: prompt
-                    });
-                  } else {
-                    streamIter = await ai.models.generateContentStream({
-                      model: currentModel,
-                      contents: buildContentsPayload(activeParts, 6),
-                      config
-                    });
-                  }
-                  let lastSentVisibleLen = 0;
-                  for await (const chunk of streamIter) {
-                    const chunkText = chunk?.text || "";
-                    if (chunkText) {
-                      if (!ttftMs) {
-                        ttftMs = Date.now() - routeStartTime;
-                      }
-                      streamedAccumulated += chunkText;
-                      // Strip trailing [FOLLOW_UP:... tags from progressive preview so raw tags never flash in UI
-                      const followUpSplitIdx = streamedAccumulated.search(/\[FOLLOW_UP:/i);
-                      const visiblePortion =
-                        followUpSplitIdx >= 0
-                          ? streamedAccumulated.slice(0, followUpSplitIdx)
-                          : streamedAccumulated;
-                      if (visiblePortion.length > lastSentVisibleLen) {
-                        const deltaText = visiblePortion.slice(lastSentVisibleLen);
-                        lastSentVisibleLen = visiblePortion.length;
-                        sendSseEvent({
-                          type: "delta",
-                          delta: deltaText,
-                          text: visiblePortion,
-                          ttftMs
-                        });
+                  const geminiReadableStream = new ReadableStream<Uint8Array>({
+                    async start(controller) {
+                      try {
+                        let streamIter: AsyncGenerator<any, any, unknown>;
+                        if (!hasMediaOrVideoPart) {
+                          const chat = ai.chats.create({
+                            model: currentModel,
+                            history: buildChatHistoryTurns(6),
+                            config
+                          });
+                          streamIter = await chat.sendMessageStream({
+                            message: effectivePromptForTurn
+                          });
+                        } else {
+                          streamIter = await ai.models.generateContentStream({
+                            model: currentModel,
+                            contents: buildContentsPayload(activeParts, 6),
+                            config
+                          });
+                        }
+                        let lastSentVisibleLen = 0;
+                        for await (const chunk of streamIter) {
+                          const chunkText = chunk?.text || "";
+                          if (chunkText) {
+                            if (!ttftMs) {
+                              ttftMs = Date.now() - routeStartTime;
+                            }
+                            streamedAccumulated += chunkText;
+                            // Strip trailing [FOLLOW_UP:... tags from progressive preview so raw tags never flash in UI
+                            const followUpSplitIdx = streamedAccumulated.search(/\[FOLLOW_UP:/i);
+                            const visiblePortion =
+                              followUpSplitIdx >= 0
+                                ? streamedAccumulated.slice(0, followUpSplitIdx)
+                                : streamedAccumulated;
+                            if (visiblePortion.length > lastSentVisibleLen) {
+                              const deltaText = visiblePortion.slice(lastSentVisibleLen);
+                              lastSentVisibleLen = visiblePortion.length;
+                              hasEmittedSseDelta = true;
+                              const ssePayload = JSON.stringify({
+                                type: "delta",
+                                delta: deltaText,
+                                text: visiblePortion,
+                                ttftMs
+                              });
+                              controller.enqueue(sseTextEncoder.encode(`data: ${ssePayload}\n\n`));
+                            }
+                          }
+                          const extractedWeb = extractWebGroundingCitations(chunk);
+                          if (extractedWeb.length > 0 && geminiGroundingCitations.length === 0) {
+                            geminiGroundingCitations = extractedWeb.slice(0, 6).map((c) => ({
+                              sourceName: c.title,
+                              page: 1,
+                              quote: c.url || c.title,
+                              url: c.url || undefined
+                            }));
+                          }
+                        }
+                        controller.close();
+                      } catch (streamErr) {
+                        controller.error(streamErr);
                       }
                     }
-                    const chunks = chunk?.candidates?.[0]?.groundingMetadata?.groundingChunks;
-                    if (Array.isArray(chunks) && geminiGroundingCitations.length === 0) {
-                      geminiGroundingCitations = chunks
-                        .filter((c: any) => c?.web?.uri)
-                        .slice(0, 5)
-                        .map((c: any) => ({
-                          sourceName: c.web.title || c.web.uri,
-                          page: 1,
-                          quote: c.web.uri,
-                          url: c.web.uri
-                        }));
+                  });
+
+                  ensureSseHeaders();
+                  const reader = geminiReadableStream.getReader();
+                  while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value) {
+                      res.write(value);
                     }
                   }
                   return { text: streamedAccumulated };
@@ -6368,7 +6653,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                       config
                     });
                     genPromise = chat.sendMessage({
-                      message: prompt
+                      message: effectivePromptForTurn
                     });
                   } else {
                     genPromise = ai.models.generateContent({
@@ -6404,20 +6689,17 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               responseSource = "StudyWeb AI Tutor";
               geminiApiMs = Date.now() - modelStartTime;
               if (!ttftMs) ttftMs = Date.now() - routeStartTime;
-              const chunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
-              if (Array.isArray(chunks) && geminiGroundingCitations.length === 0) {
-                geminiGroundingCitations = chunks
-                  .filter((c: any) => c?.web?.uri)
-                  .slice(0, 5)
-                  .map((c: any) => ({
-                    sourceName: c.web.title || c.web.uri,
-                    page: 1,
-                    quote: c.web.uri,
-                    url: c.web.uri
-                  }));
+              const extractedWeb = extractWebGroundingCitations(response);
+              if (extractedWeb.length > 0 && geminiGroundingCitations.length === 0) {
+                geminiGroundingCitations = extractedWeb.slice(0, 6).map((c) => ({
+                  sourceName: c.title,
+                  page: 1,
+                  quote: c.url || c.title,
+                  url: c.url || undefined
+                }));
               }
               console.log(
-                `[AI Tutor][${correlationId}] Completed with ${currentModel} in ${geminiApiMs}ms (context=${contextRetrievalMs}ms, ttft=${ttftMs}ms, stream=${isStreamRequested})`
+                `[AI Tutor][${correlationId}] Completed with ${currentModel} in ${geminiApiMs}ms (mode=${orchestratorClassification.answeringMode}, intent=${orchestratorClassification.primaryIntent}, context=${contextRetrievalMs}ms, ttft=${ttftMs}ms, stream=${isStreamRequested})`
               );
               break;
             } else {
@@ -6452,11 +6734,41 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         }
       }
 
+      if (shouldEnableSearchGrounding || shouldEnableUrlContext) {
+        emitTutorActivity(
+          "researching_external_sources",
+          "Researching external sources",
+          "completed",
+          geminiGroundingCitations.length > 0
+            ? `Verified ${geminiGroundingCitations.length} external source(s)`
+            : "Completed external research check"
+        );
+      }
+
       // Handle failed Gemini invocation or proxy OAuth restriction safely without dummy placeholders
       if (!responseText) {
         if (isCasualGreeting) {
           responseText = buildConversationalChatGPTReply(prompt, hasRelevantWorkspaceMaterial ? searchableMaterials.length : 0);
           responseSource = "AI Assistant";
+        } else if (precomputedCalcs.length > 0) {
+          // Deterministic calculation response when Gemini model is offline
+          const calcLines = precomputedCalcs.map((c) => {
+            const stepsMd = c.steps.map((s) => `- ${s}`).join("\n");
+            const isAccel = c.expressionOrSummary.includes("a = (v - u) / t");
+            const formulaLatex = isAccel ? "$$a = \\frac{v - u}{t}$$" : `$$${c.expressionOrSummary}$$`;
+            return `### Step-by-Step Mathematical Solution\n\n${formulaLatex}\n\n${stepsMd}\n\n**Verified Final Answer:** **${c.formattedResult}**`;
+          });
+          responseText = calcLines.join("\n\n");
+          responseSource = "StudyWeb Calculation Engine";
+          if (!ttftMs) ttftMs = Date.now() - routeStartTime;
+          if (isStreamRequested) {
+            sendSseEvent({
+              type: "delta",
+              delta: responseText,
+              text: responseText,
+              ttftMs
+            });
+          }
         } else {
           // If webKnowledge was not fetched yet and Gemini failed, attempt verified encyclopedic lookup on demand
           if (!webKnowledge.summaryMarkdown && !webKnowledge.contextText && !hasRelevantWorkspaceMaterial && prompt.trim().length > 0) {
@@ -6476,7 +6788,7 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
               isWorkspaceAnalysis: isWorkspaceAnalysisQuery || isOverviewQuery,
               retrievedSegments,
               responseScopeProfile,
-              isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
+              isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace || hybridRagMatches.length > 0,
               selectedMode: resolvedTutorContext.selectedMode,
               allWorkspaceFiles: searchableMaterials,
               conversationHistory: Array.isArray(history) ? history : []
@@ -6513,11 +6825,44 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         }
       }
 
+      // Phase 5 Verification Pass
+      emitTutorActivity("verifying_answer", "Verifying the answer", "started");
+
       // Await parallel visual/diagram generation if triggered
       const visualResult = await visualPromise;
 
       // Extract citations ONLY when workspace files were relevant OR web citations exist (never on casual greetings)
-      const responseCitations: Array<{ sourceName: string; page?: number; quote: string; snippet?: string; fileId?: string; url?: string }> = [];
+      const responseCitations: Array<{
+        sourceName: string;
+        page?: number;
+        sectionTitle?: string;
+        quote: string;
+        snippet?: string;
+        fileId?: string;
+        url?: string;
+        formattedBadge?: string;
+      }> = [];
+
+      // 1. Add verified hybrid RAG citations with exact pageNumber and sectionTitle
+      if (hybridRagMatches.length > 0 && !isCasualGreeting) {
+        for (const match of hybridRagMatches) {
+          if (
+            !responseCitations.some(
+              (c) => c.sourceName === match.documentName && c.page === match.pageNumber && c.sectionTitle === match.sectionTitle
+            )
+          ) {
+            responseCitations.push({
+              sourceName: match.documentName,
+              page: match.pageNumber,
+              sectionTitle: match.sectionTitle,
+              quote: match.content.slice(0, 240),
+              snippet: match.content,
+              fileId: match.documentId,
+              formattedBadge: match.formattedCitation
+            });
+          }
+        }
+      }
 
       if (hasRelevantWorkspaceMaterial && resolvedTutorContext.isTopicFoundInWorkspace && retrievedSegments && retrievedSegments.length > 0) {
         const citedSourceNames = new Set<string>();
@@ -6540,17 +6885,46 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
                 page: seg.page,
                 quote: seg.snippet,
                 snippet: seg.text,
-                fileId: seg.fileId
+                fileId: seg.fileId,
+                formattedBadge: formatDocumentChunkCitation({
+                  documentName: seg.sourceName,
+                  pageNumber: seg.page
+                })
               });
             }
           }
         });
       }
 
-      if (!hasRelevantWorkspaceMaterial && !isCasualGreeting) {
+      // 2. Add verified web grounding & URL citations (both in general/web research and hybrid Mode E)
+      if (
+        !isCasualGreeting &&
+        (!hasRelevantWorkspaceMaterial ||
+          orchestratorClassification.answeringMode === "MODE_B_WEB_RESEARCH" ||
+          orchestratorClassification.answeringMode === "MODE_C_URL_ANALYSIS" ||
+          orchestratorClassification.answeringMode === "MODE_E_HYBRID_LEARNING")
+      ) {
         for (const wc of [...geminiGroundingCitations, ...webKnowledge.webCitations]) {
-          if (!responseCitations.some((c) => c.sourceName === wc.sourceName)) {
-            responseCitations.push(wc);
+          if (!responseCitations.some((c) => c.sourceName === wc.sourceName && c.url === wc.url)) {
+            responseCitations.push({
+              ...wc,
+              formattedBadge: wc.url ? `[${wc.sourceName}](${wc.url})` : `[${wc.sourceName}]`
+            });
+          }
+        }
+        for (const explicitUrl of orchestratorClassification.detectedUrls) {
+          if (!responseCitations.some((c) => c.url === explicitUrl)) {
+            let host = explicitUrl;
+            try {
+              host = new URL(explicitUrl).hostname;
+            } catch {}
+            responseCitations.push({
+              sourceName: host,
+              page: 1,
+              quote: explicitUrl,
+              url: explicitUrl,
+              formattedBadge: `[${host}](${explicitUrl})`
+            });
           }
         }
       }
@@ -6568,6 +6942,25 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
       responseText = cleanAIResponseFormatting(
         responseText.replace(/\[FOLLOW_UP:\s*[^\]]+\]/gi, '').trim()
       );
+
+      // Run Phase 5 verification sanitizer
+      const verificationCheck = verifyAndSanitizeTutorResponse({
+        rawResponseText: responseText,
+        userPrompt: prompt,
+        answeringMode: orchestratorClassification.answeringMode,
+        retrievedPassages: hybridRagMatches,
+        webGroundingCitations: geminiGroundingCitations.map((g, idx) => ({
+          id: `web-${idx + 1}`,
+          sourceType: "web",
+          title: g.sourceName,
+          url: g.url || null,
+          formattedBadge: g.url ? `[${g.sourceName}](${g.url})` : `[${g.sourceName}]`
+        })),
+        explicitUrls: orchestratorClassification.detectedUrls.map((u) => ({ url: u, valid: true }))
+      });
+      responseText = verificationCheck.verifiedResponseText;
+
+      emitTutorActivity("verifying_answer", "Verifying the answer", "completed");
 
       const cleanT = topicLabel || 'this topic';
       const fallbackPool = isCasualGreeting
@@ -6664,13 +7057,16 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         text: responseText, 
         source: responseSource || "StudyWeb AI Tutor",
         tutorMode: resolvedTutorContext.selectedMode,
+        answeringMode: orchestratorClassification.answeringMode,
+        primaryIntent: orchestratorClassification.primaryIntent,
+        classification: orchestratorClassification,
         canonicalThreeMode: resolvedTutorContext.canonicalThreeMode,
         contextualSourceType: resolvedTutorContext.contextualSourceType,
         intentCategory: resolvedTutorContext.intentCategory,
         responseScope: scopeType,
-        isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace,
+        isTopicFoundInWorkspace: resolvedTutorContext.isTopicFoundInWorkspace || hybridRagMatches.length > 0,
         securityFlags: resolvedTutorContext.securityFlags,
-        documentCount: hasRelevantWorkspaceMaterial ? searchableMaterials.length : 0,
+        documentCount: hasRelevantWorkspaceMaterial ? Math.max(searchableMaterials.length, hybridRagMatches.length) : 0,
         workspaceNotice: undefined,
         activeWorkspaceContext: safeWorkspaceLabel,
         activeContextFiles: processedFileNames,
@@ -6679,6 +7075,9 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         generatedImageUrl: visualResult?.imageUrl,
         generatedImageCaption: visualResult?.caption,
         citations: responseCitations.length > 0 ? responseCitations : undefined,
+        toolActivities,
+        toolLogs,
+        verificationPassed: verificationCheck.verificationPassed,
         performanceMetrics: {
           submissionToStartMs,
           contextRetrievalMs,
@@ -6706,6 +7105,109 @@ ${isNarrowTargetedScope ? '' : researchGuideline}`;
         errorCode: "AI_SERVICE_UNAVAILABLE",
         retryable: true,
         correlationId
+      });
+    }
+  });
+
+  // API Route: Deterministic Calculation, Unit Conversion & Equation Verification Tool Endpoint
+  app.post("/api/ai-tutor/tools/calculate", (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { action = "calculate", expression, variables, unit, value, fromUnit, toUnit, lhsExpression, rhsExpression } = req.body || {};
+      if (action === "convert_units") {
+        const result = convertScientificUnits(Number(value), String(fromUnit || ""), String(toUnit || ""));
+        return res.status(result.success ? 200 : 400).json(result);
+      }
+      if (action === "verify_calculation") {
+        const result = verifyEquationOrCalculation({
+          lhsExpression: String(lhsExpression || ""),
+          rhsExpression: String(rhsExpression || ""),
+          variables: variables && typeof variables === "object" ? variables : {}
+        });
+        return res.status(result.success ? 200 : 400).json(result);
+      }
+      const result = calculateDeterministicExpression({
+        expression: String(expression || ""),
+        variables: variables && typeof variables === "object" ? variables : {},
+        unit: unit ? String(unit) : undefined
+      });
+      return res.status(result.success ? 200 : 400).json(result);
+    } catch (err: any) {
+      return res.status(400).json({ success: false, error: err?.message || "Invalid calculation request" });
+    }
+  });
+
+  // API Route: Registered AI Tutor Tool Declarations & Authenticated Tool Execution
+  app.get("/api/ai-tutor/tools/registry", (_req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.status(200).json({
+      tools: TUTOR_FUNCTION_DECLARATIONS
+    });
+  });
+
+  app.post("/api/ai-tutor/tools/execute", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const { toolName, args, workspaceId, userId, history } = req.body || {};
+      const { userId: verifiedUserId, supabase } = await verifyQuizHistoryUser(req);
+      const effectiveUserId = verifiedUserId || (userId ? String(userId) : undefined);
+      const toolLogs: ToolCallLogEntry[] = [];
+      const resultPayload = await executeRegisteredTutorTool({
+        toolName: String(toolName || ""),
+        args: args && typeof args === "object" ? args : {},
+        context: {
+          supabase: supabase || null,
+          userId: effectiveUserId,
+          workspaceId: String(workspaceId || "general-study"),
+          conversationHistory: Array.isArray(history) ? history : []
+        },
+        collectedPassages: [],
+        toolLogs
+      });
+      return res.status(resultPayload.error ? 400 : 200).json({
+        success: !resultPayload.error,
+        result: resultPayload,
+        logs: toolLogs
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Tool execution failed" });
+    }
+  });
+
+  // API Route: Direct Structured Orchestrator Endpoint
+  app.post("/api/ai-tutor/orchestrate", async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    try {
+      const {
+        prompt,
+        history,
+        workspaceId,
+        attachedFiles,
+        enableWebResearch
+      } = req.body || {};
+      const { userId: verifiedUserId, supabase } = await verifyQuizHistoryUser(req);
+      const effectiveUserId = verifiedUserId || (req.body?.userId ? String(req.body.userId) : "anonymous");
+      const apiKey = getServerGeminiApiKey();
+      const ai = new GoogleGenAI({
+        apiKey: apiKey || "missing-key",
+        apiVersion: "v1beta",
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+      const result = await executeIntelligentTutorTurn({
+        ai,
+        supabase: supabase || null,
+        userId: effectiveUserId,
+        workspaceId: String(workspaceId || "general-study"),
+        prompt: String(prompt || ""),
+        history: Array.isArray(history) ? history : [],
+        candidateMaterials: Array.isArray(attachedFiles) ? attachedFiles : [],
+        enableWebResearch: enableWebResearch !== false
+      });
+      return res.status(200).json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        error: err?.message || "Orchestration failed",
+        errorCode: "ORCHESTRATION_ERROR"
       });
     }
   });

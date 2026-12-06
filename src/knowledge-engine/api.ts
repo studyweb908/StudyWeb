@@ -5,6 +5,12 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { generateEmbedding } from './utils/embeddings.js';
 import { toValidUuid, isValidUuid, generateUuid } from '../utils/uuid.js';
 import { getServerGeminiApiKey } from '../utils/serverEnv.js';
+import {
+  ingestDocumentForRag,
+  searchAuthorizedUserDocumentsHybrid,
+  deleteIngestedDocumentFromMemory
+} from '../services/tutorOrchestrator/documentRagService.js';
+import { TUTOR_MODEL_CONFIG } from '../services/tutorOrchestrator/modelConfig.js';
 
 export const knowledgeRouter = express.Router();
 
@@ -155,8 +161,23 @@ knowledgeRouter.post('/upload', async (req, res) => {
 
     const jobId = useMemory ? docId : "db-job";
     
-    // Process asynchronously
-    setTimeout(() => processDocument(docId, workspaceId, userId || 'local-user', content || url || description || name || '', name || '', type || '', authHeader, useMemory), 100);
+    // Process asynchronously with real content and optional base64 payload
+    setTimeout(() => {
+      void processDocument(
+        docId,
+        workspaceId,
+        userId || 'local-user',
+        content || url || description || name || '',
+        name || '',
+        type || '',
+        authHeader,
+        useMemory,
+        {
+          base64Data: typeof fileBase64 === 'string' ? fileBase64 : undefined,
+          fileSizeBytes: typeof size === 'number' ? size : undefined
+        }
+      );
+    }, 50);
     
     res.json({ success: true, documentId: docId, jobId });
   } catch(e: any) {
@@ -264,7 +285,27 @@ knowledgeRouter.post('/upload-multipart', uploadMiddleware.single('file'), async
     }
 
     const jobId = useMemory ? docId : "db-job";
-    setTimeout(() => processDocument(docId, workspaceId, userId || 'local-user', description || name, name, type, authHeader, useMemory), 100);
+    const fileBuffer = file.buffer;
+    const fileMimeType = file.mimetype;
+    const fileSize = file.size;
+
+    setTimeout(() => {
+      void processDocument(
+        docId,
+        workspaceId,
+        userId || 'local-user',
+        description || '',
+        name,
+        type,
+        authHeader,
+        useMemory,
+        {
+          buffer: fileBuffer,
+          mimeType: fileMimeType,
+          fileSizeBytes: fileSize
+        }
+      );
+    }, 50);
 
     res.json({ success: true, documentId: docId, jobId, name });
   } catch (e: any) {
@@ -273,7 +314,22 @@ knowledgeRouter.post('/upload-multipart', uploadMiddleware.single('file'), async
   }
 });
 
-async function processDocument(docId: string, workspaceId: string, userId: string, rawContent: string, name: string, type: string, authHeader?: string, useMemory?: boolean) {
+async function processDocument(
+  docId: string,
+  workspaceId: string,
+  userId: string,
+  rawContent: string,
+  name: string,
+  type: string,
+  authHeader?: string,
+  useMemory?: boolean,
+  binaryOptions?: {
+    buffer?: Buffer;
+    base64Data?: string;
+    mimeType?: string;
+    fileSizeBytes?: number;
+  }
+) {
   let supabase: any = null;
   if (!useMemory) {
     try {
@@ -299,7 +355,6 @@ async function processDocument(docId: string, workspaceId: string, userId: strin
       try {
         await supabase.from('processing_jobs').update({ status, progress, message }).eq('document_id', normDocId);
       } catch {
-        // Safe fallback into memory
         const job = memoryStore.processingJobs.get(docId) || {};
         memoryStore.processingJobs.set(docId, { ...job, status, progress, message });
       }
@@ -308,122 +363,75 @@ async function processDocument(docId: string, workspaceId: string, userId: strin
 
   const failJob = async (error: string) => {
     if (useMemory) {
-      updateJob('failed', 0, error);
+      await updateJob('failed', 0, error);
     } else if (supabase) {
       try {
         await supabase.from('processing_jobs').update({ status: 'failed', message: error }).eq('document_id', normDocId);
         await supabase.from('documents').update({ status: 'failed' }).eq('id', normDocId);
       } catch {
-        updateJob('failed', 0, error);
+        await updateJob('failed', 0, error);
       }
     }
   };
 
   try {
-    await updateJob('processing', 10, 'Extracting content');
+    await updateJob('processing', 15, 'Extracting document text, pages, and sections');
 
-    // Simulated advanced extraction
-    let cleanContent = rawContent.replace(/\s+/g, ' ').trim();
-    
-    await updateJob('processing', 30, 'Semantic chunking');
-    const chunks = splitIntoChunks(cleanContent || name);
-    
-    await updateJob('processing', 50, 'Generating embeddings and metadata');
-    
-    const apiKey = getGeminiApiKey();
-    let ai: any = null;
-    if (apiKey) {
-      ai = new GoogleGenAI({ apiKey });
+    const ingestion = await ingestDocumentForRag({
+      documentId: docId,
+      userId: userId || 'local-user',
+      workspaceId: workspaceId || 'general-study',
+      fileName: name || 'Document',
+      fileType: type || 'doc',
+      mimeType: binaryOptions?.mimeType,
+      fileSizeBytes: binaryOptions?.fileSizeBytes,
+      buffer: binaryOptions?.buffer,
+      base64Data: binaryOptions?.base64Data,
+      rawText: rawContent,
+      supabase: useMemory ? null : supabase
+    });
+
+    if (!ingestion.success || ingestion.chunks.length === 0) {
+      throw new Error(ingestion.errorMessage || `Failed to extract readable content from ${name}`);
     }
 
-    await Promise.all(chunks.map(async (chunkText, chunkIdx) => {
-      let aiMetadata = { topic: "General", subtopic: "Detail" };
-      const chunkId = generateUuid();
-      
-      let vector: number[] | null = null;
-      if (apiKey) {
-        try {
-          vector = await generateEmbedding(chunkText, apiKey);
-        } catch {}
-      }
+    await updateJob('processing', 65, `Indexed ${ingestion.chunkCount} semantic chunks across ${ingestion.pageCount} page(s)`);
 
-      if (useMemory || !supabase) {
-        memoryStore.documentChunks.set(chunkId, {
-          id: chunkId,
-          document_id: docId,
-          workspace_id: workspaceId,
-          normalized_workspace_id: normWsId,
-          user_id: userId,
-          text: chunkText,
-          vector,
-          source_type: type,
-          topic: aiMetadata.topic || 'Extracted Topic',
-          subtopic: aiMetadata.subtopic || 'Subtopic',
-          page_number: chunkIdx,
-          language: 'auto-detected'
-        });
-      } else {
-        try {
-          const { data: chunkData, error: chunkError } = await supabase
-            .from('document_chunks')
-            .insert({
-              document_id: normDocId,
-              workspace_id: normWsId,
-              user_id: normUserId,
-              text: chunkText,
-              source_type: type,
-              topic: aiMetadata.topic || 'Extracted Topic',
-              subtopic: aiMetadata.subtopic || 'Subtopic',
-              page_number: chunkIdx,
-              language: 'auto-detected'
-            })
-            .select('id')
-            .single();
-               
-          if (chunkError || !chunkData) {
-             memoryStore.documentChunks.set(chunkId, {
-               id: chunkId,
-               document_id: docId,
-               workspace_id: workspaceId,
-               text: chunkText,
-               vector,
-               source_type: type
-             });
-          } else if (vector && vector.length > 0) {
-            try {
-              const vectorStr = '[' + vector.join(',') + ']';
-              await supabase.from('embeddings').insert({
-                chunk_id: chunkData.id,
-                document_id: normDocId,
-                workspace_id: normWsId,
-                user_id: normUserId,
-                vector: vectorStr
-              });
-            } catch (vErr) {
-              console.warn("Notice: Vector embedding insertion warning:", vErr);
-            }
-          }
-        } catch {
-          memoryStore.documentChunks.set(chunkId, {
-            id: chunkId,
-            document_id: docId,
-            workspace_id: workspaceId,
-            text: chunkText,
-            vector,
-            source_type: type
-          });
-        }
-      }
-    }));
+    // Mirror chunks into memoryStore.documentChunks for legacy callers
+    for (const chunk of ingestion.chunks) {
+      memoryStore.documentChunks.set(chunk.id, {
+        id: chunk.id,
+        document_id: docId,
+        workspace_id: workspaceId,
+        normalized_workspace_id: normWsId,
+        user_id: userId,
+        text: chunk.content,
+        vector: chunk.embedding || null,
+        source_type: type,
+        topic: chunk.sectionTitle || 'General',
+        subtopic: chunk.documentName || name,
+        page_number: chunk.pageNumber || 1,
+        section_title: chunk.sectionTitle || 'General',
+        chunk_index: chunk.chunkIndex,
+        language: 'en'
+      });
+    }
 
-    await updateJob('processing', 90, 'Generating summaries');
+    const fullExtractedText = ingestion.chunks.map((c) => c.content).join('\n\n');
 
-    if (ai) {
+    await updateJob('processing', 85, 'Generating study summaries from extracted content');
+
+    const apiKey = getGeminiApiKey();
+    const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
+
+    let generatedNotesList: Array<{ title: string; content: string }> = [];
+
+    if (ai && fullExtractedText.length > 30) {
       try {
-        const prompt = `Generate the following document summaries as a JSON array of 5 objects, where each object has "title" and "content" (string formatted as HTML with h3, ul, li). The summaries must be based entirely on the provided raw document content.\n1. Short summary\n2. Detailed summary\n3. Revision notes\n4. Bullet notes\n5. Last minute notes\nRaw document content: ${rawContent.substring(0, 15000)}\nReturn ONLY valid JSON in the format: [{"title": "Short summary", "content": "..."}]`;
-        
+        const prompt = `Generate the following document summaries as a JSON array of 5 objects, where each object has "title" and "content" (string formatted as HTML with h3, ul, li). The summaries must be based strictly on the provided extracted document content.\n1. Short summary\n2. Detailed summary\n3. Revision notes\n4. Bullet notes\n5. Last minute notes\nExtracted document content:\n${fullExtractedText.substring(0, 15000)}\nReturn ONLY valid JSON in the format: [{"title": "Short summary", "content": "..."}]`;
+
         const response = await ai.models.generateContent({
-          model: "gemini-3-flash-preview",
+          model: TUTOR_MODEL_CONFIG.fastModel,
           contents: prompt,
           config: { responseMimeType: "application/json" }
         }) as any;
@@ -431,87 +439,74 @@ async function processDocument(docId: string, workspaceId: string, userId: strin
         if (response && response.text) {
           let text = response.text.trim();
           if (text.startsWith("```json")) text = text.replace(/^```json\n/, "").replace(/\n```$/, "");
-          const generated = JSON.parse(text);
-
-          for (const note of generated) {
-             const noteId = generateUuid();
-             if (useMemory || !supabase) {
-               memoryStore.generatedNotes.set(noteId, {
-                 workspace_id: workspaceId,
-                 normalized_workspace_id: normWsId,
-                 user_id: userId,
-                 title: note.title + ` - ${name}`,
-                 content: note.content,
-                 id: noteId,
-                 document_id: docId
-               });
-             } else {
-               try {
-                 await supabase.from('generated_notes').insert({
-                   workspace_id: normWsId,
-                   user_id: normUserId,
-                   title: note.title + ` - ${name}`,
-                   content: note.content
-                 });
-               } catch {
-                 memoryStore.generatedNotes.set(noteId, {
-                   workspace_id: workspaceId,
-                   user_id: userId,
-                   title: note.title + ` - ${name}`,
-                   content: note.content,
-                   id: noteId,
-                   document_id: docId
-                 });
-               }
-             }
+          const parsed = JSON.parse(text);
+          if (Array.isArray(parsed)) {
+            generatedNotesList = parsed;
           }
         }
       } catch (err) {
-        console.warn("Notice: Summary generation used default template");
+        console.warn("Notice: Summary generation used deterministic extracted fallback");
       }
-    } else {
-      const types = ["Short summary", "Detailed summary", "Revision notes", "Bullet notes", "Last minute notes"];
-      for (const t of types) {
-         const noteId = generateUuid();
-         if (useMemory || !supabase) {
-           memoryStore.generatedNotes.set(noteId, {
-             workspace_id: workspaceId,
-             normalized_workspace_id: normWsId,
-             user_id: userId,
-             title: t + ` - ${name}`,
-             content: `<p>This is a simulated ${t.toLowerCase()} for the document ${name}.</p>`,
-             id: noteId,
-             document_id: docId
-           });
-         } else {
-           try {
-             await supabase.from('generated_notes').insert({
-               workspace_id: normWsId,
-               user_id: normUserId,
-               title: t + ` - ${name}`,
-               content: `<p>This is a simulated ${t.toLowerCase()} for the document ${name}.</p>`
-             });
-           } catch {
-             memoryStore.generatedNotes.set(noteId, {
-               workspace_id: workspaceId,
-               user_id: userId,
-               title: t + ` - ${name}`,
-               content: `<p>This is a simulated ${t.toLowerCase()} for the document ${name}.</p>`,
-               id: noteId,
-               document_id: docId
-             });
-           }
-         }
+    }
+
+    // If AI summary generation didn't run, build truthful summaries directly from the extracted chunks (never fake/simulated placeholders)
+    if (generatedNotesList.length === 0) {
+      const topExcerpts = ingestion.chunks
+        .slice(0, 5)
+        .map((c) => `<li><strong>[${c.sectionTitle}, Page ${c.pageNumber}]</strong>: ${c.content.slice(0, 260)}</li>`)
+        .join('');
+      generatedNotesList = [
+        {
+          title: 'Short summary',
+          content: `<h3>Overview of ${name}</h3><p>Indexed ${ingestion.chunkCount} semantic section(s) across ${ingestion.pageCount} page(s).</p><ul>${topExcerpts}</ul>`
+        },
+        {
+          title: 'Key Excerpts & Sections',
+          content: `<h3>Extracted Sections from ${name}</h3><ul>${topExcerpts}</ul>`
+        }
+      ];
+    }
+
+    for (const note of generatedNotesList) {
+      const noteId = generateUuid();
+      if (useMemory || !supabase) {
+        memoryStore.generatedNotes.set(noteId, {
+          workspace_id: workspaceId,
+          normalized_workspace_id: normWsId,
+          user_id: userId,
+          title: `${note.title} - ${name}`,
+          content: note.content,
+          id: noteId,
+          document_id: docId
+        });
+      } else {
+        try {
+          await supabase.from('generated_notes').insert({
+            workspace_id: normWsId,
+            user_id: normUserId,
+            title: `${note.title} - ${name}`,
+            content: note.content
+          });
+        } catch {
+          memoryStore.generatedNotes.set(noteId, {
+            workspace_id: workspaceId,
+            user_id: userId,
+            title: `${note.title} - ${name}`,
+            content: note.content,
+            id: noteId,
+            document_id: docId
+          });
+        }
       }
     }
 
     await updateJob('completed', 100, 'Completed');
     if (!useMemory && supabase) {
-       try {
-         await supabase.from('documents').update({ status: 'indexed' }).eq('id', normDocId);
-       } catch {
-         // ignore
-       }
+      try {
+        await supabase.from('documents').update({ status: 'indexed' }).eq('id', normDocId);
+      } catch {
+        // ignore
+      }
     }
   } catch (err: any) {
     await failJob(err.message);
@@ -619,66 +614,49 @@ knowledgeRouter.post('/search', async (req, res) => {
       // no client
     }
 
-    const apiKey = getGeminiApiKey();
-    let queryVector: number[] | null = null;
-    
-    if (apiKey) {
-      queryVector = await generateEmbedding(query, apiKey);
-    }
-    
-    if (supabase && queryVector) {
-      try {
-        const vectorStr = '[' + queryVector.join(',') + ']';
-        const { data, error } = await supabase.rpc('match_documents', {
-          query_embedding: vectorStr,
-          match_count: limit,
-          p_workspace_id: normWsId,
-          p_user_id: normUserId
-        });
-        
-        if (!error && data) {
-          try {
-            await supabase.from('retrieval_logs').insert({
-               workspace_id: normWsId,
-               user_id: normUserId,
-               query: query,
-               results: data
-            });
-          } catch {
-            // ignore
-          }
-          return res.json({ results: data });
-        }
-      } catch {
-        // fallback to chunks search
-      }
-    }
+    // First use the unified hybrid semantic + keyword retrieval engine
+    const hybridSearch = await searchAuthorizedUserDocumentsHybrid({
+      query: String(query),
+      userId: userId || 'local-user',
+      workspaceId: workspaceId || 'general-study',
+      supabase,
+      topK: Number(limit) || 5,
+      similarityThreshold: 0.18
+    });
 
-    if (supabase) {
-      try {
-        const { data, error } = await supabase
-          .from('document_chunks')
-          .select('id, text, topic, source_type')
-          .eq('workspace_id', normWsId)
-          .limit(limit * 2);
-          
-        if (!error && data && data.length > 0) {
-          const scored = data.map((row: any) => {
-            const setA = new Set(query.toLowerCase().split(' '));
-            const setB = new Set((row.text as string || "").toLowerCase().split(' '));
-            const intersection = new Set([...setA].filter((x: string) => setB.has(x)));
-            const score = (intersection.size / (setA.size + setB.size - intersection.size)) || 0;
-            return { ...row, score };
+    if (hybridSearch.matches.length > 0) {
+      const results = hybridSearch.matches.map((m) => ({
+        id: m.chunkId,
+        document_id: m.documentId,
+        document_name: m.documentName,
+        text: m.content,
+        topic: m.sectionTitle,
+        subtopic: m.documentName,
+        page_number: m.pageNumber,
+        section_title: m.sectionTitle,
+        score: m.combinedScore,
+        vector_score: m.vectorScore,
+        keyword_score: m.keywordScore,
+        citation: m.formattedCitation
+      }));
+
+      if (supabase) {
+        try {
+          await supabase.from('retrieval_logs').insert({
+            workspace_id: normWsId,
+            user_id: normUserId,
+            query: query,
+            results
           });
-          scored.sort((a: any, b: any) => b.score - a.score);
-          return res.json({ results: scored.slice(0, limit) });
+        } catch {
+          // ignore
         }
-      } catch {
-        // fallback to memory
       }
+
+      return res.json({ results, usedVectorEmbeddings: hybridSearch.usedVectorEmbeddings });
     }
 
-    // In-memory chunks search fallback (strictly scoped to caller's workspace & user)
+    // Fallback to legacy memoryStore.documentChunks strictly scoped to caller's workspace & user
     const memChunks = Array.from(memoryStore.documentChunks.values()).filter(
       (c: any) =>
         (c.workspace_id === workspaceId || c.workspace_id === normWsId || c.normalized_workspace_id === normWsId) &&
@@ -709,14 +687,14 @@ knowledgeRouter.post('/suggest-tags', async (req, res) => {
       const prompt = `Analyze the following document snippet and suggest 3-5 short, relevant tags (1-2 words each) for categorization. Return ONLY a valid JSON array of strings, like ["tag1", "tag2"].\n\nSnippet:\n${content.substring(0, 5000)}`;
       
       const response = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
+        model: TUTOR_MODEL_CONFIG.fastModel,
         contents: prompt,
         config: { responseMimeType: "application/json" }
       });
       
       if (response && response.text) {
           let text = response.text.trim();
-          if (text.startsWith("\`\`\`json")) text = text.replace(/^\`\`\`json\n/, "").replace(/\n\`\`\`$/, "");
+          if (text.startsWith("```json")) text = text.replace(/^```json\n/, "").replace(/\n```$/, "");
           const tags = JSON.parse(text);
           return res.json({ tags });
       }
@@ -737,6 +715,10 @@ knowledgeRouter.post('/delete', async (req, res) => {
     if (!documentId) return res.status(400).json({ error: "documentId required" });
 
     const normDocId = toValidUuid(documentId);
+
+    // Clean up RAG memory store strictly for the authorized user
+    deleteIngestedDocumentFromMemory(documentId, userId);
+    deleteIngestedDocumentFromMemory(normDocId, userId);
 
     // Clean up memory store only if owned by caller
     const existingDoc = memoryStore.documents.get(documentId) || memoryStore.documents.get(normDocId);

@@ -1521,61 +1521,13 @@ export default function AITutorWorkspace() {
                       </div>
                     </div>
                   )}
-                  {/* Simulated Markdown renderer */}
-                  <div className="space-y-3 sm:space-y-4 whitespace-pre-wrap break-words">
-                    {visibleMsgText.split(/(?=\n\n###|\n\n```|\n\n- )/g).map((block, idx) => {
-                      const paragraph = block.trim();
-                      if (!paragraph) return null;
-                      
-                      if (paragraph.startsWith('```')) {
-                        const lines = paragraph.split('\n');
-                        const lang = lines[0].replace('```', '').trim();
-                        const code = lines.slice(1, -1).join('\n') || lines.slice(1).join('\n').replace('```', '');
-                        return (
-                          <div key={idx} className="bg-slate-900 dark:bg-slate-950 rounded-xl overflow-hidden my-2 sm:my-3 shadow-sm max-w-full">
-                            {lang && (
-                              <div className="flex items-center justify-between px-3 py-1.5 bg-slate-800 dark:bg-slate-900 border-b border-slate-700 dark:border-slate-800 text-[11px] font-mono text-slate-400">
-                                <span>{lang}</span>
-                                <CopySnippetButton text={code} />
-                              </div>
-                            )}
-                            <div className="p-3 sm:p-4 overflow-x-auto scrollbar-none max-w-full">
-                              <pre className="font-mono text-xs sm:text-[13px] text-slate-300 leading-relaxed whitespace-pre-wrap break-words"><code>{code}</code></pre>
-                            </div>
-                          </div>
-                        );
-                      }
-                      
-                      if (paragraph.startsWith('###')) {
-                        return <h4 key={idx} className="font-bold text-slate-900 dark:text-white pt-1 text-base sm:text-lg tracking-tight">{paragraph.replace(/^###\s*/, '').trim()}</h4>;
-                      }
-                      
-                      if (paragraph.startsWith('-')) {
-                        return (
-                          <ul key={idx} className="list-disc pl-4 sm:pl-5 space-y-1.5 marker:text-indigo-400">
-                            {paragraph.split('\n').map((li, liIdx) => {
-                              const cleanedLi = li.replace(/^-\s*/, '').trim();
-                              if (!cleanedLi) return null;
-                              return <li key={liIdx}>{parseTextWithHighlights(cleanedLi, msg.id, msg.citations, hoveredCitation, setHoveredCitation, setActiveCitation)}</li>;
-                            })}
-                          </ul>
-                        );
-                      }
-                      
-                      if (paragraph.startsWith('$')) {
-                        return <div key={idx} className="bg-slate-50 dark:bg-slate-950 p-3 rounded-xl font-mono text-xs sm:text-[13px] overflow-x-auto scrollbar-none text-slate-600 dark:text-slate-400 border border-slate-200/50 dark:border-slate-800/50 my-2">{paragraph.replace(/\$\$/g, '')}</div>;
-                      }
-                      
-                      // Split by normal paragraphs
-                      return (
-                        <div key={idx} className="space-y-3 sm:space-y-4">
-                          {paragraph.split('\n\n').map((p, pIdx) => {
-                             if (!p.trim()) return null;
-                             return <p key={pIdx}>{parseTextWithHighlights(p, msg.id, msg.citations, hoveredCitation, setHoveredCitation, setActiveCitation)}</p>;
-                          })}
-                        </div>
-                      );
-                    })}
+                  {/* Rich Markdown & KaTeX Math Renderer */}
+                  <div className="break-words">
+                    {visibleMsgText.includes('<cite ') ? (
+                      parseTextWithHighlights(visibleMsgText, msg.id, msg.citations, hoveredCitation, setHoveredCitation, setActiveCitation)
+                    ) : (
+                      <MarkdownMathRenderer content={visibleMsgText} />
+                    )}
                     {isMsgStreaming && (
                       <span className="inline-block w-2 h-2 ml-1 align-middle rounded-full bg-indigo-600 dark:bg-indigo-400 animate-pulse" />
                     )}
@@ -1585,8 +1537,9 @@ export default function AITutorWorkspace() {
                   {!isMsgStreaming && msg.citations && msg.citations.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 mt-2.5">
                       <span className="text-[9px] font-black text-slate-400 uppercase tracking-wider">Citations:</span>
-                      {msg.citations.map((cite, idx) => {
+                      {msg.citations.map((cite: any, idx) => {
                         const citeId = `${msg.id}-${idx}`;
+                        const isExternalUrl = typeof cite.url === 'string' && /^https?:\/\//i.test(cite.url);
                         return (
                           <div
                             key={idx}
@@ -1599,13 +1552,25 @@ export default function AITutorWorkspace() {
                             })}
                             onMouseLeave={() => setHoveredCitation(null)}
                           >
-                            <button
-                              onClick={() => setActiveCitation(cite)}
-                              className="px-2 py-0.5 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 font-bold text-[10px] rounded transition-all cursor-pointer flex items-center gap-1 text-left"
-                            >
-                              <FileText className="w-2.5 h-2.5 shrink-0 text-indigo-500" />
-                              <span>[{idx + 1}] {cite.sourceName.slice(0, 14)}{cite.sourceName.length > 14 ? '...' : ''}</span>
-                            </button>
+                            {isExternalUrl ? (
+                              <a
+                                href={cite.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-2 py-0.5 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 font-bold text-[10px] rounded transition-all cursor-pointer flex items-center gap-1 text-left underline decoration-indigo-400/50"
+                              >
+                                <FileText className="w-2.5 h-2.5 shrink-0 text-indigo-500" />
+                                <span>[{idx + 1}] {cite.sourceName.slice(0, 22)}{cite.sourceName.length > 22 ? '...' : ''}</span>
+                              </a>
+                            ) : (
+                              <button
+                                onClick={() => setActiveCitation(cite)}
+                                className="px-2 py-0.5 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 font-bold text-[10px] rounded transition-all cursor-pointer flex items-center gap-1 text-left"
+                              >
+                                <FileText className="w-2.5 h-2.5 shrink-0 text-indigo-500" />
+                                <span>[{idx + 1}] {cite.formattedBadge || `${cite.sourceName.slice(0, 18)}${cite.page ? ` p.${cite.page}` : ''}`}</span>
+                              </button>
+                            )}
 
                             <AnimatePresence>
                               {hoveredCitation?.id === citeId && (

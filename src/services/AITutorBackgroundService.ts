@@ -12,7 +12,17 @@ import { WorkspaceChatCache } from './WorkspaceChatCache';
 export interface TutorCitation {
   sourceName: string;
   page?: number;
+  sectionTitle?: string;
+  url?: string;
+  formattedBadge?: string;
   quote: string;
+}
+
+export interface TutorToolActivity {
+  step: string;
+  label: string;
+  status: 'active' | 'completed';
+  detail?: string;
 }
 
 export interface TutorMessage {
@@ -23,6 +33,8 @@ export interface TutorMessage {
   source?: string;
   persona?: string;
   citations?: TutorCitation[];
+  toolActivities?: TutorToolActivity[];
+  answeringMode?: string;
   attachedFileNames?: string[];
   workspaceNotice?: string;
   activeWorkspaceContext?: string;
@@ -57,8 +69,10 @@ export interface SendTutorRequestOptions {
   allWorkspaces?: any[];
   accessToken?: string | null;
   allowOutsideResearch?: boolean;
+  enableWebResearch?: boolean;
   userMsg: TutorMessage;
   onStreamDelta?: (partialMsg: TutorMessage) => void;
+  onToolActivity?: (activity: TutorToolActivity) => void;
 }
 
 interface InFlightRequest {
@@ -76,6 +90,7 @@ export function getChatHistoryKey(userId: string | null | undefined, workspaceId
 
 class AITutorBackgroundManager {
   private inFlight = new Map<string, InFlightRequest>();
+  private activeToolActivity = new Map<string, TutorToolActivity | null>();
   private resetGeneration = new Map<string, number>();
   private listeners = new Set<() => void>();
 
@@ -96,6 +111,10 @@ class AITutorBackgroundManager {
         }
       } catch {}
     }
+  }
+
+  public getActiveToolActivity(workspaceId: string): TutorToolActivity | null {
+    return this.activeToolActivity.get(workspaceId) || null;
   }
 
   public isWorkspaceThinking(workspaceId: string): boolean {
@@ -178,6 +197,7 @@ class AITutorBackgroundManager {
       } catch {}
     }
     this.inFlight.delete(workspaceId);
+    this.activeToolActivity.delete(workspaceId);
     this.persistInFlightState(workspaceId, null);
 
     WorkspaceChatCache.clearMessages(workspaceId, userId, initialMessages as any);
@@ -220,11 +240,13 @@ class AITutorBackgroundManager {
       allWorkspaces = [],
       accessToken,
       allowOutsideResearch = false,
+      enableWebResearch = true,
       userMsg,
       workspaceName,
       tutorMode,
       activeContextualSource,
-      onStreamDelta
+      onStreamDelta,
+      onToolActivity
     } = options;
     const resolvedTutorMode: 'general' | 'workspace' | 'contextual' =
       tutorMode ||
@@ -254,6 +276,11 @@ class AITutorBackgroundManager {
     }
 
     // 2. Mark this workspace as in-flight
+    this.activeToolActivity.set(workspaceId, {
+      step: 'understanding_question',
+      label: 'Understanding your question',
+      status: 'active'
+    });
     this.persistInFlightState(workspaceId, prompt);
     this.notifyListeners();
 
@@ -264,6 +291,7 @@ class AITutorBackgroundManager {
       let lastServerErrorMessage = '';
       let lastErrorCode: string | number = '';
       let shouldSkipGetFallback = false;
+      const recordedActivities: TutorToolActivity[] = [];
 
       // Sanitize oversized browser cookies if service available
       try {
@@ -334,6 +362,7 @@ class AITutorBackgroundManager {
               attachedFiles: compactAttachedFiles,
               allWorkspaces,
               allowOutsideResearch,
+              enableWebResearch,
               citationMode: true,
               stream: true,
               clientSubmittedAt: Date.now()
@@ -342,61 +371,91 @@ class AITutorBackgroundManager {
 
           const contentType = postRes.headers.get('content-type') || '';
           if (contentType.includes('text/event-stream') && postRes.body) {
-            const reader = postRes.body.getReader();
+            const responseBodyStream: ReadableStream<Uint8Array> = postRes.body;
+            const reader = responseBodyStream.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
             let accumulatedText = '';
             let metaMode: 'general' | 'workspace' | 'contextual' | undefined = resolvedTutorMode;
 
+            const processSseFrameLine = (rawLine: string) => {
+              const line = rawLine.trim();
+              if (!line.startsWith('data:')) return;
+              const jsonStr = line.slice(5).trim();
+              if (!jsonStr) return;
+              try {
+                const evt = JSON.parse(jsonStr);
+                if (evt.type === 'meta') {
+                  if (evt.canonicalThreeMode) metaMode = evt.canonicalThreeMode;
+                } else if (evt.type === 'tool_activity') {
+                  const act: TutorToolActivity = {
+                    step: String(evt.step || 'understanding_question'),
+                    label: String(evt.label || 'Understanding your question'),
+                    status: evt.status === 'completed' ? 'completed' : 'active',
+                    detail: evt.detail ? String(evt.detail) : undefined
+                  };
+                  recordedActivities.push(act);
+                  this.activeToolActivity.set(workspaceId, act);
+                  onToolActivity?.(act);
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(
+                      new CustomEvent('studyweb-tutor-tool-activity', {
+                        detail: {
+                          workspaceId,
+                          activity: act
+                        }
+                      })
+                    );
+                  }
+                } else if (evt.type === 'delta') {
+                  accumulatedText = typeof evt.text === 'string' ? evt.text : (accumulatedText + (evt.delta || ''));
+                  if ((this.resetGeneration.get(workspaceId) || 0) === requestGen) {
+                    const partialMsg: TutorMessage = {
+                      id: streamingMsgId,
+                      sender: 'ai',
+                      text: accumulatedText,
+                      source: 'StudyWeb AI Tutor',
+                      canonicalThreeMode: metaMode,
+                      activeWorkspaceContext: workspaceName && workspaceId !== 'general-study' ? workspaceName : undefined,
+                      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                    };
+                    onStreamDelta?.(partialMsg);
+                    if (typeof window !== 'undefined') {
+                      window.dispatchEvent(
+                        new CustomEvent('studyweb-tutor-stream-delta', {
+                          detail: {
+                            workspaceId,
+                            message: partialMsg
+                          }
+                        })
+                      );
+                    }
+                  }
+                } else if (evt.type === 'done') {
+                  data = evt;
+                } else if (evt.type === 'error') {
+                  lastErrorCode = evt.errorCode || `HTTP_${evt.status || 503}`;
+                  lastServerErrorMessage = evt.error ? String(evt.error) : '';
+                  lastErrorText = evt.error ? `[${lastErrorCode}] ${evt.error}` : `[${lastErrorCode}] Stream error`;
+                  shouldSkipGetFallback = true;
+                }
+              } catch {}
+            };
+
             while (true) {
               const { done, value } = await reader.read();
-              if (done) break;
+              if (done) {
+                buffer += decoder.decode();
+                if (buffer.trim()) {
+                  buffer.split('\n').forEach(processSseFrameLine);
+                }
+                break;
+              }
               buffer += decoder.decode(value, { stream: true });
               const lines = buffer.split('\n');
               buffer = lines.pop() || '';
-
               for (const rawLine of lines) {
-                const line = rawLine.trim();
-                if (!line.startsWith('data:')) continue;
-                const jsonStr = line.slice(5).trim();
-                if (!jsonStr) continue;
-                try {
-                  const evt = JSON.parse(jsonStr);
-                  if (evt.type === 'meta') {
-                    if (evt.canonicalThreeMode) metaMode = evt.canonicalThreeMode;
-                  } else if (evt.type === 'delta') {
-                    accumulatedText = typeof evt.text === 'string' ? evt.text : (accumulatedText + (evt.delta || ''));
-                    if ((this.resetGeneration.get(workspaceId) || 0) === requestGen) {
-                      const partialMsg: TutorMessage = {
-                        id: streamingMsgId,
-                        sender: 'ai',
-                        text: accumulatedText,
-                        source: 'StudyWeb AI Tutor',
-                        canonicalThreeMode: metaMode,
-                        activeWorkspaceContext: workspaceName && workspaceId !== 'general-study' ? workspaceName : undefined,
-                        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                      };
-                      onStreamDelta?.(partialMsg);
-                      if (typeof window !== 'undefined') {
-                        window.dispatchEvent(
-                          new CustomEvent('studyweb-tutor-stream-delta', {
-                            detail: {
-                              workspaceId,
-                              message: partialMsg
-                            }
-                          })
-                        );
-                      }
-                    }
-                  } else if (evt.type === 'done') {
-                    data = evt;
-                  } else if (evt.type === 'error') {
-                    lastErrorCode = evt.errorCode || `HTTP_${evt.status || 503}`;
-                    lastServerErrorMessage = evt.error ? String(evt.error) : '';
-                    lastErrorText = evt.error ? `[${lastErrorCode}] ${evt.error}` : `[${lastErrorCode}] Stream error`;
-                    shouldSkipGetFallback = true;
-                  }
-                } catch {}
+                processSseFrameLine(rawLine);
               }
             }
 
@@ -539,6 +598,8 @@ class AITutorBackgroundManager {
             sender: 'ai',
             text: data.reply || data.text,
             citations: data.citations,
+            toolActivities: Array.isArray(data.toolActivities) ? data.toolActivities : recordedActivities,
+            answeringMode: data.answeringMode,
             source: 'StudyWeb AI Tutor',
             canonicalThreeMode: data.canonicalThreeMode || resolvedTutorMode,
             contextualSourceType: data.contextualSourceType || null,
@@ -584,6 +645,7 @@ class AITutorBackgroundManager {
 
       // 5. Clear in-flight state
       this.inFlight.delete(workspaceId);
+      this.activeToolActivity.delete(workspaceId);
       this.persistInFlightState(workspaceId, null);
       this.notifyListeners();
 

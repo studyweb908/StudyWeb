@@ -92,6 +92,9 @@ export const VOICE_PROFILES: Record<VoiceProfileId, VoiceProfile> = {
 export interface Citation {
   sourceName: string;
   page?: number;
+  sectionTitle?: string;
+  url?: string;
+  formattedBadge?: string;
   quote: string;
 }
 
@@ -179,6 +182,16 @@ export default function WorkspaceChat({
   // Chat input and state
   const [inputValue, setInputValue] = useState('');
   const [isThinking, setIsThinking] = useState<boolean>(() => AITutorBackgroundService.isWorkspaceThinking(workspace.id));
+  const [activeToolActivity, setActiveToolActivity] = useState<{ step: string; label: string; status: string; detail?: string } | null>(() =>
+    AITutorBackgroundService.getActiveToolActivity(workspace.id)
+  );
+  const [enableWebResearch, setEnableWebResearch] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('studyweb_enable_web_research');
+      if (saved !== null) return saved === 'true';
+    } catch {}
+    return true;
+  });
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [showWorkspaceMenu, setShowWorkspaceMenu] = useState(false);
   const [showFilesList, setShowFilesList] = useState(false);
@@ -815,6 +828,17 @@ export default function WorkspaceChat({
     const handleStatusChange = () => {
       const thinking = AITutorBackgroundService.isWorkspaceThinking(workspace.id);
       setIsThinking(thinking);
+      if (!thinking) {
+        setActiveToolActivity(null);
+      } else {
+        setActiveToolActivity(AITutorBackgroundService.getActiveToolActivity(workspace.id));
+      }
+    };
+
+    const handleToolActivity = (e: any) => {
+      const detail = e.detail;
+      if (!detail || detail.workspaceId !== workspace.id || !detail.activity) return;
+      setActiveToolActivity(detail.activity);
     };
 
     const handleStreamDelta = (e: any) => {
@@ -824,15 +848,17 @@ export default function WorkspaceChat({
         ...detail.message,
         isLiveStreaming: true
       };
+      streamedMessageIdsRef.current.add(partialMsg.id);
       setMessages(prev => {
         const idx = prev.findIndex(m => m.id === partialMsg.id);
         if (idx >= 0) {
           const next = [...prev];
-          next[idx] = { ...next[idx], ...partialMsg };
+          next[idx] = { ...next[idx], ...partialMsg, text: partialMsg.text };
           return next;
         }
         return [...prev, partialMsg];
       });
+      requestAnimationFrame(() => scrollChatToBottom('auto', false));
     };
 
     const handleMessageCompleted = (e: any) => {
@@ -842,6 +868,7 @@ export default function WorkspaceChat({
       if (!newMsg) return;
 
       setIsThinking(false);
+      setActiveToolActivity(null);
       let wasAlreadyStreamedLive = false;
       setMessages(prev => {
         const idx = prev.findIndex(m => m.id === newMsg.id);
@@ -869,6 +896,7 @@ export default function WorkspaceChat({
         : [buildWelcomeMessage(true)];
       stopStreamingAnimation();
       setIsThinking(false);
+      setActiveToolActivity(null);
       setInputValue('');
       setAttachedDrafts([]);
       setMessages(resetMsgs);
@@ -886,6 +914,7 @@ export default function WorkspaceChat({
         }
       } catch {}
       setIsThinking(AITutorBackgroundService.isWorkspaceThinking(workspace.id));
+      setActiveToolActivity(AITutorBackgroundService.getActiveToolActivity(workspace.id));
     };
 
     const handleFileReadyEvent = (e: any) => {
@@ -951,6 +980,7 @@ export default function WorkspaceChat({
     }
 
     window.addEventListener('studyweb-tutor-status-change', handleStatusChange);
+    window.addEventListener('studyweb-tutor-tool-activity', handleToolActivity);
     window.addEventListener('studyweb-tutor-stream-delta', handleStreamDelta);
     window.addEventListener('studyweb-tutor-message-completed', handleMessageCompleted);
     window.addEventListener('studyweb-tutor-chat-reset', handleChatReset);
@@ -964,6 +994,7 @@ export default function WorkspaceChat({
 
     return () => {
       window.removeEventListener('studyweb-tutor-status-change', handleStatusChange);
+      window.removeEventListener('studyweb-tutor-tool-activity', handleToolActivity);
       window.removeEventListener('studyweb-tutor-stream-delta', handleStreamDelta);
       window.removeEventListener('studyweb-tutor-message-completed', handleMessageCompleted);
       window.removeEventListener('studyweb-tutor-chat-reset', handleChatReset);
@@ -1945,19 +1976,25 @@ export default function WorkspaceChat({
         allWorkspaces: compactAllWorkspaces,
         accessToken,
         allowOutsideResearch: Boolean(sendOptions?.allowOutsideResearch),
+        enableWebResearch,
         userMsg,
+        onToolActivity: (act) => {
+          setActiveToolActivity(act);
+        },
         onStreamDelta: (partialMsg) => {
           streamedLiveInTurn = true;
+          streamedMessageIdsRef.current.add(partialMsg.id);
           setMessages(prev => {
             const idx = prev.findIndex(m => m.id === partialMsg.id);
             const liveMsg: Message = { ...(partialMsg as Message), isLiveStreaming: true };
             if (idx >= 0) {
               const next = [...prev];
-              next[idx] = { ...next[idx], ...liveMsg };
+              next[idx] = { ...next[idx], ...liveMsg, text: liveMsg.text };
               return next;
             }
             return [...prev, liveMsg];
           });
+          requestAnimationFrame(() => scrollChatToBottom('auto', false));
         }
       });
 
@@ -2577,20 +2614,41 @@ export default function WorkspaceChat({
                     </div>
                   )}
 
-                  {/* Clean Citation Footnotes */}
+                  {/* Clean Citation Footnotes (Clickable Web URLs & Document Section/Page References) */}
                   {!isMsgStreaming && msg.citations && msg.citations.length > 0 && (
                     <div className="mt-3.5 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-1.5 text-xs">
                       <span className="text-[11px] font-bold text-slate-400">Sources:</span>
-                      {msg.citations.map((c, cIdx) => (
-                        <span
-                          key={cIdx}
-                          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium"
-                        >
-                          <BookOpen className="w-3 h-3 text-indigo-500" />
-                          <span>{c.sourceName}</span>
-                          {c.page && <span className="opacity-70">p.{c.page}</span>}
-                        </span>
-                      ))}
+                      {msg.citations.map((c, cIdx) => {
+                        const isExternalUrl = typeof c.url === 'string' && /^https?:\/\//i.test(c.url);
+                        const labelText = c.formattedBadge
+                          ? c.formattedBadge
+                          : `${c.sourceName}${c.sectionTitle ? `, Section: ${c.sectionTitle}` : ''}${c.page ? `, Page ${c.page}` : ''}`;
+                        if (isExternalUrl) {
+                          return (
+                            <a
+                              key={cIdx}
+                              href={c.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={c.quote || c.url}
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/80 text-[11px] font-semibold transition-colors underline decoration-indigo-400/50"
+                            >
+                              <Globe className="w-3 h-3 text-indigo-500 shrink-0" />
+                              <span className="truncate max-w-[220px]">{c.sourceName}</span>
+                            </a>
+                          );
+                        }
+                        return (
+                          <span
+                            key={cIdx}
+                            title={c.quote || labelText}
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium"
+                          >
+                            <BookOpen className="w-3 h-3 text-indigo-500 shrink-0" />
+                            <span>{labelText}</span>
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -2727,15 +2785,15 @@ export default function WorkspaceChat({
             );
           })}
 
-          {/* Crisp Boxless StudyWeb Brand Logo Subtle Scale Indicator */}
-          {isThinking && (
-            <div className="flex items-center pl-1 py-2" role="status" aria-label="Generating response">
+          {/* Crisp Boxless StudyWeb Brand Logo + Real-Time Backend Tool Activity Indicator */}
+          {isThinking && !messages.some(m => m.isLiveStreaming) && (
+            <div className="flex items-center gap-2.5 pl-1 py-2" role="status" aria-label="Generating response">
               <motion.div
                 initial={{ opacity: 0, scale: 0.92 }}
                 animate={{ opacity: 1, scale: 1 }}
                 exit={{ opacity: 0, scale: 0.92 }}
                 transition={{ duration: 0.2 }}
-                className="relative flex items-center justify-center w-8 h-8"
+                className="relative flex items-center justify-center w-8 h-8 shrink-0"
               >
                 <AITutorAvatar
                   workspace={workspace}
@@ -2743,6 +2801,22 @@ export default function WorkspaceChat({
                   animateThinking={true}
                 />
               </motion.div>
+              {activeToolActivity && (
+                <motion.div
+                  key={activeToolActivity.step}
+                  initial={{ opacity: 0, x: -4 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100/90 dark:bg-slate-850/90 border border-slate-200/80 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                >
+                  <Loader2 className="w-3 h-3 text-indigo-500 animate-spin shrink-0" />
+                  <span>{activeToolActivity.label}</span>
+                  {activeToolActivity.detail && (
+                    <span className="text-[11px] text-slate-400 font-normal hidden sm:inline">
+                      ({activeToolActivity.detail})
+                    </span>
+                  )}
+                </motion.div>
+              )}
             </div>
           )}
 
@@ -2850,6 +2924,33 @@ export default function WorkspaceChat({
               <Paperclip className="w-4 h-4 text-slate-500 group-hover:text-indigo-600 dark:text-slate-400 dark:group-hover:text-indigo-400 transition-colors" />
               <span className="text-xs font-bold hidden sm:inline text-slate-700 dark:text-slate-300 group-hover:text-indigo-600 dark:group-hover:text-indigo-300">
                 Attach
+              </span>
+            </button>
+
+            {/* 1b. WEB RESEARCH TOGGLE SWITCH */}
+            <button
+              type="button"
+              onClick={() => {
+                setEnableWebResearch(prev => {
+                  const next = !prev;
+                  try {
+                    localStorage.setItem('studyweb_enable_web_research', String(next));
+                  } catch {}
+                  return next;
+                });
+              }}
+              disabled={isThinking}
+              className={`h-9 w-9 sm:h-10 sm:w-auto sm:px-2.5 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 border mb-0.5 ${
+                enableWebResearch
+                  ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800 shadow-2xs'
+                  : 'bg-white dark:bg-slate-800 text-slate-400 dark:text-slate-500 border-slate-200/90 dark:border-slate-700'
+              }`}
+              title={enableWebResearch ? 'Web Research Grounding: ON (click to disable)' : 'Web Research Grounding: OFF (click to enable)'}
+              aria-label="Toggle Web Research Grounding"
+            >
+              <Globe className={`w-4 h-4 ${enableWebResearch ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400'}`} />
+              <span className="text-xs font-bold hidden md:inline">
+                Web
               </span>
             </button>
 
